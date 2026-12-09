@@ -1,0 +1,600 @@
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { RefreshCw, Sparkles } from 'lucide-react';
+import { ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
+import { LoginScreen } from './features/auth/LoginScreen';
+import { SettingsTab } from './features/settings/SettingsTab';
+import { ConversationsView } from './features/conversations/ConversationsView';
+import { AppsView } from './features/apps/AppsView';
+import { ExtAppView } from './features/apps/ExtAppView';
+import { MobileUltraShell } from './features/mobile/MobileUltraShell';
+import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
+import { ByollmTab } from './features/byollm/ByollmTab';
+import { normalizeCloudByollmConfig } from './features/byollm/byollmMeta';
+import { api, DEFAULT_PANEL_URL } from './lib/api';
+import { resolveBootAuthSession } from './lib/authBootstrap';
+import {
+  DEFAULT_DESKTOP_SETTINGS,
+  invokeCommand,
+  isTauriEnvironment,
+  listenEvent,
+  openExternalUrl,
+} from './lib/bridge';
+import { I18nProvider, resolveLocale } from './lib/ui-helpers';
+import type {
+  ByollmConfig,
+  ChatSendResponse,
+  CloudByollmConfig,
+  DesktopSettings,
+  ExtensionApp,
+  UserAccount,
+} from './types';
+
+function resolveTheme(mode: DesktopSettings['theme']): 'dark' | 'light' {
+  if (mode === 'light') return 'light';
+  if (mode === 'dark') return 'dark';
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  return 'dark';
+}
+
+function isLoopbackPreviewAllowed(): boolean {
+  if (typeof window === 'undefined' || isTauriEnvironment()) return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+function getInitialQueryParams(): {
+  preview: string;
+  themeOverride: 'dark' | 'light' | null;
+} {
+  if (typeof window === 'undefined') {
+    return { preview: '', themeOverride: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawPreview = isLoopbackPreviewAllowed() ? (params.get('preview') || '').trim().toLowerCase() : '';
+  const rawTheme = rawPreview ? (params.get('theme') || '').trim().toLowerCase() : '';
+  const themeOverride = rawTheme === 'dark' || rawTheme === 'light' ? rawTheme : null;
+  return { preview: rawPreview, themeOverride };
+}
+
+function MarketplaceAppIcon({ appId, displayName, className }: AppIconRenderProps) {
+  const [failed, setFailed] = useState(false);
+  const src = appId ? api.getMarketplaceAppIconUrl(appId) : '';
+
+  if (!src || failed) {
+    const initials =
+      (displayName || appId || '?')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((part) => part[0]?.toUpperCase() ?? '')
+        .join('') || '?';
+    return (
+      <span className="text-xs font-semibold text-primary" aria-hidden="true">
+        {initials}
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={displayName || appId}
+      className={className || 'w-6 h-6 rounded-lg object-contain'}
+      loading="lazy"
+      onError={() => setFailed(true)}
+    />
+  );
+}
+
+export function App() {
+  const initialQuery = useMemo(() => getInitialQueryParams(), []);
+  const isPreviewAuthenticated =
+    initialQuery.preview === 'auth' ||
+    initialQuery.preview === 'authenticated' ||
+    initialQuery.preview === '1';
+  const isPreviewLogin = initialQuery.preview === 'login';
+
+  const [authChecking, setAuthChecking] = useState(() => !isPreviewAuthenticated && !isPreviewLogin);
+  const [user, setUser] = useState<UserAccount | null>(() =>
+    isPreviewAuthenticated
+      ? {
+          signed_in: true,
+          user_id: 'imp_u_preview',
+          email: 'preview@imperal.io',
+          nickname: 'Valentin',
+          plan: 'pro',
+          plan_status: 'active',
+          balance: 14250,
+          balance_tokens: 14250,
+        }
+      : null
+  );
+  const [settings, setSettings] = useState<DesktopSettings>(() =>
+    initialQuery.themeOverride
+      ? { ...DEFAULT_DESKTOP_SETTINGS, theme: initialQuery.themeOverride }
+      : DEFAULT_DESKTOP_SETTINGS
+  );
+  const [activeExtAppId, setActiveExtAppId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [newChatSignal, setNewChatSignal] = useState(0);
+  const [mobileVoiceOpen, setMobileVoiceOpen] = useState(false);
+  const [mobileThreadsSignal, setMobileThreadsSignal] = useState(0);
+  const [mobileThreadTitle, setMobileThreadTitle] = useState<string | null>(null);
+  const [apps, setApps] = useState<ExtensionApp[]>([]);
+  const [byollm, setByollm] = useState<ByollmConfig>({
+    provider: 'imperal_cloud',
+    base_url: 'https://auth.imperal.io',
+    model: 'imperal-auto',
+    enabled: false,
+    mode: 'imperal',
+    is_local: false,
+    status: 'ready',
+  });
+  const [cloudByollm, setCloudByollm] = useState<CloudByollmConfig | null>(null);
+
+  const [systemPrefersLight, setSystemPrefersLight] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(prefers-color-scheme: light)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersLight(e.matches);
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, []);
+
+  const resolvedTheme: 'dark' | 'light' =
+    settings.theme === 'system'
+      ? systemPrefersLight
+        ? 'light'
+        : 'dark'
+      : resolveTheme(settings.theme);
+
+  const resolvedLocale = useMemo(() => resolveLocale(settings.language), [settings.language]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', resolvedTheme);
+    document.documentElement.style.colorScheme = resolvedTheme;
+  }, [resolvedTheme]);
+
+  // Load persisted mobile settings on startup
+  useEffect(() => {
+    invokeCommand<DesktopSettings>('get_desktop_settings')
+      .then((loaded) => {
+        if (loaded) {
+          const merged: DesktopSettings = {
+            ...DEFAULT_DESKTOP_SETTINGS,
+            ...loaded,
+            ...(initialQuery.themeOverride ? { theme: initialQuery.themeOverride } : {}),
+          };
+          setSettings(merged);
+          if (loaded.gateway_url) {
+            api.setBaseUrl(loaded.gateway_url);
+          }
+        }
+      })
+      .catch(() => {
+        const storedGw = localStorage.getItem('imp_gateway_url');
+        if (storedGw) api.setBaseUrl(storedGw);
+      });
+  }, [initialQuery.themeOverride]);
+
+  // Verify stored credentials on startup
+  useEffect(() => {
+    if (isPreviewAuthenticated || isPreviewLogin) {
+      setAuthChecking(false);
+      return;
+    }
+    let cancelled = false;
+    async function checkAuth() {
+      try {
+        const { user: bootUser } = await resolveBootAuthSession(api);
+        if (cancelled) return;
+        if (bootUser) {
+          setUser(bootUser);
+        }
+      } catch {
+        // Not signed in
+      } finally {
+        if (!cancelled) setAuthChecking(false);
+      }
+    }
+    void checkAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, [isPreviewAuthenticated, isPreviewLogin]);
+
+  // Load cloud BYOLLM & Marketplace apps once authenticated
+  useEffect(() => {
+    if (!user || isPreviewAuthenticated) return;
+    api
+      .getMyLlmConfig()
+      .then((cfg) => {
+        if (cfg) setCloudByollm(normalizeCloudByollmConfig(cfg));
+      })
+      .catch(() => {});
+
+    api
+      .getMarketplaceApps()
+      .then((list) => {
+        if (Array.isArray(list)) setApps(list);
+      })
+      .catch(() => {});
+  }, [user, isPreviewAuthenticated]);
+
+  const handleSaveSettings = useCallback(async (next: DesktopSettings) => {
+    const saved = await invokeCommand<DesktopSettings>('save_desktop_settings', {
+      settings: next,
+    });
+    setSettings(saved || next);
+  }, []);
+
+  const handlePatchSettings = useCallback((patch: Partial<DesktopSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      invokeCommand<DesktopSettings>('save_desktop_settings', { settings: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const handleResetSettings = useCallback(async () => {
+    const defaults = await invokeCommand<DesktopSettings>('reset_desktop_settings');
+    setSettings(defaults || DEFAULT_DESKTOP_SETTINGS);
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    const nextTheme = resolvedTheme === 'dark' ? 'light' : 'dark';
+    handlePatchSettings({ theme: nextTheme });
+  }, [resolvedTheme, handlePatchSettings]);
+
+  const triggerNewChat = useCallback(() => {
+    setNewChatSignal((s) => s + 1);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    await api.logout();
+    setActiveSessionId(null);
+    setActiveExtAppId(null);
+    setApps([]);
+    setCloudByollm(null);
+    setNewChatSignal(0);
+    setUser(null);
+  }, []);
+
+  const handleOpenCloudPanel = useCallback(() => {
+    void openExternalUrl(DEFAULT_PANEL_URL);
+  }, []);
+
+  const mobileActiveModelLabel = useMemo(() => {
+    if (cloudByollm?.enabled) {
+      const prov = cloudByollm.models?.main_model?.provider;
+      const labelMap: Record<string, string> = {
+        openrouter: 'OpenRouter',
+        openai: 'OpenAI',
+        anthropic: 'Anthropic',
+        google: 'Gemini',
+        xai: 'xAI',
+        groq: 'Groq',
+        deepseek: 'DeepSeek',
+        mistral: 'Mistral',
+        openai_compatible: 'Custom LLM',
+      };
+      return (prov && labelMap[prov]) || 'BYOLLM';
+    }
+    return 'Imperal AI';
+  }, [cloudByollm]);
+
+  // Real-time streaming voice turn handler for MobileVoiceOverlay
+  const handleMobileVoiceTurn = useCallback(
+    async (transcript: string, hooks?: LiveVoiceTurnHooks): Promise<string> => {
+      const text = transcript.trim();
+      if (!text) return '';
+
+      const convId = activeSessionId || undefined;
+      const sendRes = isTauriEnvironment()
+        ? await invokeCommand<ChatSendResponse>('chat_send_message', {
+            text,
+            conversation_id: convId,
+            voice_mode: 'live',
+          })
+        : await api.sendChatMessage({
+            text,
+            conversation_id: convId,
+            voice_mode: 'live',
+          });
+
+      if (sendRes?.ok === false || !sendRes?.assistant_message_id) {
+        const errMsg =
+          sendRes && 'error' in sendRes && typeof sendRes.error === 'string'
+            ? sendRes.error
+            : 'Failed to send voice turn';
+        throw new Error(errMsg);
+      }
+
+      if (!activeSessionId && 'conversation_id' in sendRes && sendRes.conversation_id) {
+        setActiveSessionId(String(sendRes.conversation_id));
+      }
+
+      const assistantId = String(sendRes.assistant_message_id);
+      hooks?.onTurnId?.(assistantId);
+      let cursor = '0-0';
+      let accumulated = '';
+
+      if (isTauriEnvironment()) {
+        const streamCleanup: { unlisten: (() => void) | null } = { unlisten: null };
+        let abortWatcher: number | null = null;
+        try {
+          const streamedText = await new Promise<string>((resolve, reject) => {
+            let finished = false;
+            const finish = (value: string) => {
+              if (finished) return;
+              finished = true;
+              resolve(value);
+            };
+            const fail = (err: Error) => {
+              if (finished) return;
+              finished = true;
+              reject(err);
+            };
+
+            const timeoutId = window.setTimeout(() => {
+              finish(accumulated.trim());
+            }, 90_000);
+
+            abortWatcher = window.setInterval(() => {
+              if (hooks?.signal?.aborted) {
+                window.clearTimeout(timeoutId);
+                void invokeCommand('chat_stop_turn_stream', {
+                  assistant_message_id: assistantId,
+                }).catch(() => {});
+                void invokeCommand('chat_stop_turn', {
+                  assistant_message_id: assistantId,
+                }).catch(() => {});
+                finish('');
+              }
+            }, 120);
+
+            void (async () => {
+              try {
+                streamCleanup.unlisten = await listenEvent<{
+                  assistant_message_id?: string;
+                  id?: string;
+                  event?: string;
+                  data?: Record<string, unknown>;
+                }>('chat_stream_event', (evt) => {
+                  if (finished) return;
+                  if (evt.assistant_message_id && evt.assistant_message_id !== assistantId) return;
+                  if (hooks?.signal?.aborted) {
+                    window.clearTimeout(timeoutId);
+                    finish('');
+                    return;
+                  }
+                  if (evt.id && /^[0-9]+-[0-9]+$/.test(evt.id)) {
+                    cursor = evt.id;
+                  }
+                  const data = evt.data || {};
+                  if (evt.event === 'status') {
+                    hooks?.onPhase?.(String(data.phase || 'working'));
+                  } else if (evt.event === 'token') {
+                    const delta = String(data.delta || data.text || '');
+                    if (delta) {
+                      accumulated += delta;
+                      hooks?.onDelta?.(delta, accumulated);
+                    }
+                  } else if (evt.event === 'done') {
+                    window.clearTimeout(timeoutId);
+                    const finalContent = String(data.content || data.text || accumulated || '');
+                    if (finalContent.length > accumulated.length && finalContent.startsWith(accumulated)) {
+                      const tail = finalContent.slice(accumulated.length);
+                      accumulated = finalContent;
+                      hooks?.onDelta?.(tail, accumulated);
+                    } else if (!accumulated && finalContent) {
+                      accumulated = finalContent;
+                      hooks?.onDelta?.(finalContent, accumulated);
+                    }
+                    finish(finalContent.trim());
+                  } else if (evt.event === 'error') {
+                    window.clearTimeout(timeoutId);
+                    fail(new Error(String(data.error || 'Voice stream error')));
+                  } else if (evt.event === 'stream_closed') {
+                    window.clearTimeout(timeoutId);
+                    finish('__STREAM_CLOSED_NEEDS_POLL__');
+                  }
+                });
+
+                await invokeCommand('chat_start_turn_stream', {
+                  assistant_message_id: assistantId,
+                  after: cursor,
+                });
+              } catch (streamErr) {
+                window.clearTimeout(timeoutId);
+                fail(streamErr instanceof Error ? streamErr : new Error(String(streamErr)));
+              }
+            })();
+          });
+
+          if (streamedText !== '__STREAM_CLOSED_NEEDS_POLL__') {
+            return streamedText;
+          }
+        } finally {
+          if (abortWatcher !== null) window.clearInterval(abortWatcher);
+          streamCleanup.unlisten?.();
+          void invokeCommand('chat_stop_turn_stream', {
+            assistant_message_id: assistantId,
+          }).catch(() => {});
+        }
+
+        const fallbackDeadline = Date.now() + 30_000;
+        while (Date.now() < fallbackDeadline && !hooks?.signal?.aborted) {
+          const poll = await invokeCommand<{
+            text?: string;
+            content?: string;
+            delta?: string;
+            done?: boolean;
+            error?: string | null;
+            cursor?: string;
+          }>('chat_poll_turn_live', {
+            assistant_message_id: assistantId,
+            after: cursor,
+          });
+          if (poll?.cursor) cursor = poll.cursor;
+          const full = poll?.text || poll?.content;
+          if (typeof full === 'string' && full.length > accumulated.length) {
+            const delta = full.startsWith(accumulated) ? full.slice(accumulated.length) : full;
+            accumulated = full;
+            hooks?.onDelta?.(delta, accumulated);
+          } else if (typeof poll?.delta === 'string' && poll.delta.length > 0) {
+            accumulated += poll.delta;
+            hooks?.onDelta?.(poll.delta, accumulated);
+          }
+          if (poll?.error) throw new Error(String(poll.error));
+          if (poll?.done) return accumulated.trim();
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        return accumulated.trim();
+      }
+
+      return streamBrowserLiveVoiceTurn(assistantId, api, hooks);
+    },
+    [activeSessionId]
+  );
+
+  // Loading Splash
+  if (authChecking) {
+    return (
+      <I18nProvider language={settings.language}>
+        <ImperalUIProvider
+          theme={resolvedTheme}
+          locale={resolvedLocale}
+          appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
+        >
+          <div className="h-[100dvh] w-screen flex flex-col items-center justify-center gap-3 bg-app text-body">
+            <div className="h-12 w-12 rounded-2xl bg-[var(--imp-color-primary)]/15 border border-[var(--imp-color-primary)]/35 flex items-center justify-center text-primary">
+              <Sparkles className="h-6 w-6 animate-pulse" />
+            </div>
+            <div className="text-sm font-semibold">Webbee Mobile</div>
+            <div className="text-xs text-muted flex items-center gap-2">
+              <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary" />
+              <span>
+                {resolvedLocale === 'ru'
+                  ? 'Подключение к Imperal Cloud OS...'
+                  : 'Connecting to Imperal Cloud OS...'}
+              </span>
+            </div>
+          </div>
+        </ImperalUIProvider>
+      </I18nProvider>
+    );
+  }
+
+  // Unauthenticated -> Login Screen
+  if (!user) {
+    return (
+      <I18nProvider language={settings.language}>
+        <ImperalUIProvider
+          theme={resolvedTheme}
+          locale={resolvedLocale}
+          appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
+        >
+          <LoginScreen onSuccess={(account) => setUser(account)} />
+        </ImperalUIProvider>
+      </I18nProvider>
+    );
+  }
+
+  // Authenticated -> Standalone Ultra-Minimal Mobile Shell
+  return (
+    <I18nProvider language={settings.language}>
+      <ImperalUIProvider
+        theme={resolvedTheme}
+        locale={resolvedLocale}
+        appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
+      >
+        <MobileUltraShell
+          token={api.getToken()}
+          gatewayUrl={settings.gateway_url}
+          panelUrl={DEFAULT_PANEL_URL}
+          locale={resolvedLocale}
+          resolvedTheme={resolvedTheme}
+          onToggleTheme={handleToggleTheme}
+          onOpenExternalUrl={(url) => {
+            void openExternalUrl(url);
+          }}
+          onLogout={handleLogout}
+          activeModelLabel={mobileActiveModelLabel}
+          userLabel={user.email || user.nickname || undefined}
+          activeThreadTitle={mobileThreadTitle || undefined}
+          onOpenThreads={() => setMobileThreadsSignal((s) => s + 1)}
+          onNewChat={triggerNewChat}
+          onVoiceTurn={handleMobileVoiceTurn}
+          voiceOpen={mobileVoiceOpen}
+          onVoiceOpenChange={setMobileVoiceOpen}
+          renderByollm={() => (
+            <ByollmTab
+              byollm={byollm}
+              setByollm={setByollm}
+              cloudOnly
+              onCloudConfigChange={setCloudByollm}
+            />
+          )}
+          renderApps={() =>
+            activeExtAppId ? (
+              <ExtAppView
+                appId={activeExtAppId}
+                apps={apps}
+                userId={user.user_id}
+                onBack={() => setActiveExtAppId(null)}
+                onSelectApp={(id) => setActiveExtAppId(id)}
+                onOpenCloudPanel={handleOpenCloudPanel}
+              />
+            ) : (
+              <AppsView
+                apps={apps}
+                setApps={setApps}
+                userId={user.user_id}
+                onOpenApp={(id) => setActiveExtAppId(id)}
+                onOpenCloudPanel={handleOpenCloudPanel}
+              />
+            )
+          }
+          renderSettings={() => (
+            <SettingsTab
+              user={user}
+              settings={settings}
+              resolvedTheme={resolvedTheme}
+              byollm={byollm}
+              setByollm={setByollm}
+              mobileCompact
+              onSaveSettings={handleSaveSettings}
+              onResetSettings={handleResetSettings}
+              onLogout={handleLogout}
+              onOpenCloudPanel={handleOpenCloudPanel}
+            />
+          )}
+        >
+          <ConversationsView
+            userBalance={user.balance_tokens ?? user.balance}
+            settings={settings}
+            resolvedTheme={resolvedTheme}
+            onUpdateSettings={handlePatchSettings}
+            onActiveSessionChange={setActiveSessionId}
+            newChatSignal={newChatSignal}
+            enableLocalCoding={false}
+            onOpenLiveVoice={() => setMobileVoiceOpen(true)}
+            hideMobileSubBar
+            openThreadsSignal={mobileThreadsSignal}
+            onActiveTitleChange={setMobileThreadTitle}
+          />
+        </MobileUltraShell>
+      </ImperalUIProvider>
+    </I18nProvider>
+  );
+}
+
+export default App;

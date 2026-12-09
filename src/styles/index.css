@@ -1,0 +1,410 @@
+@layer theme, base, uikit, components, utilities;
+
+@import "tailwindcss";
+@import "@imperal/design-tokens/index.css";
+@import "@imperal/ui-kit/styles.css" layer(uikit);
+@source "../../node_modules/@imperal/ui-kit/dist";
+
+@theme inline {
+  --color-app:    var(--imp-color-surface-0);
+  --color-panel:  var(--imp-color-surface-1);
+  --color-card:   var(--imp-color-surface-2);
+  --color-raised: var(--imp-color-surface-3);
+  --color-body:   var(--imp-color-text);
+  --color-muted:  var(--imp-color-text-muted);
+  --color-subtle: var(--imp-color-text-subtle);
+  --color-hair:   var(--imp-color-border-subtle);
+  --color-focus:  var(--imp-color-primary);
+}
+
+@layer base {
+  :root {
+    --imp-density-factor: 1;
+    --imp-radius-scale: 1;
+    --imp-shell-rail-width: 12.25rem;
+    --imp-font-heading: var(--imp-font-sans);
+    --imp-surface-hue: 285.8;
+    --imp-surface-tint: 0;
+    color-scheme: dark;
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--imp-color-border-subtle);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  body {
+    background-color: var(--imp-color-surface-0);
+    color: var(--imp-color-text);
+    font-family: var(--imp-font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--imp-font-mono);
+  }
+}
+
+@layer utilities {
+  .border-focus {
+    border-color: var(--imp-color-primary);
+  }
+}
+
+/* Locked narrow left sidebar rail for DWorkspaceShell (always 56px icon rail with hover tooltips) */
+[data-testid="workspace-left-rail"] {
+  width: 3.5rem !important;
+  min-width: 3.5rem !important;
+  max-width: 3.5rem !important;
+  padding: 0.5rem 0.375rem !important;
+  align-items: center;
+  background-color: var(--imp-shell-rail-bg, var(--imp-color-surface-1));
+}
+
+/* Hide DWorkspaceShell's built-in left-rail hide toggle (rail is permanently narrow & docked) */
+[data-testid="workspace-toggle-left"] {
+  display: none !important;
+}
+
+/* Seamless, adaptive single-row top bar matching Imperal Panel without boxy framing */
+[data-testid="workspace-shell"] > header {
+  min-height: 44px;
+  height: 44px;
+  padding: 0 0.75rem !important;
+  gap: 0.5rem;
+  align-items: center !important;
+  flex-wrap: nowrap !important;
+  background-color: var(--imp-color-surface-1);
+  border-bottom: 1px solid var(--imp-color-border);
+}
+
+[data-testid="workspace-shell"] > header > div:first-child {
+  min-width: 0 !important;
+  align-items: center !important;
+}
+
+[data-testid="workspace-command-trigger"] {
+  display: none !important;
+}
+
+@media (max-width: 639px) {
+  [data-testid="workspace-shell"] > header {
+    padding: 0 0.5rem !important;
+  }
+  [data-testid="workspace-view-switcher"] button {
+    padding: 0.25rem 0.55rem !important;
+    font-size: 11px !important;
+  }
+}
+/* Focus ring honoring Imperal tokens */
+.imp-focus:focus-visible {
+  outline: var(--imp-focus-ring-width, 2px) solid var(--imp-color-primary);
+  outline-offset: var(--imp-focus-ring-offset, 1px);
+}
+
+/* Diff viewer semantic highlights (accessible in both dark and light themes) */
+.diff-line-add {
+  background-color: color-mix(in srgb, var(--imp-color-success) 13%, transparent);
+}
+
+.diff-line-del {
+  background-color: color-mix(in srgb, var(--imp-color-danger) 13%, transparent);
+}
+
+.diff-line-hunk {
+  background-color: color-mix(in srgb, var(--imp-color-primary) 11%, transparent);
+  color: var(--imp-color-primary);
+}
+
+/* Keyboard shortcut badge */
+.kbd-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: var(--imp-radius-sm);
+  border: 1px solid var(--imp-color-border);
+  background: var(--imp-color-surface-2);
+  color: var(--imp-color-text-muted);
+  font-family: var(--imp-font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Status dots (status is always dot + regular text, never low-contrast colored text) */
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.status-dot-work {
+  background-color: var(--imp-color-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--imp-color-success) 22%, transparent);
+}
+
+.status-dot-wait {
+  background-color: var(--imp-color-warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--imp-color-warning) 22%, transparent);
+}
+
+.status-dot-fail {
+  background-color: var(--imp-color-danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--imp-color-danger) 22%, transparent);
+}
+
+.status-dot-idle {
+  background-color: var(--imp-color-text-subtle);
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--imp-color-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--imp-color-border-strong);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* macOS overlay titlebar safe clearance for traffic lights (close / minimize / zoom) */
+.macos-titlebar-pad {
+  padding-left: 78px !important;
+}
+
+.desktop-drag-region {
+  -webkit-app-region: drag;
+}
+
+.desktop-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Typing indicator dots */
+@keyframes webbee-bounce {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+.typing-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background-color: var(--imp-color-primary);
+  animation: webbee-bounce 1.2s infinite ease-in-out;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+/* Panel Hub Composer Field (.composer-field) — raised pill with focus halo & drop target */
+.composer-field {
+  background-color: var(--imp-color-surface-1);
+  border-color: var(--imp-color-border);
+  box-shadow: 0 8px 28px -8px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+[data-theme="light"] .composer-field {
+  background-color: var(--imp-color-surface-0);
+  box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.composer-field:focus-within {
+  border-color: var(--imp-color-primary);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--imp-color-primary) 18%, transparent),
+    0 10px 30px -8px rgba(0, 0, 0, 0.42);
+}
+
+[data-theme="light"] .composer-field:focus-within {
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--imp-color-primary) 16%, transparent),
+    0 10px 26px -8px rgba(15, 23, 42, 0.16);
+}
+
+.composer-field.is-drop-target {
+  border-color: var(--imp-color-primary);
+  background-color: color-mix(in srgb, var(--imp-color-primary) 8%, var(--imp-color-surface-1));
+}
+
+/* Unified Imperal Panel Markdown Typography (.imp-markdown inside DMarkdown / UiMarkdown) */
+.imp-ui-markdown,
+.imp-markdown {
+  color: var(--imp-color-text-primary);
+  font-size: 13.5px;
+  line-height: 1.62;
+  word-break: break-word;
+}
+
+.imp-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.imp-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.imp-markdown p {
+  margin: 0.45em 0;
+}
+
+.imp-markdown h1,
+.imp-markdown h2,
+.imp-markdown h3,
+.imp-markdown h4 {
+  color: var(--imp-color-text-primary);
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 0.9em 0 0.4em;
+}
+
+.imp-markdown h1 { font-size: 1.25em; }
+.imp-markdown h2 { font-size: 1.12em; }
+.imp-markdown h3 { font-size: 1.03em; }
+
+.imp-markdown ul,
+.imp-markdown ol {
+  margin: 0.45em 0;
+  padding-left: 1.35em;
+}
+
+.imp-markdown ul {
+  list-style-type: disc;
+}
+
+.imp-markdown ol {
+  list-style-type: decimal;
+}
+
+.imp-markdown li {
+  margin: 0.2em 0;
+}
+
+.imp-markdown li > p {
+  margin: 0.15em 0;
+}
+
+.imp-markdown blockquote {
+  margin: 0.55em 0;
+  padding: 0.35em 0.85em;
+  border-left: 3px solid var(--imp-color-primary);
+  background-color: color-mix(in srgb, var(--imp-color-primary) 6%, transparent);
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: var(--imp-color-text-secondary);
+}
+
+.imp-markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.88em;
+  padding: 0.12em 0.38em;
+  border-radius: 0.375rem;
+  background-color: var(--imp-color-surface-2, rgba(148, 163, 184, 0.14));
+  border: 1px solid var(--imp-color-border);
+  color: var(--imp-color-text-primary);
+}
+
+.imp-markdown pre {
+  margin: 0.65em 0;
+  padding: 0.75rem 0.9rem;
+  border-radius: 0.75rem;
+  background-color: var(--imp-color-surface-0);
+  border: 1px solid var(--imp-color-border);
+  overflow-x: auto;
+  line-height: 1.5;
+}
+
+.imp-markdown pre code {
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12.5px;
+}
+
+.imp-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.65em 0;
+  font-size: 12.5px;
+  display: block;
+  overflow-x: auto;
+}
+
+.imp-markdown th,
+.imp-markdown td {
+  border: 1px solid var(--imp-color-border);
+  padding: 0.4rem 0.65rem;
+  text-align: left;
+}
+
+.imp-markdown th {
+  background-color: var(--imp-color-surface-0);
+  font-weight: 600;
+}
+
+.imp-markdown hr {
+  border: none;
+  border-top: 1px solid var(--imp-color-border);
+  margin: 0.85em 0;
+}
+
+.imp-markdown strong {
+  font-weight: 600;
+  color: var(--imp-color-text-primary);
+}
+
+.imp-markdown a {
+  color: var(--imp-color-primary);
+  text-decoration: none;
+}
+
+.imp-markdown a:hover {
+  text-decoration: underline;
+}

@@ -1,0 +1,35 @@
+{
+  "name": "webbee-ios",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "ios:build:lib": "pnpm build && cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-apple-ios --features custom-protocol && mkdir -p src-tauri/gen/apple/Externals/arm64/release && cp src-tauri/target/aarch64-apple-ios/release/libwebbee_ios_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a"
+  },
+  "dependencies": {
+    "@imperal/design-tokens": "github:imperalcloud/imperal-design-tokens#v0.3.0",
+    "@imperal/ui-kit": "github:imperalcloud/imperal-ui-kit#v0.3.1",
+    "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-opener": "^2.2.5",
+    "lucide-react": "^1.16.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@tauri-apps/cli": "^2.2.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

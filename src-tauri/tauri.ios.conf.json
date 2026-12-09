@@ -1,0 +1,10 @@
+{
+  "productName": "Webbee Mobile",
+  "identifier": "io.imperal.webbee",
+  "bundle": {
+    "iOS": {
+      "developmentTeam": "936AM43HV2",
+      "minimumSystemVersion": "15.0"
+    }
+  }
+}

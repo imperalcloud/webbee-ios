@@ -1,0 +1,1740 @@
+import { gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
+import { getClientSurface } from '../features/mobile/platform';
+// Imperal Cloud Gateway API Client
+import {
+  UserAccount,
+  ExtensionApp,
+  MarketplaceCategoryCount,
+  MarketplaceListResponse,
+  MarketplaceReview,
+  ChatFileUploadResult,
+  ChatFileUploadRejected,
+  ChatUploadedAttachment,
+  CloudByollmConfig,
+  CloudByollmModelsResponse,
+  CloudByollmTestRequest,
+  CloudByollmTestResponse,
+  CloudByollmUpdatePayload,
+  OpenRouterOAuthExchangeResponse,
+  OpenRouterOAuthStartResponse,
+} from '../types';
+import {
+  filterMarketplaceCatalogApps,
+  filterMarketplaceCategories,
+} from './marketplaceFilters';
+
+export const DEFAULT_GATEWAY_URL = 'https://auth.imperal.io';
+export const DEFAULT_PANEL_URL = 'https://panel.imperal.io';
+
+export class ApiRequestError extends Error {
+  status: number;
+  detail: string;
+  errorCode?: string;
+  hint?: string;
+
+  constructor(status: number, detail: string, errorCode?: string, hint?: string) {
+    super(`API Error [${status}]: ${detail}`);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.detail = detail;
+    this.errorCode = errorCode;
+    this.hint = hint;
+  }
+}
+
+export interface DeviceAuthResponse {
+  device_code: string;
+  user_code: string;
+  verification_uri: string;
+  verification_uri_complete?: string;
+  expires_in: number;
+  interval: number;
+  code_verifier?: string;
+}
+
+export interface AuthTokenResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type?: string;
+  expires_in?: number;
+  access_expires_at?: number;
+}
+
+export interface AuthSessionItem {
+  session_id: string;
+  device_name?: string;
+  surface?: string;
+  platform?: string;
+  user_agent?: string;
+  ip_address?: string;
+  created_at?: number | string;
+  last_seen_at?: number | string;
+  expires_at?: number | string;
+  is_current?: boolean;
+  scopes?: string[];
+}
+
+class ApiClient {
+  private baseUrl: string = DEFAULT_GATEWAY_URL;
+  private token: string | null = null;
+
+  setToken(token: string | null) {
+    this.token = token;
+  }
+
+  getToken(): string | null {
+    return this.token;
+  }
+
+  setBaseUrl(url: string) {
+    const trimmed = url.trim().replace(/\/+$/, '');
+    if (!trimmed) return;
+    const parsed = new URL(trimmed);
+    const isHttps = parsed.protocol === 'https:';
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const isLoopbackHttp =
+      parsed.protocol === 'http:' &&
+      (host === 'localhost' || host === '127.0.0.1' || host === '::1');
+    if (!isHttps && !isLoopbackHttp) {
+      throw new Error('Gateway URL must use HTTPS (or HTTP only for localhost)');
+    }
+    this.baseUrl = trimmed;
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  private async refreshTokenOnUnauthorized(): Promise<string | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      const refreshed = await invokeCommand<{ access_token?: string }>(
+        'refresh_stored_credentials',
+        {
+          gateway_url: this.baseUrl,
+          force: true,
+        }
+      );
+      const nextToken =
+        typeof refreshed?.access_token === 'string' ? refreshed.access_token.trim() : '';
+      if (nextToken) {
+        this.token = nextToken;
+        return nextToken;
+      }
+    } catch {
+      // fall through and let the caller handle the 401
+    }
+    return null;
+  }
+
+  private async request<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...((options.headers as Record<string, string>) || {}),
+    };
+
+    if (this.token && !headers['Authorization']) {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
+
+    const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
+    const response = await gatewayFetch(url, {
+      ...options,
+      headers,
+    });
+
+    if (!response.ok) {
+      let errDetail = `${response.status} ${response.statusText}`;
+      let errorCode: string | undefined;
+      let hint: string | undefined;
+      try {
+        const body = await response.json();
+        const rawDetail = body?.detail;
+        if (rawDetail && typeof rawDetail === 'object') {
+          errDetail = String(rawDetail.message || rawDetail.error || errDetail);
+          if (typeof rawDetail.error_code === 'string') errorCode = rawDetail.error_code;
+          if (typeof rawDetail.hint === 'string') hint = rawDetail.hint;
+        } else {
+          errDetail = String(rawDetail || body?.message || body?.error || errDetail);
+          if (typeof body?.error_code === 'string') errorCode = body.error_code;
+          if (typeof body?.hint === 'string') hint = body.hint;
+        }
+      } catch {
+        // fallback to status text
+      }
+      throw new ApiRequestError(response.status, errDetail, errorCode, hint);
+    }
+
+    return response.json() as Promise<T>;
+  }
+
+  // PKCE S256 helper for CLI Device Flow
+  private async generatePkce(): Promise<{ verifier: string; challenge: string }> {
+    const array = new Uint8Array(32);
+    crypto.getRandomValues(array);
+    const verifier = Array.from(array, (b) => ('0' + b.toString(16)).slice(-2)).join('');
+    
+    const encoder = new TextEncoder();
+    const data = encoder.encode(verifier);
+    const hash = await crypto.subtle.digest('SHA-256', data);
+    const base64url = btoa(String.fromCharCode(...new Uint8Array(hash)))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+    
+    return { verifier, challenge: base64url };
+  }
+
+  async loginWithPassword(email: string, password: string): Promise<AuthTokenResponse> {
+    return this.request<AuthTokenResponse>('/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+  }
+
+  // Alias for compatibility
+  async loginPassword(email: string, password: string): Promise<AuthTokenResponse> {
+    return this.loginWithPassword(email, password);
+  }
+
+  async startDeviceFlow(): Promise<DeviceAuthResponse> {
+    const { verifier, challenge } = await this.generatePkce();
+    const res = await this.request<DeviceAuthResponse>('/v1/auth/cli/device/authorize', {
+      method: 'POST',
+      body: JSON.stringify({
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    });
+    res.code_verifier = verifier;
+    return res;
+  }
+
+  async pollDeviceToken(deviceCode: string, codeVerifier: string): Promise<{ pending: boolean; tokens?: AuthTokenResponse; error?: string }> {
+    const url = `${this.baseUrl}/v1/auth/cli/device/token`;
+    const response = await gatewayFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        device_code: deviceCode,
+        code_verifier: codeVerifier,
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    const errCode = data.error || data.detail;
+
+    if (errCode === 'authorization_pending' || errCode === 'slow_down') {
+      return { pending: true, error: errCode };
+    }
+
+    if (response.ok && data.access_token) {
+      return { pending: false, tokens: data as AuthTokenResponse };
+    }
+
+    if (errCode) {
+      return { pending: false, error: errCode };
+    }
+
+    return { pending: false, error: `HTTP ${response.status}` };
+  }
+
+  async refreshToken(refreshToken: string): Promise<AuthTokenResponse> {
+    return this.request<AuthTokenResponse>('/v1/auth/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+  }
+
+  async getMe(): Promise<UserAccount> {
+    const me = await this.request<{
+      id?: string;
+      user_id?: string;
+      imperal_id?: string;
+      email: string;
+      nickname?: string;
+      plan?: string;
+      plan_status?: string;
+      plan_renews?: string;
+      dev_tier?: string;
+      member_since?: string;
+    }>('/v1/auth/me');
+
+    const uid = me.user_id || me.imperal_id || me.id || '';
+
+    return {
+      signed_in: true,
+      user_id: uid,
+      imperal_id: me.imperal_id || uid,
+      id: uid,
+      email: me.email || '',
+      nickname: me.nickname || me.email?.split('@')[0] || 'User',
+      plan: me.plan || 'free',
+      plan_status: me.plan_status || 'active',
+      plan_renews: me.plan_renews,
+      dev_tier: me.dev_tier || 'standard',
+      member_since: me.member_since,
+    };
+  }
+
+  async getWallet(): Promise<{ balance: number; plan: string; status: string; cap: number; included_tokens: number; balance_tokens?: number }> {
+    const res = await this.request<Record<string, unknown>>('/v1/billing/wallet');
+    const balance = typeof res.balance === 'number' ? res.balance : (typeof res.balance_tokens === 'number' ? res.balance_tokens : 0);
+    return {
+      balance,
+      plan: (res.plan as string) || 'developer',
+      status: (res.status as string) || 'active',
+      cap: (res.cap as number) || 1000000,
+      included_tokens: (res.included_tokens as number) || 500000,
+      balance_tokens: balance,
+    };
+  }
+
+  async getActiveSessions(): Promise<Array<{ id: string; slot_id: string; repo_key: string; title: string; kind?: string; status?: 'active' | 'idle' | 'stopped' | 'running' | 'completed' | 'paused'; started?: string; terminal_online?: boolean }>> {
+    const raw = await this.request<unknown>('/v1/agent/sessions/active');
+    const items: Array<Record<string, unknown>> = Array.isArray(raw)
+      ? (raw as Array<Record<string, unknown>>)
+      : raw && typeof raw === 'object' && Array.isArray((raw as { sessions?: unknown }).sessions)
+        ? ((raw as { sessions: Array<Record<string, unknown>> }).sessions)
+        : [];
+    const allowedStatuses = new Set(['active', 'idle', 'stopped', 'running', 'completed', 'paused']);
+    return items
+      .map((item) => {
+        const id = String(item.session_id ?? item.id ?? '').trim();
+        if (!id) return null;
+        const slotId = String(item.slot ?? item.slot_id ?? '').trim();
+        const kind = typeof item.kind === 'string' ? item.kind : undefined;
+        const repoKey = String(item.repo_key ?? item.workspace ?? item.project ?? kind ?? '').trim();
+        const rawTitle = String(item.title ?? item.name ?? '').trim();
+        const title = rawTitle || (slotId ? `${kind || 'session'} · ${slotId}` : id);
+        const rawStatus = typeof item.status === 'string' ? item.status.toLowerCase() : undefined;
+        const status =
+          rawStatus && allowedStatuses.has(rawStatus)
+            ? (rawStatus as 'active' | 'idle' | 'stopped' | 'running' | 'completed' | 'paused')
+            : undefined;
+        return {
+          id,
+          slot_id: slotId,
+          repo_key: repoKey,
+          title,
+          kind,
+          status,
+          started: typeof item.started === 'string' ? item.started : undefined,
+          terminal_online: typeof item.terminal_online === 'boolean' ? item.terminal_online : undefined,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }
+
+  async createConversation(title: string, _roomId?: string): Promise<Record<string, unknown>> {
+    const body = { title, primary_surface: getClientSurface() };
+    return this.request('/v1/conversations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async sendChatMessage(params: {
+    text: string;
+    conversation_id?: string;
+    ext_id?: string;
+    attachments?: unknown[];
+    voice_mode?: 'off' | 'live';
+  }): Promise<{
+    ok: boolean;
+    message_id?: string;
+    assistant_message_id?: string;
+    workflow_id?: string;
+    surface?: string;
+    ts?: unknown;
+  }> {
+    const cleanText = String(params.text ?? '').trim();
+    if (!cleanText) {
+      throw new Error('Message text must not be empty');
+    }
+    const surface = getClientSurface();
+    const body: Record<string, unknown> = {
+      text: cleanText,
+      surface,
+    };
+    const cid = typeof params.conversation_id === 'string' ? params.conversation_id.trim() : '';
+    if (cid && /^[A-Za-z0-9_-]{1,128}$/.test(cid)) {
+      body.conversation_id = cid;
+    }
+    const eid = typeof params.ext_id === 'string' ? params.ext_id.trim() : '';
+    if (eid && /^[A-Za-z0-9_.-]{1,128}$/.test(eid)) {
+      body.ext_id = eid;
+    }
+    if (Array.isArray(params.attachments) && params.attachments.length > 0) {
+      const validAtt = params.attachments
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+        .slice(0, 20);
+      if (validAtt.length > 0) {
+        body.attachments = validAtt;
+      }
+    }
+    if (params.voice_mode === 'live' || params.voice_mode === 'off') {
+      body.voice_mode = params.voice_mode;
+    }
+
+    try {
+      return await this.request('/v1/chat/send', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      if (
+        surface === 'ios' &&
+        err instanceof ApiRequestError &&
+        err.status === 400 &&
+        /surface/i.test(err.detail || err.message)
+      ) {
+        return this.request('/v1/chat/send', {
+          method: 'POST',
+          body: JSON.stringify({ ...body, surface: 'ios-phone' }),
+        });
+      }
+      throw err;
+    }
+  }
+
+  private extractUserIdFromToken(): string | null {
+    if (!this.token) return null;
+    const parts = this.token.split('.');
+    if (parts.length < 2) return null;
+    try {
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const json = atob(padded);
+      const claims = JSON.parse(json) as Record<string, unknown>;
+      const candidate = claims.user_id ?? claims.imperal_id ?? claims.sub;
+      return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async uploadChatFile(params: {
+    name: string;
+    mime_type?: string;
+    size: number;
+    data_base64: string;
+    user_id?: string;
+  }): Promise<ChatFileUploadResult> {
+    if (params.data_base64.length > 38 * 1024 * 1024) {
+      return {
+        ok: false,
+        status: 413,
+        payment_required: false,
+        items: [],
+        rejected: [{ name: params.name, reason: 'File exceeds 29 MB upload limit' }],
+        error: 'File exceeds 29 MB upload limit',
+      };
+    }
+
+    let userId = params.user_id?.trim() || this.extractUserIdFromToken();
+    if (!userId) {
+      const me = await this.getMe();
+      userId = me.user_id || me.imperal_id || me.id || '';
+    }
+    if (!userId) {
+      throw new Error('Could not resolve user_id for file upload');
+    }
+
+    const mime = (params.mime_type || '').trim() || 'application/octet-stream';
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (this.token) {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
+
+    const resp = await gatewayFetch(`${this.baseUrl}/v1/extensions/file-reader/call`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        user_id: userId,
+        function: 'receive_files',
+        params: {
+          files: [
+            {
+              data_base64: params.data_base64,
+              name: params.name,
+              mime_type: mime,
+              size: params.size,
+            },
+          ],
+        },
+      }),
+    });
+
+    const status = resp.status;
+    const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    const extractMsg = (): string | undefined => {
+      for (const k of ['detail', 'error', 'message', 'summary']) {
+        const v = payload[k];
+        if (typeof v === 'string' && v.trim()) return v.trim();
+      }
+      return undefined;
+    };
+
+    if (status === 402) {
+      return {
+        ok: false,
+        status: 402,
+        payment_required: true,
+        items: [],
+        rejected: [],
+        error: extractMsg() || 'File Reader subscription required (HTTP 402)',
+      };
+    }
+
+    if (status < 200 || status >= 300) {
+      return {
+        ok: false,
+        status,
+        payment_required: false,
+        items: [],
+        rejected: [],
+        error: extractMsg() || `Gateway HTTP ${status}`,
+      };
+    }
+
+    const extStatus = typeof payload.status === 'string' ? payload.status : undefined;
+    const data =
+      payload.data && typeof payload.data === 'object'
+        ? (payload.data as Record<string, unknown>)
+        : payload;
+
+    const rawItems = Array.isArray(data.items)
+      ? data.items
+      : Array.isArray(data.received)
+        ? data.received
+        : [];
+    const items: ChatUploadedAttachment[] = [];
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const el = raw as Record<string, unknown>;
+      const fidRaw = el.file_id ?? el.id;
+      if (typeof fidRaw !== 'string' || !fidRaw.trim()) continue;
+      const itemNameRaw = el.name ?? el.filename;
+      items.push({
+        file_id: fidRaw.trim(),
+        name:
+          typeof itemNameRaw === 'string' && itemNameRaw.trim()
+            ? itemNameRaw.trim()
+            : params.name,
+        mime_type: typeof el.mime_type === 'string' ? el.mime_type : mime,
+        size: typeof el.size === 'number' ? el.size : params.size,
+      });
+    }
+
+    const rejected: ChatFileUploadRejected[] = Array.isArray(data.rejected)
+      ? (data.rejected as ChatFileUploadRejected[])
+      : [];
+    const rejectedReason = rejected[0]
+      ? [rejected[0].reason, rejected[0].message, rejected[0].error].find(
+          (v): v is string => typeof v === 'string' && v.trim().length > 0
+        )
+      : undefined;
+
+    const ok =
+      (extStatus ? extStatus === 'success' : true) &&
+      items.length > 0 &&
+      rejected.length === 0;
+
+    return {
+      ok,
+      status,
+      payment_required: false,
+      items,
+      rejected,
+      error: ok
+        ? undefined
+        : rejectedReason || extractMsg() || 'File upload rejected by File Reader',
+    };
+  }
+
+  async pollChatTurnLive(
+    assistantMessageId: string,
+    after: string = '0-0'
+  ): Promise<{
+    assistant_message_id?: string;
+    phase?: string;
+    delta?: string;
+    text?: string;
+    done?: boolean;
+    error?: string | null;
+    cursor?: string;
+  }> {
+    const afterPattern = /^[0-9]{1,20}-[0-9]{1,10}$/;
+    const cursor = after && afterPattern.test(after.trim()) ? after.trim() : '0-0';
+    return this.request(
+      `/v1/chat/turn/${encodeURIComponent(assistantMessageId)}/live?after=${encodeURIComponent(cursor)}`
+    );
+  }
+
+  async stopChatTurn(params?: {
+    assistant_message_id?: string;
+    workflow_id?: string;
+    conversation_id?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request('/v1/chat/stop', {
+      method: 'POST',
+      body: JSON.stringify(params || {}),
+    });
+  }
+
+  async getChatMessages(limit: number = 50): Promise<Record<string, unknown>> {
+    return this.request(`/v1/chat/messages?limit=${encodeURIComponent(String(limit))}`);
+  }
+
+  async streamChatTurn(
+    assistantMessageId: string,
+    options: {
+      after?: string;
+      signal?: AbortSignal;
+      onEvent?: (evt: { id: string; event: string; data: Record<string, unknown> }) => void;
+      onError?: (err: Error) => void;
+      onDone?: () => void;
+    } = {}
+  ): Promise<{ lastId: string; closedByEof: boolean; events: string[] }> {
+    const { signal, onEvent, onError, onDone } = options;
+    const afterPattern = /^[0-9]{1,20}-[0-9]{1,10}$/;
+    let after = options.after && afterPattern.test(options.after) ? options.after : '0-0';
+    const seenEvents: string[] = [];
+    let reopened = 0;
+    let closedByEof = false;
+    let sawDone = false;
+
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+    };
+    if (this.token) {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
+
+    try {
+      while (true) {
+        if (signal?.aborted) break;
+        const url = `${this.baseUrl}/v1/chat/turn/${encodeURIComponent(assistantMessageId)}/stream?after=${encodeURIComponent(after)}`;
+        let response = await fetch(url, {
+          method: 'GET',
+          headers,
+          signal,
+        });
+
+        if (response.status === 401) {
+          const fresh = await this.refreshTokenOnUnauthorized();
+          if (fresh) {
+            headers['Authorization'] = `Bearer ${fresh}`;
+            response = await fetch(url, {
+              method: 'GET',
+              headers,
+              signal,
+            });
+          }
+        }
+
+        if (!response.ok) {
+          let detail = `${response.status} ${response.statusText}`;
+          try {
+            const body = await response.json();
+            detail = body.detail || body.message || detail;
+          } catch {
+            // fallback
+          }
+          throw new Error(`API Error [${response.status}]: ${detail}`);
+        }
+
+        if (!response.body || typeof response.body.getReader !== 'function') {
+          break;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let curId = '';
+        let curEvent = 'message';
+        let dataLines: string[] = [];
+        let reopenAfter: string | null = null;
+        let failedReopen = false;
+
+        const dispatch = () => {
+          if (dataLines.length === 0 && !curId && curEvent === 'message') return;
+          const eid = curId || after;
+          if (afterPattern.test(eid)) after = eid;
+          const raw = dataLines.join('\n');
+          dataLines = [];
+          const evType = curEvent || 'message';
+          curEvent = 'message';
+          curId = '';
+
+          let parsed: Record<string, unknown> = {};
+          if (raw.trim()) {
+            try {
+              parsed = JSON.parse(raw) as Record<string, unknown>;
+            } catch {
+              parsed = { raw };
+            }
+          }
+          if (evType === 'done') {
+            sawDone = true;
+          }
+          seenEvents.push(evType);
+          onEvent?.({ id: eid, event: evType, data: parsed });
+        };
+
+        const abortHandler = () => {
+          reader.cancel().catch(() => {});
+        };
+        signal?.addEventListener('abort', abortHandler, { once: true });
+
+        let readError: unknown = null;
+        try {
+          while (true) {
+            if (signal?.aborted) {
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            let idx: number;
+            while ((idx = buffer.indexOf('\n')) !== -1) {
+              const line = buffer.slice(0, idx).replace(/\r$/, '');
+              buffer = buffer.slice(idx + 1);
+
+              if (!line) {
+                dispatch();
+                continue;
+              }
+              if (line.startsWith(':')) {
+                const comment = line.slice(1).trim();
+                if (comment.startsWith('reopen after=')) {
+                  const candidate = comment.slice('reopen after='.length).trim();
+                  if (afterPattern.test(candidate)) reopenAfter = candidate;
+                } else if (comment.startsWith('failed, reopen')) {
+                  failedReopen = true;
+                }
+                continue;
+              }
+              if (line.startsWith('id:')) {
+                curId = line.slice(3).trim();
+              } else if (line.startsWith('event:')) {
+                curEvent = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+          }
+          dispatch();
+        } catch (err: unknown) {
+          if (signal?.aborted) {
+            throw err;
+          }
+          readError = err;
+        } finally {
+          signal?.removeEventListener('abort', abortHandler);
+          reader.releaseLock();
+        }
+
+        if (sawDone) {
+          closedByEof = true;
+          break;
+        }
+        if (reopenAfter && reopened < 8) {
+          reopened += 1;
+          after = reopenAfter;
+          continue;
+        }
+        if (readError !== null) {
+          if (reopened < 8) {
+            reopened += 1;
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          throw readError instanceof Error ? readError : new Error(String(readError));
+        }
+        if (failedReopen && reopened < 3) {
+          reopened += 1;
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        break;
+      }
+
+      onDone?.();
+      return { lastId: after, closedByEof, events: seenEvents };
+    } catch (err: unknown) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      onError?.(errorObj);
+      throw errorObj;
+    }
+  }
+
+  async streamSessionMessage(
+    sessionId: string,
+    message: string,
+    options: {
+      signal?: AbortSignal;
+      onChunk?: (chunk: string) => void;
+      onError?: (err: Error) => void;
+      onDone?: () => void;
+    } = {}
+  ): Promise<string> {
+    const { signal, onChunk, onError, onDone } = options;
+    const url = `${this.baseUrl}/v1/agent/sessions/${encodeURIComponent(sessionId)}/message`;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    };
+    if (this.token) {
+      headers['Authorization'] = `Bearer ${this.token}`;
+    }
+
+    try {
+      let response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ message, stream: true }),
+        signal,
+      });
+
+      if (response.status === 401) {
+        const fresh = await this.refreshTokenOnUnauthorized();
+        if (fresh) {
+          headers['Authorization'] = `Bearer ${fresh}`;
+          response = await fetch(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ message, stream: true }),
+            signal,
+          });
+        }
+      }
+
+      if (!response.ok) {
+        throw new Error(`Session message failed with HTTP ${response.status}`);
+      }
+
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let fullText = '';
+        let buffer = '';
+
+        const abortHandler = () => {
+          reader.cancel().catch(() => {});
+        };
+        signal?.addEventListener('abort', abortHandler, { once: true });
+
+        try {
+          while (true) {
+            if (signal?.aborted) {
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (trimmed.startsWith('data:')) {
+                const dataStr = trimmed.slice(5).trim();
+                if (dataStr === '[DONE]') continue;
+                try {
+                  const parsed = JSON.parse(dataStr);
+                  const delta = parsed.delta || parsed.text || parsed.content || '';
+                  if (delta) {
+                    fullText += delta;
+                    onChunk?.(delta);
+                  }
+                } catch {
+                  if (dataStr) {
+                    fullText += dataStr;
+                    onChunk?.(dataStr);
+                  }
+                }
+              }
+            }
+          }
+        } finally {
+          signal?.removeEventListener('abort', abortHandler);
+          reader.releaseLock();
+        }
+        onDone?.();
+        return fullText;
+      } else {
+        const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+        const reply = (json.reply || json.text || json.message || '') as string;
+        onChunk?.(reply);
+        onDone?.();
+        return reply;
+      }
+    } catch (err: unknown) {
+      if (signal?.aborted) {
+        throw err;
+      }
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      onError?.(errorObj);
+      throw errorObj;
+    }
+  }
+
+  private sanitizeHttpUrl(raw: unknown): string | undefined {
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.href;
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  private normalizeMarketplaceApp(raw: Record<string, unknown>): ExtensionApp {
+    const appId = String(raw.app_id || raw.id || '').trim();
+    const displayName = String(raw.display_name || raw.title || raw.name || appId);
+    const shortDesc = String(raw.short_description || raw.description || '');
+    const longDesc = typeof raw.long_description === 'string' ? raw.long_description : undefined;
+    const isInstalled =
+      typeof raw.is_installed === 'boolean'
+        ? raw.is_installed
+        : typeof raw.installed === 'boolean'
+          ? raw.installed
+          : undefined;
+    const devName = String(raw.developer_name || raw.developer_nickname || raw.author || '');
+    const tools = Array.isArray(raw.tools)
+      ? raw.tools
+          .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+          .map((t) => ({
+            name: String(t.name || '').trim(),
+            description: typeof t.description === 'string' ? t.description : undefined,
+            price: typeof t.price === 'number' && Number.isFinite(t.price) ? t.price : undefined,
+          }))
+          .filter((t) => t.name.length > 0)
+      : undefined;
+    return {
+      ...(raw as Partial<ExtensionApp>),
+      id: typeof raw.id === 'string' ? raw.id : appId,
+      app_id: appId,
+      display_name: displayName,
+      title: typeof raw.title === 'string' ? raw.title : displayName,
+      name: typeof raw.name === 'string' ? raw.name : displayName,
+      short_description: shortDesc,
+      description: typeof raw.description === 'string' ? raw.description : shortDesc,
+      long_description: longDesc,
+      category: String(raw.category || ''),
+      category_id: typeof raw.category_id === 'string' ? raw.category_id : undefined,
+      category_name: typeof raw.category_name === 'string' ? raw.category_name : undefined,
+      category_icon: typeof raw.category_icon === 'string' ? raw.category_icon : undefined,
+      category_group: typeof raw.category_group === 'string' ? raw.category_group : undefined,
+      website_url: this.sanitizeHttpUrl(raw.website_url),
+      support_url: this.sanitizeHttpUrl(raw.support_url),
+      git_url: this.sanitizeHttpUrl(raw.git_url),
+      pricing_model: String(raw.pricing_model || 'free'),
+      install_count: Number(raw.install_count ?? 0) || 0,
+      total_actions: Number(raw.total_actions ?? 0) || 0,
+      avg_rating: Number(raw.avg_rating ?? 0) || 0,
+      review_count: Number(raw.review_count ?? 0) || 0,
+      featured: Boolean(raw.featured),
+      tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
+      developer_id: String(raw.developer_id || ''),
+      developer_name: devName,
+      developer_nickname: typeof raw.developer_nickname === 'string' ? raw.developer_nickname : undefined,
+      tools,
+      tool_count: typeof raw.tool_count === 'number' ? raw.tool_count : tools?.length,
+      version: typeof raw.version === 'string' ? raw.version : undefined,
+      changelog: typeof raw.changelog === 'string' ? raw.changelog : undefined,
+      is_installed: isInstalled,
+      installed: isInstalled,
+      is_system: typeof raw.is_system === 'boolean' ? raw.is_system : undefined,
+      system: typeof raw.system === 'boolean' ? raw.system : undefined,
+      hidden: typeof raw.hidden === 'boolean' ? raw.hidden : undefined,
+      is_hidden: typeof raw.is_hidden === 'boolean' ? raw.is_hidden : undefined,
+      internal: typeof raw.internal === 'boolean' ? raw.internal : undefined,
+      is_internal: typeof raw.is_internal === 'boolean' ? raw.is_internal : undefined,
+      is_public: typeof raw.is_public === 'boolean' ? raw.is_public : undefined,
+      listed: typeof raw.listed === 'boolean' ? raw.listed : undefined,
+      published: typeof raw.published === 'boolean' ? raw.published : undefined,
+      visibility: typeof raw.visibility === 'string' ? raw.visibility : undefined,
+      status: typeof raw.status === 'string' ? raw.status : undefined,
+      created_at: String(raw.created_at || ''),
+    };
+  }
+
+  getMarketplaceAppIconUrl(appId: string): string {
+    const cleanId = appId.trim();
+    if (!cleanId) return '';
+    return `${this.baseUrl}/v1/marketplace/apps/${encodeURIComponent(cleanId)}/icon`;
+  }
+
+  async getMarketplaceAppsPage(params: {
+    search?: string;
+    category?: string;
+    sort?: 'installs' | 'actions' | 'rating' | 'newest' | 'name';
+    page?: number;
+    per_page?: number;
+  } = {}): Promise<MarketplaceListResponse> {
+    const qs = new URLSearchParams();
+    qs.set('sort', params.sort || 'installs');
+    qs.set('page', String(Math.max(1, params.page ?? 1)));
+    qs.set('per_page', String(Math.min(500, Math.max(1, params.per_page ?? 50))));
+    if (params.category && params.category !== 'all') {
+      qs.set('category', params.category);
+    }
+    if (params.search && params.search.trim()) {
+      qs.set('search', params.search.trim());
+    }
+
+    const data = await this.request<
+      | ExtensionApp[]
+      | {
+          apps?: Array<Record<string, unknown>>;
+          extensions?: Array<Record<string, unknown>>;
+          total?: number;
+          page?: number;
+          per_page?: number;
+          pages?: number;
+        }
+    >(`/v1/marketplace/apps?${qs.toString()}`);
+
+    const rawList = Array.isArray(data)
+      ? (data as unknown as Array<Record<string, unknown>>)
+      : (data.apps ?? data.extensions ?? []);
+    const apps = filterMarketplaceCatalogApps(
+      rawList.map((item) => this.normalizeMarketplaceApp(item))
+    );
+
+    const total = Array.isArray(data) ? apps.length : Number(data.total ?? apps.length) || apps.length;
+    const page = Array.isArray(data) ? 1 : Number(data.page ?? (params.page ?? 1)) || 1;
+    const perPage = Array.isArray(data) ? apps.length || 50 : Number(data.per_page ?? (params.per_page ?? 50)) || 50;
+    const pages = Array.isArray(data) ? 1 : Math.max(1, Number(data.pages ?? 1) || 1);
+
+    return { apps, total, page, per_page: perPage, pages };
+  }
+
+  async getMarketplaceApps(options?: {
+    sort?: 'installs' | 'actions' | 'rating' | 'newest' | 'name';
+    onFirstPage?: (apps: ExtensionApp[], meta: { total: number; pages: number }) => void;
+  }): Promise<ExtensionApp[]> {
+    const sort = options?.sort || 'installs';
+    const first = await this.getMarketplaceAppsPage({ sort, page: 1, per_page: 50 });
+    const seen = new Map<string, ExtensionApp>();
+    for (const app of first.apps as ExtensionApp[]) {
+      seen.set(app.app_id, app);
+    }
+    const firstMerged = Array.from(seen.values());
+    options?.onFirstPage?.(firstMerged, { total: first.total, pages: first.pages });
+
+    const maxPages = Math.min(first.pages, 20);
+    for (let page = 2; page <= maxPages; page++) {
+      const next = await this.getMarketplaceAppsPage({ sort, page, per_page: 50 });
+      for (const app of next.apps as ExtensionApp[]) {
+        if (!seen.has(app.app_id)) {
+          seen.set(app.app_id, app);
+        }
+      }
+      if (next.apps.length === 0) break;
+    }
+
+    return Array.from(seen.values());
+  }
+
+  async getMarketplaceCategories(lang = 'en', includeAll = true): Promise<MarketplaceCategoryCount[]> {
+    const qs = new URLSearchParams();
+    if (lang) qs.set('lang', lang);
+    if (includeAll) qs.set('all', 'true');
+    const data = await this.request<
+      MarketplaceCategoryCount[] | { categories?: MarketplaceCategoryCount[] }
+    >(`/v1/marketplace/categories?${qs.toString()}`);
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data.categories)
+        ? data.categories
+        : [];
+    return filterMarketplaceCategories(list);
+  }
+
+  async getMarketplaceAppDetail(appId: string): Promise<ExtensionApp> {
+    const data = await this.request<Record<string, unknown>>(
+      `/v1/marketplace/apps/${encodeURIComponent(appId.trim())}`
+    );
+    return this.normalizeMarketplaceApp(data);
+  }
+
+  async getMarketplaceAppReviews(appId: string, limit = 20): Promise<MarketplaceReview[]> {
+    const data = await this.request<
+      MarketplaceReview[] | { reviews?: MarketplaceReview[]; items?: MarketplaceReview[] }
+    >(`/v1/marketplace/apps/${encodeURIComponent(appId.trim())}/reviews?limit=${Math.min(50, Math.max(1, limit))}`);
+    if (Array.isArray(data)) return data;
+    return data.reviews ?? data.items ?? [];
+  }
+
+  async installExtension(appId: string): Promise<unknown> {
+    return this.request(`/v1/marketplace/apps/${encodeURIComponent(appId.trim())}/install`, {
+      method: 'POST',
+    });
+  }
+
+  async uninstallExtension(appId: string): Promise<unknown> {
+    return this.request(`/v1/marketplace/apps/${encodeURIComponent(appId.trim())}/install`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getInstalledExtensions(): Promise<ExtensionApp[]> {
+    const data = await this.request<
+      | Array<Record<string, unknown>>
+      | { apps?: Array<Record<string, unknown>>; extensions?: Array<Record<string, unknown>> }
+    >('/v1/me/extensions');
+    const rawList = Array.isArray(data) ? data : (data.extensions ?? data.apps ?? []);
+    const hiddenMetaIds = new Set(['marketplace', 'system', 'kernel', 'gateway', 'auth']);
+    return rawList
+      .map((item) => this.normalizeMarketplaceApp(item))
+      .filter((app) => {
+        if (!app.app_id) return false;
+        const id = app.app_id.toLowerCase();
+        if (hiddenMetaIds.has(id)) return false;
+        if (app.hidden === true || app.is_hidden === true) return false;
+        const rawRec = app as unknown as Record<string, unknown>;
+        const isOwner = rawRec.is_owner === true;
+        const isSystem =
+          app.is_system === true ||
+          app.system === true ||
+          (app.category || '').trim().toLowerCase() === 'system';
+        if (app.is_installed === false && !isOwner && !isSystem) return false;
+        return true;
+      });
+  }
+
+  async callExtension(appId: string, fnOrAction: string, params: Record<string, unknown> = {}, userId?: string): Promise<unknown> {
+    let resolvedUserId = userId?.trim() || this.extractUserIdFromToken() || '';
+    if (!resolvedUserId) {
+      try {
+        const me = await this.getMe();
+        resolvedUserId = String(me.user_id || me.imperal_id || me.id || '').trim();
+      } catch {
+        // leave empty if unauthenticated
+      }
+    }
+    const payload: Record<string, unknown> = {
+      function: fnOrAction,
+      action: fnOrAction,
+      params,
+    };
+    if (resolvedUserId) {
+      payload.user_id = resolvedUserId;
+    }
+    return this.request(`/v1/extensions/${encodeURIComponent(appId)}/call`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async toggleExtensionEnabled(appId: string, enabled: boolean): Promise<{ ok: boolean }> {
+    if (enabled) {
+      await this.request(`/v1/me/extensions/disable/${encodeURIComponent(appId)}`, {
+        method: 'DELETE',
+      });
+    } else {
+      await this.request('/v1/me/extensions/disable', {
+        method: 'POST',
+        body: JSON.stringify({ app_id: appId }),
+      });
+    }
+    return { ok: true };
+  }
+
+  async listAutomations(): Promise<unknown> {
+    return this.request('/v1/automations');
+  }
+
+  async pauseAutomation(automationId: string): Promise<unknown> {
+    return this.request(`/v1/automations/${encodeURIComponent(automationId)}/pause`, {
+      method: 'POST',
+    });
+  }
+
+  async resumeAutomation(automationId: string): Promise<unknown> {
+    return this.request(`/v1/automations/${encodeURIComponent(automationId)}/resume`, {
+      method: 'POST',
+    });
+  }
+
+  async deleteAutomation(automationId: string): Promise<{ ok: boolean }> {
+    await this.request(`/v1/automations/${encodeURIComponent(automationId)}`, {
+      method: 'DELETE',
+    });
+    return { ok: true };
+  }
+
+  async listVoices(): Promise<unknown> {
+    return this.request('/v1/voice/voices');
+  }
+
+  async getVoiceReplyPref(): Promise<{ reply_mode: string; voice?: string }> {
+    return this.request('/v1/voice/reply-pref');
+  }
+
+  async setVoiceReplyPref(replyMode: string, voice?: string): Promise<{ reply_mode: string; voice?: string }> {
+    const body: Record<string, unknown> = { reply_mode: replyMode };
+    if (voice && voice.trim()) body.voice = voice.trim();
+    return this.request('/v1/voice/reply-pref', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async transcribeAudio(
+    blob: Blob,
+    filename = 'voice.webm'
+  ): Promise<{ text?: string; transcript?: string }> {
+    const form = new FormData();
+    form.append('audio', blob, filename);
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    let response = await fetch(`${this.baseUrl}/v1/voice/stt`, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    if (response.status === 401) {
+      const fresh = await this.refreshTokenOnUnauthorized();
+      if (fresh) {
+        headers['Authorization'] = `Bearer ${fresh}`;
+        const retryForm = new FormData();
+        retryForm.append('audio', blob, filename);
+        response = await fetch(`${this.baseUrl}/v1/voice/stt`, {
+          method: 'POST',
+          headers,
+          body: retryForm,
+        });
+      }
+    }
+    if (!response.ok) {
+      const txt = await response.text().catch(() => '');
+      throw new ApiRequestError(response.status, txt || `HTTP ${response.status}`);
+    }
+    return (await response.json()) as { text?: string; transcript?: string };
+  }
+
+  async speakText(params: {
+    text?: string;
+    message_id?: string;
+    voice?: string;
+    mode?: 'live' | 'standard';
+    stream?: boolean;
+    turn_id?: string;
+  }): Promise<{ audio_blob: Blob; content_type: string }> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Imperal-Surface': getClientSurface(),
+    };
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+
+    const isLive = params.mode === 'live';
+    const basePayload: Record<string, unknown> = {};
+    if (params.text !== undefined) basePayload.text = params.text;
+    if (params.message_id !== undefined) basePayload.message_id = params.message_id;
+    if (params.voice !== undefined) basePayload.voice = params.voice;
+
+    const livePayload: Record<string, unknown> = { ...basePayload };
+    if (isLive) {
+      livePayload.mode = 'live';
+      livePayload.stream = params.stream ?? true;
+      const tid = typeof params.turn_id === 'string' ? params.turn_id.trim() : '';
+      if (tid) livePayload.turn_id = tid;
+    }
+
+    const primaryUrl = isLive
+      ? `${this.baseUrl}/v1/voice/speak/live`
+      : `${this.baseUrl}/v1/voice/speak`;
+
+    let response = await gatewayFetch(primaryUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(isLive ? livePayload : basePayload),
+      responseBase64: true,
+    });
+
+    if (isLive && (response.status === 404 || response.status === 405)) {
+      response = await gatewayFetch(`${this.baseUrl}/v1/voice/speak`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(basePayload),
+        responseBase64: true,
+      });
+    }
+
+    if (!response.ok) {
+      const txt = await response.text().catch(() => '');
+      throw new ApiRequestError(response.status, txt || `HTTP ${response.status}`);
+    }
+    const contentType = response.headers.get('content-type') || 'audio/mpeg';
+    const blob = await response.blob();
+    return { audio_blob: blob, content_type: contentType };
+  }
+
+  async getAgentsRoom(): Promise<unknown> {
+    return this.request('/v1/agents');
+  }
+
+  async renameConversation(conversationId: string, title: string): Promise<unknown> {
+    return this.request(`/v1/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    });
+  }
+
+  async deleteConversation(conversationId: string): Promise<{ ok: boolean }> {
+    await this.request(`/v1/conversations/${encodeURIComponent(conversationId)}`, {
+      method: 'DELETE',
+    });
+    return { ok: true };
+  }
+
+  async activateConversation(conversationId: string): Promise<unknown> {
+    return this.request(`/v1/conversations/${encodeURIComponent(conversationId)}/activate`, {
+      method: 'POST',
+    });
+  }
+
+  async getOrchestraRooms(): Promise<{
+    status: number;
+    ok: boolean;
+    version: number;
+    rooms: Array<Record<string, unknown>>;
+    detail?: unknown;
+    error?: string | null;
+  }> {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    const response = await gatewayFetch(`${this.baseUrl}/v1/agents/rooms`, {
+      method: 'GET',
+      headers,
+    });
+    const status = response.status;
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await response.json()) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    if (response.ok) {
+      return {
+        status,
+        ok: Boolean(body.ok ?? true),
+        version: Number(body.version ?? 0) || 0,
+        rooms: Array.isArray(body.rooms) ? (body.rooms as Array<Record<string, unknown>>) : [],
+        detail: body.detail,
+        error: null,
+      };
+    }
+    const detail = body.detail;
+    const error =
+      typeof detail === 'string' && detail.trim()
+        ? detail.trim()
+        : detail && typeof detail === 'object' && typeof (detail as Record<string, unknown>).message === 'string'
+          ? String((detail as Record<string, unknown>).message)
+          : typeof body.error === 'string' && body.error.trim()
+            ? body.error.trim()
+            : status === 502
+              ? 'kernel did not respond (502)'
+              : status === 403
+                ? "a role is given with the user's own sign-in only (403)"
+                : `HTTP ${status}`;
+    return { status, ok: false, version: 0, rooms: [], detail, error };
+  }
+
+  async getOrchestraSessionRooms(sessionId: string): Promise<{
+    status: number;
+    ok: boolean;
+    version: number;
+    in: Array<Record<string, unknown>>;
+    detail?: unknown;
+    error?: string | null;
+  }> {
+    const sid = (sessionId || '').trim();
+    if (!sid) {
+      return { status: 200, ok: true, version: 0, in: [], error: null };
+    }
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    const response = await gatewayFetch(
+      `${this.baseUrl}/v1/agents/rooms/of/${encodeURIComponent(sid)}`,
+      {
+        method: 'GET',
+        headers,
+      }
+    );
+    const status = response.status;
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await response.json()) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    if (response.ok) {
+      return {
+        status,
+        ok: Boolean(body.ok ?? true),
+        version: Number(body.version ?? 0) || 0,
+        in: Array.isArray(body.in) ? (body.in as Array<Record<string, unknown>>) : [],
+        detail: body.detail,
+        error: null,
+      };
+    }
+    const detail = body.detail;
+    const error =
+      typeof detail === 'string' && detail.trim()
+        ? detail.trim()
+        : detail && typeof detail === 'object' && typeof (detail as Record<string, unknown>).message === 'string'
+          ? String((detail as Record<string, unknown>).message)
+          : typeof body.error === 'string' && body.error.trim()
+            ? body.error.trim()
+            : status === 502
+              ? 'kernel did not respond (502)'
+              : status === 403
+                ? "a role is given with the user's own sign-in only (403)"
+                : `HTTP ${status}`;
+    return { status, ok: false, version: 0, in: [], detail, error };
+  }
+
+  async actOrchestraRoom(params: {
+    op: 'open' | 'join' | 'leave' | 'order';
+    room: string;
+    version: number;
+    name?: string;
+    goal?: string;
+    board?: string;
+    session?: string;
+    role?: string;
+    order?: string[];
+  }): Promise<{
+    status: number;
+    ok: boolean;
+    version: number;
+    rooms: Array<Record<string, unknown>>;
+    conflict: boolean;
+    detail?: unknown;
+    error?: string | null;
+  }> {
+    const body: Record<string, unknown> = {
+      op: params.op,
+      room: params.room,
+      version: Math.trunc(params.version),
+    };
+    if (params.name !== undefined) body.name = params.name;
+    if (params.goal !== undefined) body.goal = params.goal;
+    if (params.board !== undefined) body.board = params.board;
+    if (params.session !== undefined) body.session = params.session;
+    if (params.role !== undefined) body.role = params.role;
+    if (params.order !== undefined) body.order = params.order;
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    const response = await gatewayFetch(`${this.baseUrl}/v1/agents/rooms/act`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    const status = response.status;
+    let respBody: Record<string, unknown> = {};
+    try {
+      respBody = (await response.json()) as Record<string, unknown>;
+    } catch {
+      respBody = {};
+    }
+    const detail = respBody.detail;
+    const detailObj = detail && typeof detail === 'object' ? (detail as Record<string, unknown>) : null;
+    if (response.ok) {
+      return {
+        status,
+        ok: Boolean(respBody.ok ?? true),
+        version: Number(respBody.version ?? 0) || 0,
+        rooms: Array.isArray(respBody.rooms)
+          ? (respBody.rooms as Array<Record<string, unknown>>)
+          : [],
+        conflict: false,
+        detail,
+        error: null,
+      };
+    }
+    const conflict = status === 409 || Boolean(detailObj?.conflict);
+    const conflictVersion = Number(detailObj?.version ?? respBody.version ?? 0) || 0;
+    const conflictRooms = Array.isArray(detailObj?.rooms)
+      ? (detailObj!.rooms as Array<Record<string, unknown>>)
+      : Array.isArray(respBody.rooms)
+        ? (respBody.rooms as Array<Record<string, unknown>>)
+        : [];
+    const error =
+      typeof detail === 'string' && detail.trim()
+        ? detail.trim()
+        : detailObj && typeof detailObj.message === 'string' && detailObj.message.trim()
+          ? detailObj.message.trim()
+          : detailObj && typeof detailObj.error === 'string' && detailObj.error.trim()
+            ? detailObj.error.trim()
+            : typeof respBody.error === 'string' && respBody.error.trim()
+              ? respBody.error.trim()
+              : status === 409
+                ? 'version conflict (409)'
+                : status === 502
+                  ? 'kernel did not respond (502)'
+                  : status === 403
+                    ? "a role is given with the user's own sign-in only (403)"
+                    : `HTTP ${status}`;
+    return {
+      status,
+      ok: false,
+      version: conflictVersion,
+      rooms: conflictRooms,
+      conflict,
+      detail,
+      error,
+    };
+  }
+
+  async saveCredentialsLocally(
+    accessToken: string,
+    refreshToken?: string,
+    expiresIn?: number,
+    email?: string,
+    userId?: string
+  ): Promise<void> {
+    this.setToken(accessToken);
+    const expiresAt = expiresIn ? Math.floor(Date.now() / 1000) + expiresIn : undefined;
+    const { invokeCommand } = await import('./bridge');
+    await invokeCommand('save_credentials', {
+      creds: {
+        access_token: accessToken,
+        refresh_token: refreshToken || '',
+        access_expires_at: expiresAt,
+        email: email || '',
+        user_id: userId || '',
+      },
+    });
+  }
+
+  async getStoredCredentials(): Promise<{ token: string; email: string; nickname?: string; plan?: string; plan_status?: string; user_id?: string } | null> {
+    const { invokeCommand } = await import('./bridge');
+    const creds = await invokeCommand<{
+      access_token?: string;
+      token?: string;
+      email?: string;
+      nickname?: string;
+      plan?: string;
+      plan_status?: string;
+      user_id?: string;
+    }>('get_credentials');
+    
+    const token = creds?.access_token || creds?.token;
+    if (token) {
+      this.setToken(token);
+      return {
+        token,
+        email: creds.email || '',
+        nickname: creds.nickname,
+        plan: creds.plan,
+        plan_status: creds.plan_status,
+        user_id: creds.user_id,
+      };
+    }
+    return null;
+  }
+
+  async clearStoredCredentials(): Promise<void> {
+    this.setToken(null);
+    const { invokeCommand } = await import('./bridge');
+    await invokeCommand('clear_credentials');
+  }
+
+  async logout(): Promise<void> {
+    await this.clearStoredCredentials();
+  }
+
+  // ─── Active Auth Sessions (/v1/auth/sessions*) ───────────────────────────
+
+  async listAuthSessions(): Promise<AuthSessionItem[]> {
+    const raw = await this.request<
+      | Array<Record<string, unknown>>
+      | { sessions?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }
+    >('/v1/auth/sessions', { method: 'GET' });
+    const list = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.sessions)
+        ? raw.sessions
+        : Array.isArray(raw?.items)
+          ? raw.items
+          : [];
+    const normalized: AuthSessionItem[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const sessionId =
+        typeof item.session_id === 'string' && item.session_id.trim()
+          ? item.session_id.trim()
+          : typeof item.id === 'string' && item.id.trim()
+            ? item.id.trim()
+            : '';
+      if (!sessionId) continue;
+      const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+      const ts = (v: unknown): number | string | undefined =>
+        typeof v === 'number' || (typeof v === 'string' && v.trim()) ? v : undefined;
+      normalized.push({
+        session_id: sessionId,
+        device_name:
+          str(item.device_name) ?? str(item.label) ?? str(item.name) ?? str(item.client_name),
+        surface: str(item.surface) ?? str(item.client_type),
+        platform: str(item.platform) ?? str(item.os),
+        ip_address: str(item.ip_address) ?? str(item.ip),
+        user_agent: str(item.user_agent),
+        created_at: ts(item.created_at) ?? ts(item.started_at),
+        last_seen_at: ts(item.last_seen_at) ?? ts(item.updated_at),
+        expires_at: ts(item.expires_at),
+        is_current: Boolean(item.is_current ?? item.current),
+        scopes: Array.isArray(item.scopes)
+          ? item.scopes.filter((s): s is string => typeof s === 'string')
+          : undefined,
+      });
+    }
+    return normalized.sort((a, b) => Number(Boolean(b.is_current)) - Number(Boolean(a.is_current)));
+  }
+
+  async revokeAuthSession(sessionId: string): Promise<{ ok: boolean; session_id: string }> {
+    const id = sessionId.trim();
+    const res = await this.request<{ ok?: boolean; session_id?: string }>(
+      `/v1/auth/sessions/${encodeURIComponent(id)}/revoke`,
+      { method: 'POST' }
+    );
+    return { ok: res?.ok !== false, session_id: res?.session_id || id };
+  }
+
+  async revokeOtherAuthSessions(): Promise<{ ok: boolean; revoked_count?: number }> {
+    const res = await this.request<{ ok?: boolean; revoked_count?: number; revoked?: number }>(
+      '/v1/auth/sessions/revoke-others',
+      { method: 'POST' }
+    );
+    return {
+      ok: res?.ok !== false,
+      revoked_count: typeof res?.revoked_count === 'number' ? res.revoked_count : res?.revoked,
+    };
+  }
+
+  // ─── Cloud Account-Synced BYOLLM (/v1/me/llm*) ───────────────────────────
+
+  async getMyLlmConfig(): Promise<CloudByollmConfig> {
+    return this.request<CloudByollmConfig>('/v1/me/llm', { method: 'GET' });
+  }
+
+  async updateMyLlmConfig(payload: CloudByollmUpdatePayload): Promise<CloudByollmConfig> {
+    return this.request<CloudByollmConfig>('/v1/me/llm', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async deleteMyLlmProviderKey(
+    provider: string
+  ): Promise<{ ok: boolean; provider: string; config: CloudByollmConfig }> {
+    return this.request<{ ok: boolean; provider: string; config: CloudByollmConfig }>(
+      `/v1/me/llm/keys/${encodeURIComponent(provider)}`,
+      { method: 'DELETE' }
+    );
+  }
+
+  async deleteMyLlmConfig(): Promise<{ ok: boolean; config: CloudByollmConfig }> {
+    return this.request<{ ok: boolean; config: CloudByollmConfig }>('/v1/me/llm', {
+      method: 'DELETE',
+    });
+  }
+
+  async listMyLlmModels(params?: {
+    provider?: string;
+    slot?: string;
+    refresh?: boolean;
+  }): Promise<CloudByollmModelsResponse> {
+    const qs = new URLSearchParams();
+    if (params?.provider) qs.set('provider', params.provider);
+    if (params?.slot) qs.set('slot', params.slot);
+    if (params?.refresh) qs.set('refresh', '1');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<CloudByollmModelsResponse>(`/v1/me/llm/models${suffix}`, {
+      method: 'GET',
+    });
+  }
+
+  async testMyLlm(payload: CloudByollmTestRequest): Promise<CloudByollmTestResponse> {
+    return this.request<CloudByollmTestResponse>('/v1/me/llm/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async startOpenRouterOAuth(callbackUrl: string): Promise<OpenRouterOAuthStartResponse> {
+    const res = await this.request<OpenRouterOAuthStartResponse>(
+      '/v1/me/llm/oauth/openrouter/start',
+      {
+        method: 'POST',
+        body: JSON.stringify({ callback_url: callbackUrl }),
+      }
+    );
+    const resolvedUrl = (res.authorize_url || res.auth_url || '').trim();
+    if (resolvedUrl) {
+      let parsed: URL;
+      try {
+        parsed = new URL(resolvedUrl);
+      } catch {
+        throw new Error('Invalid OpenRouter authorization URL returned by gateway');
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new Error('OpenRouter authorization URL must use HTTPS');
+      }
+    }
+    return {
+      ...res,
+      authorize_url: resolvedUrl,
+      auth_url: res.auth_url || resolvedUrl,
+    };
+  }
+
+  async exchangeOpenRouterOAuth(
+    code: string,
+    state: string
+  ): Promise<OpenRouterOAuthExchangeResponse> {
+    return this.request<OpenRouterOAuthExchangeResponse>('/v1/me/llm/oauth/openrouter/exchange', {
+      method: 'POST',
+      body: JSON.stringify({ code, state }),
+    });
+  }
+
+  async getTelegramStatus(): Promise<{ linked: boolean; username?: string | null; chat_id?: string | number | null }> {
+    return this.request('/v1/connectors/telegram/status');
+  }
+
+  async linkTelegram(): Promise<{ deep_link?: string; url?: string; ttl?: number; code?: string }> {
+    return this.request('/v1/connectors/telegram/link', { method: 'POST' });
+  }
+
+  async unlinkTelegram(): Promise<{ ok?: boolean; linked?: boolean }> {
+    return this.request('/v1/connectors/telegram/unlink', { method: 'POST' });
+  }
+}
+
+export const api = new ApiClient();

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Webbee Desktop requires microphone access for voice interactions and speech-to-text input.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Webbee Desktop uses speech recognition for hands-free voice commands and dictation.</string>
+</dict>
+</plist>

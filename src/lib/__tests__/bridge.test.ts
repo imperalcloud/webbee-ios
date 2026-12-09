@@ -1,0 +1,112 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { invokeCommand, isTauriRuntime } from '../bridge';
+
+describe('Bridge Subsystem', () => {
+  const originalWindow = (globalThis as unknown as { window?: unknown }).window;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    (globalThis as unknown as { window: Record<string, unknown> }).window = {};
+  });
+
+  afterEach(() => {
+    if (originalWindow !== undefined) {
+      (globalThis as unknown as { window?: unknown }).window = originalWindow;
+    } else {
+      delete (globalThis as unknown as { window?: unknown }).window;
+    }
+  });
+
+  it('detects pure browser / test runtime when __TAURI_INTERNALS__ is absent', () => {
+    expect(isTauriRuntime()).toBe(false);
+  });
+
+  it('returns empty MCP servers list in browser/test mode without sample data (Zero-Trust)', async () => {
+    const servers = await invokeCommand<Array<{ id: string; name: string }>>('get_mcp_servers');
+    expect(Array.isArray(servers)).toBe(true);
+    expect(servers).toEqual([]);
+  });
+
+  it('returns unconfigured BYOLLM config in browser/test mode without fabricated model', async () => {
+    const config = await invokeCommand<{ provider: string; model: string; status: string }>('get_byollm_config');
+    expect(config).toHaveProperty('provider', 'imperal_cloud');
+    expect(config).toHaveProperty('model', '');
+    expect(config).toHaveProperty('status', 'unavailable');
+  });
+
+  it('handles Zero-Trust unavailable test_mcp_server in browser/test mode', async () => {
+    const result = await invokeCommand<{ ok: boolean; error?: string }>('test_mcp_server', { id: 'mcp-1' });
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('недоступно');
+  });
+
+  it('handles Zero-Trust unavailable pty_spawn in browser/test mode', async () => {
+    const result = await invokeCommand<{ ok: boolean; error?: string; pty_id?: string }>('pty_spawn', { cols: 80, rows: 24 });
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('недоступно');
+    expect(result.pty_id).toBeUndefined();
+  });
+
+  it('never fabricates workspaces, rooms, or agents room nodes in browser/test mode', async () => {
+    const projects = await invokeCommand<unknown[]>('workspace_list_projects');
+    expect(projects).toEqual([]);
+
+    const room = await invokeCommand<{ ok: boolean; nodes: unknown[]; links: unknown[]; error?: string }>('get_agents_room');
+    expect(room.ok).toBe(false);
+    expect(room.nodes).toEqual([]);
+    expect(room.links).toEqual([]);
+    expect(room.error).toBe('недоступно');
+
+    const boards = await invokeCommand<{ ok: boolean; boards: unknown[]; error?: string }>('get_agents_boards');
+    expect(boards.ok).toBe(false);
+    expect(boards.boards).toEqual([]);
+    expect(boards.error).toBe('недоступно');
+  });
+
+  it('handles native desktop host bridge commands in browser/test mode', async () => {
+    const info = await invokeCommand<{ app_name: string; panel_url: string; mode: string }>('get_desktop_info');
+    expect(info.app_name).toBe('Webbee Desktop');
+    expect(info.panel_url).toBe('https://panel.imperal.io');
+    expect(info.mode).toBe('native-desktop');
+
+    const openRes = await invokeCommand<{ ok: boolean }>('open_desktop_tools', { tab: 'terminal' });
+    expect(openRes.ok).toBe(true);
+
+    const focusRes = await invokeCommand<{ ok: boolean }>('focus_panel_window');
+    expect(focusRes.ok).toBe(true);
+
+    const reloadRes = await invokeCommand<{ ok: boolean }>('reload_panel');
+    expect(reloadRes.ok).toBe(true);
+
+    const offlineRes = await invokeCommand<{ ok: boolean }>('open_offline_fallback');
+    expect(offlineRes.ok).toBe(true);
+  });
+
+  it('handles Zero-Trust unavailable chat_upload_file in browser/test mode', async () => {
+    const res = await invokeCommand<{
+      ok: boolean;
+      status: number;
+      payment_required: boolean;
+      items: unknown[];
+      error?: string;
+    }>('chat_upload_file', { name: 'a.txt', size: 3, data_base64: 'YWJj' });
+    expect(res.ok).toBe(false);
+    expect(res.status).toBe(503);
+    expect(res.payment_required).toBe(false);
+    expect(res.items).toEqual([]);
+  });
+
+  it('invokes Tauri IPC when running inside Tauri runtime', async () => {
+    const mockInvoke = vi.fn().mockResolvedValue({ success: true });
+    (globalThis as unknown as { window: { __TAURI_INTERNALS__: { invoke: typeof mockInvoke } } }).window = {
+      __TAURI_INTERNALS__: {
+        invoke: mockInvoke,
+      },
+    };
+
+    expect(isTauriRuntime()).toBe(true);
+    const res = await invokeCommand('greet', { name: 'Sister' });
+    expect(mockInvoke).toHaveBeenCalledWith('greet', { name: 'Sister' }, undefined);
+    expect(res).toEqual({ success: true });
+  });
+});

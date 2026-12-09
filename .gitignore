@@ -1,4 +1,22 @@
+# Dependencies & frontend build
+node_modules/
+dist/
+.pnpm-store/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/apple/build/
+src-tauri/gen/apple/Externals/
+src-tauri/gen/apple/webbee-ios.xcodeproj/xcuserdata/
+*.ipa
+*.xcarchive
+
+# macOS & IDE
 .DS_Store
-screenshots/*.png
-screenshots/*.json
-*.log
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local diagnostic screenshots
+screenshots/

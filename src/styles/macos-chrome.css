@@ -1,0 +1,109 @@
+/* ============================================================================
+ * Webbee Desktop — macOS Native Chrome & Traffic Lights Safe Insets
+ *
+ * Standalone stylesheet imported by `src/lib/macosIntegration.ts`.
+ * Does NOT modify `src/styles/index.css` or any shell component file.
+ *
+ * How it works:
+ * - On non-macOS (Linux / Windows / browser preview) all insets resolve to 0px.
+ * - On macOS with TitleBarStyle::Overlay (`data-macos-overlay-titlebar="true"`),
+ *   `:root` exposes `--macos-traffic-light-inset-left: 78px` and
+ *   `--macos-titlebar-height: 38px`.
+ * - When the macOS window enters native fullscreen (`data-macos-fullscreen="true"`),
+ *   the traffic lights move to the auto-hiding menu bar, so the left inset
+ *   collapses back to `0px` automatically.
+ * ============================================================================ */
+
+:root {
+  --macos-traffic-light-inset-left: 0px;
+  --macos-titlebar-height: 0px;
+}
+
+:root[data-macos-overlay-titlebar='true'] {
+  --macos-traffic-light-inset-left: 82px;
+  --macos-titlebar-height: 44px;
+}
+
+:root[data-macos-overlay-titlebar='true'][data-macos-fullscreen='true'] {
+  --macos-traffic-light-inset-left: 0px;
+  --macos-titlebar-height: 0px;
+}
+
+/* Utility classes for any shell header / sidebar top strip */
+.macos-titlebar-safe-left {
+  padding-left: var(--macos-traffic-light-inset-left);
+}
+
+.macos-titlebar-safe-top {
+  padding-top: var(--macos-titlebar-height);
+}
+
+.macos-titlebar-drag {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.macos-titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Apply macOS traffic-lights clearance directly on the top DWorkspaceShell header
+ * so NOTHING (neither sidebar toggles nor menu buttons) can ever collide with
+ * close / minimize / zoom buttons, and the whole bar acts as a native drag region. */
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header {
+  padding-left: max(var(--macos-traffic-light-inset-left), 12px) !important;
+  min-height: var(--macos-titlebar-height);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header button,
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header a,
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header input,
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header select,
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header textarea,
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header [role='button'],
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header [role='menu'],
+:root[data-macos-overlay-titlebar='true'] [data-testid='workspace-shell'] > header [data-macos-no-drag] {
+  -webkit-app-region: no-drag;
+}
+
+/* Standalone header bars (e.g. Tools window or Login screen) using data-macos-titlebar
+ * outside of workspace-shell still receive traffic-light clearance and drag region. */
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] {
+  padding-left: max(var(--macos-traffic-light-inset-left), 12px);
+  min-height: var(--macos-titlebar-height);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] button,
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] a,
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] input,
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] select,
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] [role='button'],
+:root[data-macos-overlay-titlebar='true'] header[data-macos-titlebar] [data-macos-no-drag] {
+  -webkit-app-region: no-drag;
+}
+
+/* Optional top-inset hook for a collapsed left sidebar rail whose top button
+ * sits directly under the macOS traffic lights */
+:root[data-macos-overlay-titlebar='true'] [data-macos-sidebar-top] {
+  padding-top: var(--macos-titlebar-height);
+}
+
+/* Desktop system window frame: clean edge-to-edge surface without an artificial double border around the header */
+.desktop-window-frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+  background-color: var(--imp-color-surface-0);
+}
+
+.desktop-window-frame > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
