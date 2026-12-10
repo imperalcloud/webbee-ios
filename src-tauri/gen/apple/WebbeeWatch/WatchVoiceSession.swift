@@ -12,35 +12,32 @@ enum WatchVoicePhase: Equatable {
     case error(String)
 }
 
-enum WatchVoiceMode: String, CaseIterable {
-    case live
-    case push
-
-    var title: String {
-        switch self {
-        case .live: return "Live"
-        case .push: return "Tap"
-        }
-    }
-}
-
+/// Core Live Conversation engine for standalone WebbeeWatch:
+/// - Hands-free Live mode (adaptive VAD silence commit) & Tap-to-talk mode
+/// - Instant barge-in (tap orb while speaking to interrupt TTS and start listening immediately)
+/// - Sentence-by-sentence streaming TTS during SSE generation with 1.0x–2.5x pitch-preserving playback speed
+/// - Real-time mic & speaker audio level telemetry for the Watch Voice Orb
 @MainActor
-final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelegate, AVAudioPlayerDelegate {
+final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelegate {
     @Published var phase: WatchVoicePhase = .idle
-    @Published var mode: WatchVoiceMode = .live
     @Published var audioLevel: Float = 0.0
     @Published var lastUserText: String = ""
     @Published var lastReplyText: String = ""
     @Published var conversationId: String? = nil
+    @Published var turnCount: Int = 0
 
-    private let authStore: WatchAuthStore
+    let authStore: WatchAuthStore
+    let settings: WatchSettingsStore
+
     private let gateway = WatchGatewayClient()
+    private let speaker = WatchStreamingSpeaker()
 
     private var recorder: AVAudioRecorder?
-    private var player: AVAudioPlayer?
     private var recordingURL: URL?
     private var meterTimer: Timer?
     private var activeTask: Task<Void, Never>?
+    private var replayTask: Task<Void, Never>?
+    private var isStoppedManually = false
 
     // VAD tracking for hands-free Live mode
     private var recordingStartedAt: Date = Date()
@@ -49,15 +46,59 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
     private var lastSpeechAt: Date?
 
     // Thresholds tuned for Apple Watch mic
-    private let speechPowerThresholdDb: Float = -34.0
-    private let silenceCommitSeconds: TimeInterval = 0.85
+    private let speechPowerThresholdDb: Float = -35.0
     private let minSpeechSeconds: TimeInterval = 0.22
     private let maxUtteranceSeconds: TimeInterval = 35.0
 
-    init(authStore: WatchAuthStore) {
-        self.authStore = authStore
-        super.init()
+    var isRu: Bool {
+        settings.resolvedIsRu(syncedPhoneLanguage: authStore.language)
     }
+
+    var mode: WatchVoiceMode {
+        settings.mode
+    }
+
+    init(authStore: WatchAuthStore, settings: WatchSettingsStore) {
+        self.authStore = authStore
+        self.settings = settings
+        super.init()
+        configureSpeakerCallbacks()
+    }
+
+    private func configureSpeakerCallbacks() {
+        speaker.onStartSpeaking = { [weak self] in
+            guard let self else { return }
+            self.phase = .speaking
+            self.playHaptic(.success)
+        }
+        speaker.onAudioLevel = { [weak self] level in
+            guard let self else { return }
+            if self.phase == .speaking {
+                self.audioLevel = level
+            }
+        }
+        speaker.onAllFinished = { [weak self] _ in
+            guard let self else { return }
+            self.audioLevel = 0
+            guard !self.isStoppedManually else {
+                self.phase = .idle
+                return
+            }
+            if self.settings.mode == .live && self.phase == .speaking {
+                // Seamless hands-free loop: listen for the next turn automatically
+                self.startListening()
+            } else if self.phase == .speaking || self.phase == .thinking {
+                self.phase = .idle
+            }
+        }
+    }
+
+    private func playHaptic(_ type: WKHapticType) {
+        guard settings.hapticsEnabled else { return }
+        WKInterfaceDevice.current().play(type)
+    }
+
+    // MARK: - User Actions
 
     func togglePrimaryAction() {
         switch phase {
@@ -66,8 +107,10 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         case .listening:
             finishListeningAndProcess()
         case .speaking:
-            // Barge-in: stop speaking and immediately listen again
-            stopPlayback()
+            // Instant barge-in: stop speaking and immediately listen again
+            speaker.interrupt()
+            replayTask?.cancel()
+            replayTask = nil
             startListening()
         case .transcribing, .thinking:
             // Cancel current turn
@@ -76,34 +119,128 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
     }
 
     func setMode(_ newMode: WatchVoiceMode) {
-        mode = newMode
-        WKInterfaceDevice.current().play(.click)
+        settings.mode = newMode
+        playHaptic(.click)
     }
 
-    func stopAll() {
+    @discardableResult
+    func cyclePlaybackSpeed() -> Double {
+        let next = settings.cyclePlaybackSpeed()
+        speaker.updatePlaybackRate(next)
+        playHaptic(.click)
+        return next
+    }
+
+    func updatePlaybackSpeed(_ speed: Double) {
+        settings.playbackSpeed = WatchSettingsStore.clampSpeed(speed)
+        speaker.updatePlaybackRate(settings.playbackSpeed)
+    }
+
+    func startNewConversation() {
+        stopAll(playStopHaptic: false)
+        conversationId = nil
+        lastUserText = ""
+        lastReplyText = ""
+        turnCount = 0
+        playHaptic(.click)
+    }
+
+    func stopAll(playStopHaptic: Bool = true) {
+        isStoppedManually = true
         activeTask?.cancel()
         activeTask = nil
+        replayTask?.cancel()
+        replayTask = nil
         stopMeterTimer()
         if let rec = recorder {
             rec.stop()
             rec.deleteRecording()
             recorder = nil
         }
-        stopPlayback()
+        cleanupTempRecording()
+        speaker.interrupt()
         audioLevel = 0
         phase = .idle
-        WKInterfaceDevice.current().play(.stop)
+        if playStopHaptic {
+            playHaptic(.stop)
+        }
     }
+
+    func loadAvailableVoices(force: Bool = false) async {
+        guard authStore.isAuthenticated else { return }
+        if !force && !settings.availableVoices.isEmpty { return }
+        settings.isLoadingVoices = true
+        defer { settings.isLoadingVoices = false }
+
+        guard let token = await authStore.ensureFreshAccessToken(force: false), !token.isEmpty else {
+            return
+        }
+        let gw = authStore.gatewayUrl
+        let refreshCb: @Sendable () async -> String? = { [weak self] in
+            guard let self else { return nil }
+            return await self.authStore.ensureFreshAccessToken(force: true)
+        }
+        let voices = await gateway.fetchVoices(
+            token: token,
+            gatewayUrl: gw,
+            onRefreshToken: refreshCb
+        )
+        if !voices.isEmpty {
+            settings.availableVoices = voices
+        }
+    }
+
+    func replayLastReply() {
+        let text = lastReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, authStore.isAuthenticated else { return }
+        stopAll(playStopHaptic: false)
+        isStoppedManually = false
+        phase = .thinking
+
+        let gw = authStore.gatewayUrl
+        let selectedVoice = settings.voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rate = settings.playbackSpeed
+
+        speaker.beginTurn(rate: rate)
+        replayTask = Task { [weak self] in
+            guard let self else { return }
+            guard let token = await self.authStore.ensureFreshAccessToken(force: false), !token.isEmpty else {
+                self.phase = .error(self.isRu ? "Нужен вход" : "Sign in required")
+                return
+            }
+            let refreshCb: @Sendable () async -> String? = { [weak self] in
+                guard let self else { return nil }
+                return await self.authStore.ensureFreshAccessToken(force: true)
+            }
+            self.speaker.enqueue(text: text) { [gateway = self.gateway] chunkText in
+                try? await gateway.speakText(
+                    text: chunkText,
+                    token: token,
+                    gatewayUrl: gw,
+                    voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                    mode: "live",
+                    stream: true,
+                    turnId: nil,
+                    onRefreshToken: refreshCb
+                )
+            }
+            self.speaker.markInputComplete()
+        }
+    }
+
+    // MARK: - Listening & VAD
 
     func startListening() {
         guard authStore.isAuthenticated else {
-            authStore.requestSyncFromPhone()
-            phase = .error("Open Webbee on iPhone")
-            WKInterfaceDevice.current().play(.failure)
+            phase = .error(isRu ? "Войди в Webbee" : "Sign in first")
+            playHaptic(.failure)
             return
         }
 
-        stopPlayback()
+        isStoppedManually = false
+        speaker.interrupt()
+        replayTask?.cancel()
+        replayTask = nil
         activeTask?.cancel()
         activeTask = nil
 
@@ -112,8 +249,8 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if !granted {
-                    self.phase = .error("Mic access required")
-                    WKInterfaceDevice.current().play(.failure)
+                    self.phase = .error(self.isRu ? "Нужен доступ к микрофону" : "Mic access required")
+                    self.playHaptic(.failure)
                     return
                 }
                 self.beginRecording()
@@ -141,7 +278,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 .appendingPathComponent("webbee_watch_\(UUID().uuidString).m4a")
             recordingURL = url
 
-            let settings: [String: Any] = [
+            let recSettings: [String: Any] = [
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
                 AVSampleRateKey: 16_000,
                 AVNumberOfChannelsKey: 1,
@@ -149,13 +286,13 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 AVEncoderBitRateKey: 32_000,
             ]
 
-            let rec = try AVAudioRecorder(url: url, settings: settings)
+            let rec = try AVAudioRecorder(url: url, settings: recSettings)
             rec.delegate = self
             rec.isMeteringEnabled = true
             rec.prepareToRecord()
             guard rec.record() else {
-                phase = .error("Recorder failed")
-                WKInterfaceDevice.current().play(.failure)
+                phase = .error(isRu ? "Ошибка записи" : "Recorder failed")
+                playHaptic(.failure)
                 return
             }
 
@@ -164,13 +301,13 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             speechDetected = false
             speechStartedAt = nil
             lastSpeechAt = nil
-            audioLevel = 0.08
+            audioLevel = 0.1
             phase = .listening
-            WKInterfaceDevice.current().play(.start)
+            playHaptic(.start)
             startMeterTimer()
         } catch {
-            phase = .error("Audio error")
-            WKInterfaceDevice.current().play(.failure)
+            phase = .error(isRu ? "Ошибка аудио" : "Audio error")
+            playHaptic(.failure)
         }
     }
 
@@ -199,7 +336,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         let now = Date()
         let elapsed = now.timeIntervalSince(recordingStartedAt)
 
-        if mode == .live {
+        if settings.mode == .live {
             if power >= speechPowerThresholdDb {
                 if !speechDetected {
                     speechDetected = true
@@ -212,8 +349,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 if speechDetected {
                     finishListeningAndProcess()
                 } else {
-                    // Restart silently if user didn't speak
-                    stopAll()
+                    stopAll(playStopHaptic: false)
                 }
                 return
             }
@@ -223,7 +359,8 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                let lastSpeech = lastSpeechAt {
                 let speechDur = lastSpeech.timeIntervalSince(startSpeech)
                 let silenceDur = now.timeIntervalSince(lastSpeech)
-                if speechDur >= minSpeechSeconds && silenceDur >= silenceCommitSeconds {
+                let silenceThreshold = settings.vadPause.silenceSeconds
+                if speechDur >= minSpeechSeconds && silenceDur >= silenceThreshold {
                     finishListeningAndProcess()
                 }
             }
@@ -231,6 +368,8 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             finishListeningAndProcess()
         }
     }
+
+    // MARK: - Turn Processing (STT -> SSE Stream -> Streaming Sentence TTS)
 
     private func finishListeningAndProcess() {
         stopMeterTimer()
@@ -253,10 +392,13 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
 
         let gatewayUrl = authStore.gatewayUrl
         let currentConvId = conversationId
-        let continueLive = (mode == .live)
+        let continueLive = (settings.mode == .live)
+        let shouldSpeak = settings.autoSpeak
+        let selectedVoice = settings.voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let playbackRate = settings.playbackSpeed
 
         phase = .transcribing
-        WKInterfaceDevice.current().play(.directionUp)
+        playHaptic(.directionUp)
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -267,10 +409,10 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 }
                 let refreshCallback: @Sendable () async -> String? = { [weak self] in
                     guard let self else { return nil }
-                    return await MainActor.run { self.authStore }.ensureFreshAccessToken(force: true)
+                    return await self.authStore.ensureFreshAccessToken(force: true)
                 }
 
-                let transcript = try await gateway.transcribe(
+                let transcript = try await self.gateway.transcribe(
                     audioData: audioData,
                     filename: "watch.m4a",
                     mimeType: "audio/mp4",
@@ -281,7 +423,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 try Task.checkCancellation()
 
                 guard !transcript.isEmpty else {
-                    if continueLive {
+                    if continueLive && !self.isStoppedManually {
                         self.startListening()
                     } else {
                         self.phase = .idle
@@ -290,69 +432,99 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 }
 
                 self.lastUserText = transcript
+                self.lastReplyText = ""
                 self.phase = .thinking
 
                 let latestToken = await self.authStore.ensureFreshAccessToken(force: false) ?? freshToken
-                let reply = try await gateway.sendAndAwaitReply(
+
+                var accumulator = WatchSentenceAccumulator()
+                var activeTurnId: String? = nil
+
+                if shouldSpeak {
+                    self.speaker.beginTurn(rate: playbackRate)
+                }
+
+                let enqueueSentence: (String) -> Void = { [weak self] sentence in
+                    guard let self, shouldSpeak, !self.isStoppedManually else { return }
+                    let turnIdSnapshot = activeTurnId
+                    self.speaker.enqueue(text: sentence) { [gateway = self.gateway] chunkText in
+                        guard let ttsToken = await self.authStore.ensureFreshAccessToken(force: false) else {
+                            return nil
+                        }
+                        return try? await gateway.speakText(
+                            text: chunkText,
+                            token: ttsToken,
+                            gatewayUrl: gatewayUrl,
+                            voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                            mode: "live",
+                            stream: true,
+                            turnId: turnIdSnapshot,
+                            onRefreshToken: refreshCallback
+                        )
+                    }
+                }
+
+                let reply = try await self.gateway.sendAndStreamReply(
                     text: transcript,
                     conversationId: currentConvId,
                     token: latestToken,
                     gatewayUrl: gatewayUrl,
-                    onRefreshToken: refreshCallback
+                    onRefreshToken: refreshCallback,
+                    onTurnCreated: { [weak self] cid, assistantMsgId in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if let cid, !cid.isEmpty {
+                                self.conversationId = cid
+                            }
+                            activeTurnId = assistantMsgId
+                        }
+                    },
+                    onPartialUpdate: { [weak self] partial in
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.isStoppedManually else { return }
+                            self.lastReplyText = partial
+                            if shouldSpeak {
+                                let readySentences = accumulator.consume(fullText: partial, isFinal: false)
+                                for sentence in readySentences {
+                                    enqueueSentence(sentence)
+                                }
+                            }
+                        }
+                    }
                 )
                 try Task.checkCancellation()
 
                 if let cid = reply.conversationId, !cid.isEmpty {
                     self.conversationId = cid
                 }
+                if let aid = reply.assistantMessageId, !aid.isEmpty {
+                    activeTurnId = aid
+                }
                 self.lastReplyText = reply.text
+                self.turnCount += 1
 
-                // Synthesize spoken answer
-                let ttsToken = await self.authStore.ensureFreshAccessToken(force: false) ?? latestToken
-                let ttsBytes = try await gateway.speakText(
-                    text: reply.text,
-                    token: ttsToken,
-                    gatewayUrl: gatewayUrl,
-                    mode: "live",
-                    stream: true,
-                    turnId: reply.assistantMessageId,
-                    onRefreshToken: refreshCallback
-                )
-                try Task.checkCancellation()
-
-                self.playReplyAudio(ttsBytes)
+                if shouldSpeak {
+                    let tailSentences = accumulator.consume(fullText: reply.text, isFinal: true)
+                    for sentence in tailSentences {
+                        enqueueSentence(sentence)
+                    }
+                    self.speaker.markInputComplete()
+                } else {
+                    self.playHaptic(.success)
+                    if continueLive && !self.isStoppedManually {
+                        self.startListening()
+                    } else {
+                        self.phase = .idle
+                    }
+                }
             } catch is CancellationError {
+                self.speaker.interrupt()
                 self.phase = .idle
             } catch {
+                self.speaker.interrupt()
                 self.phase = .error(error.localizedDescription)
-                WKInterfaceDevice.current().play(.failure)
+                self.playHaptic(.failure)
             }
-        }
-    }
-
-    private func playReplyAudio(_ data: Data) {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio)
-            try session.setActive(true)
-
-            let audioPlayer = try AVAudioPlayer(data: data)
-            audioPlayer.delegate = self
-            audioPlayer.prepareToPlay()
-            player = audioPlayer
-            phase = .speaking
-            WKInterfaceDevice.current().play(.success)
-            audioPlayer.play()
-        } catch {
-            // Even if speaker fails, reply text is visible on screen
-            phase = .idle
-        }
-    }
-
-    private func stopPlayback() {
-        if let p = player {
-            p.stop()
-            player = nil
         }
     }
 
@@ -360,19 +532,6 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         if let url = recordingURL {
             try? FileManager.default.removeItem(at: url)
             recordingURL = nil
-        }
-    }
-
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.player = nil
-            if self.mode == .live && self.phase == .speaking {
-                // Seamless hands-free loop: listen for the next turn
-                self.startListening()
-            } else {
-                self.phase = .idle
-            }
         }
     }
 }

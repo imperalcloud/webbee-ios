@@ -475,6 +475,8 @@ export interface CloudByollmModelSlot {
   provider: string;
   model: string;
   reasoning_effort: ReasoningEffort;
+  /** gateway b866bf6: the saved model was found in the user's catalog for this slot (false = not checked) */
+  verified?: boolean;
 }
 
 export interface CloudByollmAnswerCheckerSlot {
@@ -523,6 +525,10 @@ export interface CloudByollmModelItem {
   capabilities: CloudByollmModelCapabilities;
   pricing_per_1m?: CloudByollmModelPricing | null;
   created?: number | null;
+  /** gateway b866bf6: the slots this model may hold (main_model | fast_model | reasoning_model | answer_checker) */
+  eligible_slots?: string[];
+  /** present once the live test ran: true = it passed the kernel's own forced tool call, false = it failed */
+  verified?: boolean;
 }
 
 export type CloudByollmModel = CloudByollmModelItem;
@@ -540,6 +546,8 @@ export interface CloudByollmTestRequest {
   base_url?: string;
   model?: string;
   check_structured_output?: boolean;
+  /** main | fast | reasoning | checker (or the *_model / answer_checker names); default main */
+  slot?: string;
 }
 
 export interface CloudByollmTestResponse {
@@ -555,6 +563,7 @@ export interface CloudByollmTestResponse {
   models?: CloudByollmModelItem[];
   tools_supported?: boolean;
   structured_output_supported?: boolean;
+  slot?: string;
 }
 
 export interface CloudByollmUpdatePayload {

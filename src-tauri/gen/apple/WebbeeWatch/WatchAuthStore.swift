@@ -3,8 +3,19 @@ import Foundation
 import Security
 import WatchConnectivity
 
-/// Syncs and persists Imperal auth credentials on Apple Watch via WatchConnectivity + watchOS Keychain.
-/// Supports autonomous JWT refresh via `/v1/auth/refresh` using the synced `refresh_token`.
+enum WatchDeviceAuthState: Equatable {
+    case idle
+    case requesting
+    case waiting(userCode: String, verificationUri: String)
+    case authorized
+    case expired
+    case failed(String)
+}
+
+/// Manages Imperal authentication on Apple Watch from two sources:
+/// 1. Standalone RFC 8628 device-code + PKCE S256 sign-in directly on Watch (no iPhone required).
+/// 2. Automatic / on-demand WatchConnectivity credential sync from paired iPhone.
+/// Supports autonomous JWT refresh via `/v1/auth/refresh` persisted in watchOS Keychain.
 @MainActor
 final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
     @Published var accessToken: String = ""
@@ -12,9 +23,11 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
     @Published var gatewayUrl: String = "https://auth.imperal.io"
     @Published var language: String = Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") == true ? "ru" : "en"
     @Published var userEmail: String = ""
+    @Published var userNickname: String = ""
     @Published var isPhoneReachable: Bool = false
     @Published var isSyncing: Bool = false
     @Published var lastSyncError: String? = nil
+    @Published var deviceAuthState: WatchDeviceAuthState = .idle
 
     var isAuthenticated: Bool {
         !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -25,13 +38,25 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
         language.lowercased().hasPrefix("ru")
     }
 
+    var displayAccountLabel: String {
+        let email = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !email.isEmpty { return email }
+        let nick = userNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !nick.isEmpty { return nick }
+        return isRu ? "Аккаунт Imperal" : "Imperal Account"
+    }
+
     private let keychainService = "io.imperal.webbee.watch"
     private let tokenAccount = "access_token"
     private let refreshTokenAccount = "refresh_token"
     private let defaultsGatewayKey = "webbee_watch_gateway_url"
     private let defaultsLangKey = "webbee_watch_language"
     private let defaultsEmailKey = "webbee_watch_email"
+    private let defaultsNicknameKey = "webbee_watch_nickname"
+
+    private let gateway = WatchGatewayClient()
     private var inFlightRefresh: Task<String?, Never>?
+    private var deviceFlowTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -42,9 +67,141 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
     func activateSession() {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
-        session.delegate = self
-        session.activate()
+        if session.delegate !== self {
+            session.delegate = self
+        }
+        if session.activationState != .activated {
+            session.activate()
+        }
     }
+
+    // MARK: - Standalone RFC 8628 Device-Code Sign-In
+
+    func startStandaloneDeviceSignIn() {
+        cancelStandaloneDeviceSignIn()
+        lastSyncError = nil
+        deviceAuthState = .requesting
+
+        let gw = gatewayUrl
+        deviceFlowTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let challenge = try await self.gateway.startDeviceAuth(gatewayUrl: gw)
+                try Task.checkCancellation()
+
+                self.deviceAuthState = .waiting(
+                    userCode: challenge.userCode,
+                    verificationUri: challenge.verificationUri
+                )
+
+                var pollInterval = max(2, challenge.interval)
+                let deadline = Date().addingTimeInterval(TimeInterval(max(60, challenge.expiresIn)))
+
+                while Date() < deadline {
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: UInt64(pollInterval) * 1_000_000_000)
+                    try Task.checkCancellation()
+
+                    let result = try await self.gateway.pollDeviceToken(
+                        deviceCode: challenge.deviceCode,
+                        codeVerifier: challenge.codeVerifier,
+                        gatewayUrl: gw
+                    )
+
+                    switch result {
+                    case .pending:
+                        continue
+                    case .slowDown:
+                        pollInterval = min(pollInterval + 3, 15)
+                        continue
+                    case .authorized(let tokens):
+                        self.applyAuthenticatedTokens(tokens)
+                        self.deviceAuthState = .authorized
+                        await self.refreshProfileIfNeeded()
+                        return
+                    case .expired:
+                        self.deviceAuthState = .expired
+                        return
+                    case .denied(let reason):
+                        self.deviceAuthState = .failed(reason)
+                        return
+                    }
+                }
+
+                self.deviceAuthState = .expired
+            } catch is CancellationError {
+                self.deviceAuthState = .idle
+            } catch {
+                self.deviceAuthState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelStandaloneDeviceSignIn() {
+        deviceFlowTask?.cancel()
+        deviceFlowTask = nil
+        if deviceAuthState != .idle {
+            deviceAuthState = .idle
+        }
+    }
+
+    private func applyAuthenticatedTokens(_ tokens: WatchAuthTokens) {
+        let cleanAccess = tokens.accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRefresh = tokens.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        accessToken = cleanAccess
+        saveKeychainValue(cleanAccess, account: tokenAccount)
+        if !cleanRefresh.isEmpty {
+            refreshToken = cleanRefresh
+            saveKeychainValue(cleanRefresh, account: refreshTokenAccount)
+        }
+        if let email = tokens.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            userEmail = email
+            UserDefaults.standard.set(email, forKey: defaultsEmailKey)
+        }
+        if let nick = tokens.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+            userNickname = nick
+            UserDefaults.standard.set(nick, forKey: defaultsNicknameKey)
+        }
+        lastSyncError = nil
+    }
+
+    func refreshProfileIfNeeded() async {
+        guard isAuthenticated else { return }
+        guard let token = await ensureFreshAccessToken(force: false), !token.isEmpty else { return }
+        let gw = gatewayUrl
+        let refreshCb: @Sendable () async -> String? = { [weak self] in
+            guard let self else { return nil }
+            return await self.ensureFreshAccessToken(force: true)
+        }
+        if let profile = try? await gateway.fetchMe(token: token, gatewayUrl: gw, onRefreshToken: refreshCb) {
+            if !profile.email.isEmpty {
+                userEmail = profile.email
+                UserDefaults.standard.set(profile.email, forKey: defaultsEmailKey)
+            }
+            if let nick = profile.nickname, !nick.isEmpty {
+                userNickname = nick
+                UserDefaults.standard.set(nick, forKey: defaultsNicknameKey)
+            }
+        }
+    }
+
+    func signOut() {
+        cancelStandaloneDeviceSignIn()
+        inFlightRefresh?.cancel()
+        inFlightRefresh = nil
+        accessToken = ""
+        refreshToken = ""
+        userEmail = ""
+        userNickname = ""
+        lastSyncError = nil
+        deviceAuthState = .idle
+        saveKeychainValue("", account: tokenAccount)
+        saveKeychainValue("", account: refreshTokenAccount)
+        UserDefaults.standard.removeObject(forKey: defaultsEmailKey)
+        UserDefaults.standard.removeObject(forKey: defaultsNicknameKey)
+    }
+
+    // MARK: - Paired iPhone WatchConnectivity Sync
 
     func requestSyncFromPhone() {
         guard WCSession.isSupported() else { return }
@@ -60,8 +217,8 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
 
         guard session.isReachable else {
             lastSyncError = isRu
-                ? "Открой Webbee Mobile на iPhone рядом"
-                : "Open Webbee Mobile on your nearby iPhone"
+                ? "iPhone не рядом — можно войти по коду прямо с часов"
+                : "iPhone not nearby — you can sign in with a code right on Watch"
             return
         }
 
@@ -73,8 +230,8 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                 self?.applyPayload(reply)
                 if self?.isAuthenticated == false {
                     self?.lastSyncError = self?.isRu == true
-                        ? "Сначала войди в аккаунт на iPhone"
-                        : "Sign in on Webbee Mobile iPhone first"
+                        ? "Сначала войди на iPhone или используй код на часах"
+                        : "Sign in on iPhone first, or use Watch code login"
                 }
             }
         } errorHandler: { [weak self] err in
@@ -84,6 +241,8 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
             }
         }
     }
+
+    // MARK: - Autonomous JWT Expiry Check & Refresh
 
     /// Returns true if the JWT `exp` claim is missing or expires within `leewaySeconds`.
     func isAccessTokenExpiredOrExpiring(leewaySeconds: TimeInterval = 45) -> Bool {
@@ -124,6 +283,7 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    req.setValue(WatchGatewayClient.canonicalSurface, forHTTPHeaderField: "X-Imperal-Surface")
                     req.httpBody = try? JSONSerialization.data(withJSONObject: ["refresh_token": rt])
                     if let (data, resp) = try? await URLSession.shared.data(for: req),
                        let http = resp as? HTTPURLResponse,
@@ -144,7 +304,9 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                 }
             }
             // Fallback: pull latest credentials from paired iPhone if reachable
-            self.requestSyncFromPhone()
+            if WCSession.isSupported(), WCSession.default.isReachable {
+                self.requestSyncFromPhone()
+            }
             return self.accessToken.isEmpty ? nil : self.accessToken
         }
 
@@ -154,12 +316,16 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
         return result
     }
 
+    // MARK: - Persistence
+
     private func applyPayload(_ payload: [String: Any]) {
         if let token = payload["access_token"] as? String {
             let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed != accessToken {
+            // Do not overwrite standalone Watch sign-in with an empty iPhone payload
+            if !trimmed.isEmpty && trimmed != accessToken {
                 accessToken = trimmed
                 saveKeychainValue(trimmed, account: tokenAccount)
+                cancelStandaloneDeviceSignIn()
             }
         }
         if let rtoken = payload["refresh_token"] as? String {
@@ -183,9 +349,13 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                 UserDefaults.standard.set(trimmed, forKey: defaultsLangKey)
             }
         }
-        if let email = payload["email"] as? String {
+        if let email = payload["email"] as? String, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             userEmail = email
             UserDefaults.standard.set(email, forKey: defaultsEmailKey)
+        }
+        if let nickname = payload["nickname"] as? String, !nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            userNickname = nickname
+            UserDefaults.standard.set(nickname, forKey: defaultsNicknameKey)
         }
         if isAuthenticated {
             lastSyncError = nil
@@ -203,6 +373,9 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
         }
         if let email = UserDefaults.standard.string(forKey: defaultsEmailKey) {
             userEmail = email
+        }
+        if let nickname = UserDefaults.standard.string(forKey: defaultsNicknameKey) {
+            userNickname = nickname
         }
     }
 
@@ -258,7 +431,7 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isPhoneReachable = session.isReachable
-            if session.isReachable && !self.isAuthenticated {
+            if session.isReachable && !self.isAuthenticated && self.deviceAuthState == .idle {
                 self.requestSyncFromPhone()
             }
         }

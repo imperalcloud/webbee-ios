@@ -652,10 +652,12 @@ export function ByollmTab({
     setTestingChecker(true);
     setCheckerTestResult(null);
     try {
+      // the gateway's stage 3 makes the kernel's own call (a forced, named tool + schema); the slot names it
       const res = await api.testMyLlm({
         provider: slot.provider,
         model: slot.model,
         check_structured_output: true,
+        slot: 'answer_checker',
       });
       if (res.ok && res.structured_output_supported !== false) {
         setCheckerTestResult({
@@ -680,7 +682,7 @@ export function ByollmTab({
         ok: false,
         message:
           e instanceof ApiRequestError
-            ? e.detail
+            ? [e.detail, e.hint].filter(Boolean).join(' ')
             : isRu
               ? 'Не удалось выполнить живую проверку модели.'
               : 'Live structured-output verification failed.',
@@ -716,8 +718,67 @@ export function ByollmTab({
 
   return (
     <div className="w-full min-w-0 max-w-4xl mx-auto flex flex-col gap-4 sm:gap-5">
-      {/* Canonical Mode Switcher: Imperal AI | BYOLLM */}
-      <div className="rounded-2xl border border-hair bg-panel p-4 sm:p-5 flex flex-col gap-3 min-w-0">
+      {/* Canonical Master BYOLLM Card: Imperal AI | BYOLLM (synced across Panel, Desktop & Mobile) */}
+      <div
+        data-testid="byollm-master-card"
+        className="rounded-2xl border border-hair bg-panel p-4 sm:p-5 flex flex-col gap-3 min-w-0"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                cloudConfig.enabled
+                  ? 'bg-[var(--imp-color-success)]'
+                  : 'bg-[var(--imp-color-primary)]'
+              }`}
+            />
+            <span className="text-sm font-semibold text-body truncate">
+              {cloudConfig.enabled
+                ? isRu
+                  ? 'Свой провайдер (BYOLLM)'
+                  : 'Bring Your Own LLM (BYOLLM)'
+                : isRu
+                  ? 'Imperal AI · Управляемые модели'
+                  : 'Imperal AI · Managed Models'}
+            </span>
+            {cloudConfig.enabled && mainSlot.model && (
+              <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-hair bg-app px-2 py-0.5 text-[10px] font-mono text-muted truncate max-w-[220px]">
+                <span>{getProviderMeta(mainSlot.provider)?.label || mainSlot.provider}</span>
+                <span>·</span>
+                <span className="truncate">{mainSlot.model.split('/').pop()}</span>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <UiBadge
+              variant={cloudConfig.enabled ? 'success' : 'info'}
+              label={
+                cloudConfig.enabled
+                  ? isRu
+                    ? 'BYOLLM активен'
+                    : 'BYOLLM Active'
+                  : isRu
+                    ? 'Imperal Cloud'
+                    : 'Managed'
+              }
+            />
+            {cloudConfig.enabled && (
+              <UiBadge
+                variant="default"
+                label={
+                  cloudConfig.fallback_mode === 'platform'
+                    ? isRu
+                      ? 'Фолбэк: Imperal'
+                      : 'Fallback: Imperal'
+                    : isRu
+                      ? 'Без фолбэка'
+                      : 'Strict'
+                }
+              />
+            )}
+          </div>
+        </div>
+
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div
             role="tablist"

@@ -13,8 +13,6 @@ import {
   Globe,
   Send as SendIcon,
   FolderGit2,
-  Mic,
-  MicOff,
   Volume2,
   VolumeX,
   Trash2,
@@ -29,12 +27,10 @@ import {
   Paperclip,
   Hash,
   MoreVertical,
-  ArrowUp,
   Zap,
   ChevronRight,
   Radio,
   Copy,
-  Square,
   Bot,
   Smartphone,
   Clock,
@@ -62,7 +58,7 @@ import {
   isValidRecordedClip,
   sanitizeSpeakText,
 } from '../mobile/mobileVoice';
-import { VoiceEqualizer } from '../mobile/VoiceEqualizer';
+import { UnifiedPromptComposer } from '../../components/UnifiedPromptComposer';
 import { getClientSurface } from '../mobile/platform';
 import type {
   ChatAttachmentRef,
@@ -135,13 +131,6 @@ interface UploadedAttachmentEntry extends ChatAttachmentRef {
 }
 
 type UploadStatusMap = Record<string, { status: 'uploading' | 'ready' | 'error'; error?: string }>;
-
-function formatFileSizeShort(bytes?: number): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
 
 function getBubbleRadius(role: string, pos: 'first' | 'middle' | 'last' | 'single'): string {
   if (pos === 'single') {
@@ -455,7 +444,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [activityExpanded, setActivityExpanded] = useState(false);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const composerFileInputRef = useRef<HTMLInputElement | null>(null);
   const composerMenuRef = useRef<HTMLDivElement | null>(null);
   const sessionsPopoverRef = useRef<HTMLDivElement | null>(null);
   const voiceRecorderRef = useRef<MobileVoiceRecorder | null>(null);
@@ -2349,41 +2337,43 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           </div>
         </div>
 
-        {/* Bottom Panel Hub Composer (.composer-field pill — NO top border cage) */}
-        <div
-          className="relative shrink-0 bg-app px-3 pt-2.5 pb-3 sm:px-4 sm:pt-3 sm:pb-4 md:px-6
-            before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-6
-            before:bg-gradient-to-t before:from-[var(--imp-color-surface-0)] before:to-transparent"
-        >
-          <div className="mx-auto max-w-3xl">
-            {/* Attachment Chips Strip */}
-            {uploadedAttachments.length > 0 && (
-              <div className="mb-2 flex flex-wrap items-center gap-1.5" aria-label={t('chat.attach_file')}>
-                {uploadedAttachments.map((att) => (
-                  <span
-                    key={att.file_id}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-panel px-2.5 py-1 text-xs text-body"
-                  >
-                    <Paperclip className="h-3 w-3 text-primary shrink-0" />
-                    <span className="truncate max-w-[180px] font-medium">{att.name}</span>
-                    {typeof att.size === 'number' && (
-                      <span className="text-[10px] text-muted">({formatFileSizeShort(att.size)})</span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveUploadedAttachment(att.file_id)}
-                      className="p-0.5 text-muted hover:text-[var(--imp-color-danger)] rounded"
-                      title={t('chat.attach_remove')}
-                      aria-label={`${t('chat.attach_remove')} ${att.name}`}
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            {attachOpen && (
+        {/* Canonical UnifiedPromptComposer (shared contract across Panel, Desktop & Mobile) */}
+        <UnifiedPromptComposer
+          value={draftText}
+          onChange={setDraftText}
+          onSubmit={() => void submitDraft()}
+          placeholder={isRu ? 'Спроси о чём угодно...' : 'Ask anything...'}
+          running={sending}
+          onStop={() => void handleStopTurn()}
+          textareaRef={composerTextareaRef}
+          attachments={uploadedAttachments.map((att) => ({
+            id: att.file_id,
+            name: att.name,
+            size: att.size,
+          }))}
+          onRemoveAttachment={handleRemoveUploadedAttachment}
+          onAttachFiles={(files) => void handleUploadBrowserFiles(files)}
+          attachActive={uploadedAttachments.length > 0 || attachOpen}
+          attachDisabled={sending || uploadingFiles}
+          attachTitle={t('chat.attach_file')}
+          removeAttachmentTitle={t('chat.attach_remove')}
+          queue={chatQueue}
+          onRemoveQueued={(id) => setChatQueue((prev) => prev.filter((item) => item.id !== id))}
+          onClearQueue={() => setChatQueue([])}
+          voice={{
+            recording,
+            transcribing,
+            bands: voiceBands,
+            autoSend: voiceAutoSend,
+            onToggleRecord: handleToggleVoiceRecord,
+            onCancelRecord: handleCancelVoiceRecord,
+            onToggleAutoSend: toggleVoiceAutoSend,
+            recordTitle: t('chat.voice_record'),
+            stopTitle: t('chat.voice_stop'),
+            transcribingTitle: t('chat.voice_transcribing'),
+          }}
+          aboveSlot={
+            attachOpen ? (
               <div className="mb-2.5 rounded-2xl border border-hair bg-panel p-2.5">
                 <DFileUpload
                   node={{
@@ -2411,315 +2401,70 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                   onAction={handleFileUploadAction}
                 />
               </div>
-            )}
-
-            {/* Queued Messages Strip for Cloud Chat */}
-            {chatQueue.length > 0 && (
-              <div
-                data-testid="chat-message-queue"
-                className="mb-2 rounded-xl border border-hair bg-panel/90 px-3 py-2 flex flex-col gap-1.5"
+            ) : undefined
+          }
+          inlineActionsSlot={
+            <div className="relative shrink-0" ref={composerMenuRef}>
+              <button
+                type="button"
+                data-testid="composer-menu-trigger"
+                onClick={() => setComposerMenuOpen((v) => !v)}
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-muted hover:text-body hover:bg-card transition-colors"
+                title={isRu ? 'Дополнительно' : 'More options'}
+                aria-label={isRu ? 'Дополнительно' : 'More options'}
+                aria-expanded={composerMenuOpen}
               >
-                <div className="flex items-center justify-between gap-2 text-[11px]">
-                  <span className="font-semibold text-body inline-flex items-center gap-1.5">
-                    <span className="status-dot status-dot-wait" />
-                    <span>
-                      {isRu
-                        ? `Очередь сообщений (${chatQueue.length})`
-                        : `Queued messages (${chatQueue.length})`}
-                    </span>
-                  </span>
-                  {chatQueue.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => setChatQueue([])}
-                      className="text-[10px] text-muted hover:text-[var(--imp-color-danger)] transition-colors"
-                    >
-                      {isRu ? 'Очистить всё' : 'Clear all'}
-                    </button>
-                  )}
-                </div>
-                <div className="flex flex-col gap-1 max-h-24 overflow-y-auto">
-                  {chatQueue.map((q, idx) => (
-                    <div
-                      key={q.id}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-app border border-hair px-2.5 py-1 text-xs"
-                    >
-                      <span className="min-w-0 truncate text-body">
-                        <span className="font-mono text-[10px] text-primary mr-1.5">#{idx + 1}</span>
-                        {q.text}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setChatQueue((prev) => prev.filter((item) => item.id !== q.id))}
-                        className="p-0.5 rounded text-muted hover:text-[var(--imp-color-danger)] shrink-0"
-                        aria-label={isRu ? 'Убрать из очереди' : 'Remove from queue'}
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Raised Pill Composer matching Panel Hub ChatInput (+ bottom-right Live Voice button on mobile) */}
-            <div className="flex items-end gap-2 min-w-0 max-w-full">
-            <div
-              data-testid="hub-composer-field"
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOver(true);
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                if (e.dataTransfer?.files?.length) {
-                  void handleUploadBrowserFiles(e.dataTransfer.files);
-                }
-              }}
-              className={`composer-field relative flex-1 flex flex-col gap-2 rounded-[1.25rem] border px-3 sm:px-4 py-2.5 min-w-0 max-w-full ${
-                dragOver ? 'is-drop-target' : ''
-              }`}
-            >
-              <input
-                ref={composerFileInputRef}
-                type="file"
-                multiple
-                className="sr-only"
-                tabIndex={-1}
-                onChange={(e) => {
-                  if (e.target.files?.length) {
-                    void handleUploadBrowserFiles(e.target.files);
-                    e.target.value = '';
-                  }
-                }}
-              />
-
-              {recording && (
+                <MoreVertical className="h-4 w-4" />
+              </button>
+              {composerMenuOpen && (
                 <div
-                  data-testid="composer-voice-equalizer"
-                  className="flex items-center justify-between gap-2 rounded-xl border border-[var(--imp-color-danger)]/30 bg-[var(--imp-color-danger)]/8 px-2.5 py-1.5 min-w-0"
+                  data-testid="composer-overflow-menu"
+                  className="absolute right-0 bottom-full mb-2 z-40 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-hair bg-panel shadow-2xl p-1.5 flex flex-col gap-0.5 text-xs"
                 >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span className="h-2 w-2 rounded-full bg-[var(--imp-color-danger)] animate-pulse shrink-0" />
-                    <span className="text-[11px] font-medium text-[var(--imp-color-danger)] truncate">
-                      {isRu ? 'Запись голоса…' : 'Recording…'}
-                    </span>
-                    <VoiceEqualizer
-                      bands={voiceBands}
-                      mode="recording"
-                      variant="inline"
-                      className="ml-1 shrink-0"
-                    />
-                  </div>
                   <button
                     type="button"
-                    data-testid="composer-voice-autosend-toggle"
-                    onClick={toggleVoiceAutoSend}
-                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                      voiceAutoSend
-                        ? 'border-[var(--imp-color-primary)]/40 bg-[var(--imp-color-primary)]/15 text-[var(--imp-color-primary)]'
-                        : 'border-hair bg-app text-muted hover:text-body'
-                    }`}
-                    title={
-                      isRu
-                        ? voiceAutoSend
-                          ? 'Режим: сразу отправлять после записи'
-                          : 'Режим: вставлять текст в поле ввода'
-                        : voiceAutoSend
-                          ? 'Mode: auto-send after recording'
-                          : 'Mode: insert transcript into input'
-                    }
+                    data-testid="composer-menu-telegram"
+                    onClick={() => void handleOpenTelegramModal()}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-body hover:bg-card transition-colors"
                   >
-                    {voiceAutoSend
-                      ? isRu ? 'Сразу' : 'Auto-send'
-                      : isRu ? 'В текст' : 'To input'}
+                    <span className="flex items-center gap-2 min-w-0">
+                      <SendIcon className="h-3.5 w-3.5 text-primary shrink-0" />
+                      <span className="truncate">
+                        {telegramLinked
+                          ? isRu
+                            ? 'Telegram подключён'
+                            : 'Telegram connected'
+                          : isRu
+                            ? 'Подключить Telegram'
+                            : 'Connect Telegram'}
+                      </span>
+                    </span>
+                    {telegramLinked && (
+                      <span className="h-2 w-2 rounded-full bg-[var(--imp-color-success)] shrink-0" />
+                    )}
                   </button>
                   <button
                     type="button"
-                    data-testid="composer-voice-cancel"
-                    onClick={handleCancelVoiceRecord}
-                    className="shrink-0 w-7 h-7 rounded-lg inline-flex items-center justify-center text-muted hover:text-body hover:bg-card transition-colors"
-                    title={isRu ? 'Отменить запись' : 'Cancel recording'}
-                    aria-label={isRu ? 'Отменить запись' : 'Cancel recording'}
+                    onClick={() => {
+                      setComposerMenuOpen(false);
+                      setSessionsPopoverOpen(true);
+                      void loadConnectedSessions();
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-body hover:bg-card transition-colors"
                   >
-                    <X className="h-3.5 w-3.5" />
+                    <Radio className="h-3.5 w-3.5 text-primary shrink-0" />
+                    <span className="truncate">
+                      {isRu
+                        ? `Подключённые сессии (${connectedSessions.length})`
+                        : `Connected sessions (${connectedSessions.length})`}
+                    </span>
                   </button>
                 </div>
               )}
-              <div className="flex items-end gap-1.5 sm:gap-2 min-w-0 w-full">
-              <textarea
-                ref={composerTextareaRef}
-                data-testid="composer-textarea"
-                rows={1}
-                value={draftText}
-                disabled={transcribing}
-                onChange={(e) => {
-                  setDraftText(e.target.value);
-                  resizeComposer();
-                }}
-                onKeyDown={(e) => {
-                  const isComposing = (e.nativeEvent as { isComposing?: boolean })?.isComposing;
-                  if (isComposing) return;
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    void submitDraft();
-                  }
-                }}
-                onPaste={(e) => {
-                  const files = e.clipboardData?.files;
-                  if (files && files.length > 0) {
-                    e.preventDefault();
-                    void handleUploadBrowserFiles(files);
-                  }
-                }}
-                placeholder={
-                  transcribing
-                    ? t('chat.voice_transcribing')
-                    : isRu
-                      ? 'Спроси о чём угодно...'
-                      : 'Ask anything...'
-                }
-                className="flex-1 min-w-0 bg-transparent text-body text-sm leading-relaxed resize-none focus:outline-none min-h-[32px] max-h-[144px] py-1 placeholder:text-subtle"
-              />
-
-              {/* Paperclip Attach */}
-              <button
-                type="button"
-                data-testid="composer-attach"
-                onClick={() => composerFileInputRef.current?.click()}
-                disabled={sending || uploadingFiles}
-                className={`shrink-0 w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                  uploadedAttachments.length > 0 || attachOpen
-                    ? 'text-primary bg-[var(--imp-color-primary)]/12'
-                    : 'text-muted hover:text-body hover:bg-card'
-                } disabled:opacity-50`}
-                title={t('chat.attach_file')}
-                aria-label={t('chat.attach_file')}
-              >
-                <Paperclip className="h-4 w-4" />
-              </button>
-
-              {/* Composer Overflow Menu (⋮) */}
-              <div className="relative shrink-0" ref={composerMenuRef}>
-                <button
-                  type="button"
-                  data-testid="composer-menu-trigger"
-                  onClick={() => setComposerMenuOpen((v) => !v)}
-                  className="w-8 h-8 rounded-lg flex items-center justify-center text-muted hover:text-body hover:bg-card transition-colors"
-                  title={isRu ? 'Дополнительно' : 'More options'}
-                  aria-label={isRu ? 'Дополнительно' : 'More options'}
-                  aria-expanded={composerMenuOpen}
-                >
-                  <MoreVertical className="h-4 w-4" />
-                </button>
-                {composerMenuOpen && (
-                  <div
-                    data-testid="composer-overflow-menu"
-                    className="absolute right-0 bottom-full mb-2 z-40 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-hair bg-panel shadow-2xl p-1.5 flex flex-col gap-0.5 text-xs"
-                  >
-                    <button
-                      type="button"
-                      data-testid="composer-menu-telegram"
-                      onClick={() => void handleOpenTelegramModal()}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-body hover:bg-card transition-colors"
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <SendIcon className="h-3.5 w-3.5 text-primary shrink-0" />
-                        <span className="truncate">
-                          {telegramLinked
-                            ? (isRu ? 'Telegram подключён' : 'Telegram connected')
-                            : (isRu ? 'Подключить Telegram' : 'Connect Telegram')}
-                        </span>
-                      </span>
-                      {telegramLinked && (
-                        <span className="h-2 w-2 rounded-full bg-[var(--imp-color-success)] shrink-0" />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setComposerMenuOpen(false);
-                        setSessionsPopoverOpen(true);
-                        void loadConnectedSessions();
-                      }}
-                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-body hover:bg-card transition-colors"
-                    >
-                      <Radio className="h-3.5 w-3.5 text-primary shrink-0" />
-                      <span className="truncate">
-                        {isRu
-                          ? `Подключённые сессии (${connectedSessions.length})`
-                          : `Connected sessions (${connectedSessions.length})`}
-                      </span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* Voice Input Mic */}
-              <button
-                type="button"
-                onClick={handleToggleVoiceRecord}
-                disabled={sending || transcribing}
-                className={`shrink-0 w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                  recording
-                    ? 'bg-[var(--imp-color-danger)]/18 text-[var(--imp-color-danger)]'
-                    : 'text-muted hover:text-body hover:bg-card'
-                } disabled:opacity-50`}
-                title={
-                  transcribing
-                    ? t('chat.voice_transcribing')
-                    : recording
-                      ? t('chat.voice_stop')
-                      : t('chat.voice_record')
-                }
-                aria-label={recording ? t('chat.voice_stop') : t('chat.voice_record')}
-              >
-                {recording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-              </button>
-
-              {/* Stop Button (visible while streaming) + Always-ready Blue Hub Send/Queue Arrow */}
-              {sending && (
-                <button
-                  type="button"
-                  data-testid="composer-stop"
-                  onClick={() => void handleStopTurn()}
-                  aria-label={t('chat.stop')}
-                  title={t('chat.stop')}
-                  className="shrink-0 w-8 h-8 rounded-lg flex items-center justify-center bg-[var(--imp-color-danger)] hover:opacity-90 active:scale-95 text-white transition-all"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                </button>
-              )}
-              {(!onOpenLiveVoice || draftText.trim().length > 0 || uploadedAttachments.length > 0 || sending) && (
-                <button
-                  type="button"
-                  data-testid="composer-send"
-                  onClick={() => void submitDraft()}
-                  disabled={!draftText.trim() && uploadedAttachments.length === 0}
-                  aria-label={
-                    sending
-                      ? isRu
-                        ? 'Добавить в очередь'
-                        : 'Queue message'
-                      : t('chat.send')
-                  }
-                  title={
-                    sending
-                      ? isRu
-                        ? 'Добавить в очередь (Enter)'
-                        : 'Queue follow-up (Enter)'
-                      : t('chat.send')
-                  }
-                  className="shrink-0 w-8 h-8 rounded-lg flex items-center justify-center bg-blue-600 hover:bg-blue-500 active:scale-95 text-white transition-all disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <ArrowUp className="h-4 w-4" />
-                </button>
-              )}
-              </div>
             </div>
-            {onOpenLiveVoice && (
+          }
+          rightOutsideSlot={
+            onOpenLiveVoice ? (
               <button
                 type="button"
                 data-testid="composer-live-voice"
@@ -2733,10 +2478,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               >
                 <AudioLines className="h-5 w-5" />
               </button>
-            )}
-            </div>
-          </div>
-        </div>
+            ) : undefined
+          }
+          hideSendWhenEmpty={Boolean(onOpenLiveVoice)}
+          isRu={isRu}
+          sendLabel={t('chat.send')}
+          queueLabel={isRu ? 'Добавить в очередь (Enter)' : 'Queue follow-up (Enter)'}
+          stopLabel={t('chat.stop')}
+          testIdPrefix="composer"
+          fieldTestId="hub-composer-field"
+          queueTestId="chat-message-queue"
+        />
       </div>
 
       {/* Telegram Quick Connect Modal (1-to-1 with Panel /v1/connectors/telegram/*) */}
