@@ -35,9 +35,16 @@ import {
   Smartphone,
   Clock,
   AudioLines,
+  ArrowDown,
+  Pin,
+  FolderPlus,
+  Folder,
+  FolderInput,
+  Share2,
 } from 'lucide-react';
 import { invokeCommand, listenEvent, isTauriEnvironment, openExternalUrl } from '../../lib/bridge';
 import { api } from '../../lib/api';
+import { notifyWebbeeAttention, unlockWebbeeNotificationAudio } from '../../lib/notifications';
 import { useI18n, formatIsoShort, isPreviewRuntime, UiMarkdown } from '../../lib/ui-helpers';
 import {
   buildChannelGroups,
@@ -60,6 +67,35 @@ import {
 } from '../mobile/mobileVoice';
 import { UnifiedPromptComposer } from '../../components/UnifiedPromptComposer';
 import { getClientSurface } from '../mobile/platform';
+import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
+import { chargedLineOf } from '../../lib/turnUsage';
+import {
+  applyParsedTurnEvent,
+  extractPersistedMessageActivity,
+  formatTurnPhaseLabel,
+  mergeActivityEntries,
+  parseTurnStreamEvent,
+  type ActivityGroupEntry,
+} from '../../lib/turnActivity';
+import {
+  assignCloudConversationProject,
+  assignConversationToProject,
+  createCloudChatProject,
+  createProject,
+  deleteCloudChatProject,
+  deleteProject,
+  loadChatProjectsState,
+  mergeServerPinnedIds,
+  removeConversationFromProjects,
+  renameCloudChatProject,
+  renameProject,
+  saveChatProjectsState,
+  setConversationPinnedLocal,
+  syncCloudChatProjects,
+  type ChatProjectsState,
+} from './chatProjectsStore';
+import { formatConversationForShare, shareTextContent, type ShareResult } from '../../lib/shareChat';
+import { ShareChatSheet } from './ShareChatSheet';
 import type {
   ChatAttachmentRef,
   ChatFileUploadResult,
@@ -100,6 +136,8 @@ export interface ConversationsViewProps {
   hideMobileSubBar?: boolean;
   /** Incrementing signal from MobileUltraShell's top-row Threads button to open the history drawer. */
   openThreadsSignal?: number;
+  /** Incrementing signal from MobileUltraShell's Share button to share the active conversation. */
+  shareChatSignal?: number;
   /** Reports the active conversation title back to MobileUltraShell's single top row. */
   onActiveTitleChange?: (title: string | null) => void;
 }
@@ -346,7 +384,7 @@ function blobToBase64(blob: Blob): Promise<string> {
 
 export const ConversationsView: React.FC<ConversationsViewProps> = ({
   userBalance,
-  settings: _propSettings,
+  settings: propSettings,
   resolvedTheme: _propResolvedTheme,
   activeProject: _activeProject,
   onSelectProject: _onSelectProject,
@@ -359,10 +397,21 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   onOpenLiveVoice,
   hideMobileSubBar = false,
   openThreadsSignal = 0,
+  shareChatSignal = 0,
   onActiveTitleChange,
 }) => {
   const { t, locale } = useI18n();
   const isRu = locale === 'ru';
+  const notificationSettingsRef = useRef({
+    notifications_desktop: propSettings?.notifications_desktop ?? true,
+    notifications_sound: propSettings?.notifications_sound ?? true,
+    language: propSettings?.language ?? (isRu ? 'ru' : 'en'),
+  });
+  notificationSettingsRef.current = {
+    notifications_desktop: propSettings?.notifications_desktop ?? true,
+    notifications_sound: propSettings?.notifications_sound ?? true,
+    language: propSettings?.language ?? (isRu ? 'ru' : 'en'),
+  };
 
   const [rooms, setRooms] = useState<RoomGroup[]>([]);
   const [selectedRoomId, setSelectedRoomId] = useState<string>('all');
@@ -385,6 +434,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [activeAssistantMsgId, setActiveAssistantMsgId] = useState<string | null>(null);
   const [activeWorkflowId, setActiveWorkflowId] = useState<string | null>(null);
   const [liveActions, setLiveActions] = useState<TurnActionItem[]>([]);
+  const [liveActivityEntries, setLiveActivityEntries] = useState<ActivityGroupEntry[]>([]);
+  const [turnActivityByMsgId, setTurnActivityByMsgId] = useState<Record<string, ActivityGroupEntry[]>>({});
   const [lastTurnActions, setLastTurnActions] = useState<TurnActionItem[]>([]);
   const [lastTurnChips, setLastTurnChips] = useState<NextStepChip[]>([]);
   const [turnCreditsUsed, setTurnCreditsUsed] = useState<number | null>(null);
@@ -392,6 +443,48 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   // Rename / edit state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
+
+  // Local Chat Projects (Groups), Pinning & Share state
+  const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
+  const [renameProjectName, setRenameProjectName] = useState('');
+  const [movingConvId, setMovingConvId] = useState<string | null>(null);
+  const [draggingConvId, setDraggingConvId] = useState<string | null>(null);
+  const [dragTargetProjectId, setDragTargetProjectId] = useState<string | null>(null);
+  const [shareToast, setShareToast] = useState<string | null>(null);
+  const [shareSheetState, setShareSheetState] = useState<{
+    open: boolean;
+    title: string;
+    messages: ConversationMessage[];
+    loading: boolean;
+  }>({
+    open: false,
+    title: '',
+    messages: [],
+    loading: false,
+  });
+
+  const projectsStateRef = useRef<ChatProjectsState>(projectsState);
+  projectsStateRef.current = projectsState;
+
+  const updateProjectsState = useCallback((updater: (prev: ChatProjectsState) => ChatProjectsState) => {
+    setProjectsState((prev) => {
+      const next = updater(prev);
+      projectsStateRef.current = next;
+      saveChatProjectsState(next);
+      return next;
+    });
+  }, []);
+
+  const showShareToast = useCallback((msg: string) => {
+    setShareToast(msg);
+    window.setTimeout(() => {
+      setShareToast((curr) => (curr === msg ? null : curr));
+    }, 2400);
+  }, []);
 
   // Voice state
   const [recording, setRecording] = useState(false);
@@ -450,7 +543,34 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const feedScrollRef = useRef<HTMLDivElement | null>(null);
+  const feedContentRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const pendingInitialScrollRef = useRef(true);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const scrollFeedToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const el = feedScrollRef.current;
+    if (!el) {
+      feedEndRef.current?.scrollIntoView({ behavior });
+      return;
+    }
+    if (behavior === 'smooth') {
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const handleFeedScroll = useCallback(() => {
+    const el = feedScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 80;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollToBottom(distanceFromBottom > 180);
+  }, []);
 
   useEffect(() => {
     onStatusChange?.({ running: sending, waiting: false });
@@ -491,6 +611,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         (b.updated_at || '').localeCompare(a.updated_at || '')
       );
       setConversations(sorted);
+      updateProjectsState((prev) => mergeServerPinnedIds(prev, sorted));
+      void syncCloudChatProjects(projectsStateRef.current, sorted)
+        .then((synced) => {
+          projectsStateRef.current = synced;
+          setProjectsState(synced);
+        })
+        .catch(() => {});
       setSelectedConv((prev) => {
         if (selectId) {
           return sorted.find((c) => c.id === selectId) || prev;
@@ -571,6 +698,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [composerMenuOpen, sessionsPopoverOpen]);
 
   useEffect(() => {
+    stickToBottomRef.current = true;
+    pendingInitialScrollRef.current = true;
+    setShowScrollToBottom(false);
     if (selectedConv?.id) {
       loadMessages(selectedConv.id);
     } else {
@@ -584,6 +714,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setMessages([]);
       setStreamingText('');
       setLiveActions([]);
+      setLiveActivityEntries([]);
+      setTurnActivityByMsgId({});
       setLastTurnActions([]);
       setLastTurnChips([]);
       setError(null);
@@ -600,11 +732,67 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     onActiveTitleChange?.(selectedConv?.title?.trim() || null);
   }, [onActiveTitleChange, selectedConv?.title]);
 
+  // Always open a chat at the very bottom (instant snap on load/switch, and keep pinned
+  // while streaming/growing unless the user scrolled up to read history).
   useEffect(() => {
-    if (messages.length > 0 || streamingText || sending) {
-      feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (loadingMessages) return;
+    const hasFeedContent =
+      messages.length > 0 || Boolean(streamingText) || sending || liveActivityEntries.length > 0;
+    if (!hasFeedContent) return;
+
+    if (pendingInitialScrollRef.current) {
+      pendingInitialScrollRef.current = false;
+      stickToBottomRef.current = true;
+      setShowScrollToBottom(false);
+      scrollFeedToBottom('auto');
+      let raf2 = 0;
+      const raf1 = requestAnimationFrame(() => {
+        scrollFeedToBottom('auto');
+        raf2 = requestAnimationFrame(() => {
+          if (stickToBottomRef.current) {
+            scrollFeedToBottom('auto');
+          }
+        });
+      });
+      const settleTimer = window.setTimeout(() => {
+        if (stickToBottomRef.current) {
+          scrollFeedToBottom('auto');
+        }
+      }, 180);
+      return () => {
+        cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+        window.clearTimeout(settleTimer);
+      };
     }
-  }, [messages.length, streamingText, sending]);
+
+    if (stickToBottomRef.current) {
+      scrollFeedToBottom('auto');
+    }
+  }, [
+    selectedConv?.id,
+    loadingMessages,
+    messages,
+    streamingText,
+    sending,
+    liveActivityEntries.length,
+    scrollFeedToBottom,
+  ]);
+
+  // Keep pinned to the very bottom as Markdown blocks, code blocks, or images settle layout
+  useEffect(() => {
+    const contentEl = feedContentRef.current;
+    if (!contentEl || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        scrollFeedToBottom('auto');
+      } else {
+        handleFeedScroll();
+      }
+    });
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [scrollFeedToBottom, handleFeedScroll]);
 
   useEffect(() => {
     return () => {
@@ -617,17 +805,45 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (isPreviewRuntime() || typeof window === 'undefined') return;
+    let lastRefreshAt = 0;
+    const refreshIfVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastRefreshAt < 4000) return;
+      lastRefreshAt = now;
+      void loadConversations();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshIfVisible();
+    };
+    window.addEventListener('focus', refreshIfVisible);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', refreshIfVisible);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadConversations]);
+
   const handleCreateNewChat = useCallback(
     async (initialTitle?: string): Promise<ConversationSummary | null> => {
       const brandTitle = isMobileSurface ? 'Webbee Mobile' : 'Webbee Desktop';
       const title = (initialTitle || '').trim() || `${brandTitle} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+      const activeProjectId = selectedProjectId || undefined;
       if (isTauriEnvironment()) {
-        const created = await invokeCommand<ConversationSummary>('create_conversation', { title });
+        const created = await invokeCommand<ConversationSummary>('create_conversation', {
+          title,
+          project_id: activeProjectId ?? null,
+        });
+        if (activeProjectId && created.id) {
+          updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
+        }
         await loadConversations(created.id);
         setSelectedConv(created);
         return created;
       }
-      const raw = await api.createConversation(title);
+      const raw = await api.createConversation(title, undefined, activeProjectId ?? null);
       const created: ConversationSummary = {
         id: String(raw.id || raw.conversation_id || ''),
         title: String(raw.title || title),
@@ -636,13 +852,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         surface: String(raw.primary_surface || raw.surface || clientSurface),
         updated_at: new Date().toISOString(),
         message_count: 0,
+        project_id: activeProjectId ?? null,
       };
       if (!created.id) throw new Error('Server did not return conversation id');
+      if (activeProjectId) {
+        updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
+      }
       await loadConversations(created.id);
       setSelectedConv(created);
       return created;
     },
-    [loadConversations]
+    [clientSurface, isMobileSurface, loadConversations, selectedProjectId, updateProjectsState]
   );
 
   const handleRenameConversation = async (convId: string) => {
@@ -676,6 +896,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     try {
       await invokeCommand('delete_conversation', { conversation_id: convId });
       setConversations((prev) => prev.filter((c) => c.id !== convId));
+      updateProjectsState((prev) => removeConversationFromProjects(prev, convId));
       if (selectedConv?.id === convId) {
         setSelectedConv(null);
         setMessages([]);
@@ -684,6 +905,214 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setError(err instanceof Error ? err.message : String(err));
     }
   };
+
+  const handleTogglePinConversation = useCallback(
+    async (conv: ConversationSummary) => {
+      const currentlyPinned = Boolean(conv.pinned) || projectsState.pinnedIds.includes(conv.id);
+      const nextPinned = !currentlyPinned;
+      updateProjectsState((prev) => setConversationPinnedLocal(prev, conv.id, nextPinned));
+      setConversations((prev) =>
+        prev.map((c) => (c.id === conv.id ? { ...c, pinned: nextPinned } : c))
+      );
+      if (selectedConv?.id === conv.id) {
+        setSelectedConv((prev) => (prev ? { ...prev, pinned: nextPinned } : null));
+      }
+      if (isPreviewRuntime()) return;
+      try {
+        if (isTauriEnvironment()) {
+          await invokeCommand('update_conversation', {
+            conversation_id: conv.id,
+            pinned: nextPinned,
+          });
+        } else {
+          await api.updateConversation(conv.id, { pinned: nextPinned });
+        }
+      } catch (err) {
+        // Revert optimistic pin on server failure
+        updateProjectsState((prev) => setConversationPinnedLocal(prev, conv.id, currentlyPinned));
+        setConversations((prev) =>
+          prev.map((c) => (c.id === conv.id ? { ...c, pinned: currentlyPinned } : c))
+        );
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [projectsState.pinnedIds, selectedConv?.id, updateProjectsState]
+  );
+
+  const handleCreateProject = useCallback(() => {
+    const trimmed = newProjectName.trim();
+    if (!trimmed) {
+      setCreatingProject(false);
+      return;
+    }
+    setNewProjectName('');
+    setCreatingProject(false);
+    if (isPreviewRuntime()) {
+      updateProjectsState((prev) => createProject(prev, trimmed).state);
+      return;
+    }
+    void createCloudChatProject(projectsStateRef.current, trimmed)
+      .then((res) => {
+        projectsStateRef.current = res.state;
+        setProjectsState(res.state);
+      })
+      .catch(() => {
+        updateProjectsState((prev) => createProject(prev, trimmed).state);
+      });
+  }, [newProjectName, updateProjectsState]);
+
+  const handleRenameProjectSubmit = useCallback(
+    (projectId: string) => {
+      const trimmed = renameProjectName.trim();
+      setRenamingProjectId(null);
+      setRenameProjectName('');
+      if (!trimmed) return;
+      if (isPreviewRuntime()) {
+        updateProjectsState((prev) => renameProject(prev, projectId, trimmed));
+        return;
+      }
+      void renameCloudChatProject(projectsStateRef.current, projectId, trimmed)
+        .then((res) => {
+          projectsStateRef.current = res.state;
+          setProjectsState(res.state);
+        })
+        .catch(() => {
+          updateProjectsState((prev) => renameProject(prev, projectId, trimmed));
+        });
+    },
+    [renameProjectName, updateProjectsState]
+  );
+
+  const handleDeleteProject = useCallback(
+    (projectId: string) => {
+      if (selectedProjectId === projectId) {
+        setSelectedProjectId(null);
+      }
+      setConversations((prev) =>
+        prev.map((c) => (c.project_id === projectId ? { ...c, project_id: null } : c))
+      );
+      if (isPreviewRuntime()) {
+        updateProjectsState((prev) => deleteProject(prev, projectId));
+        return;
+      }
+      void deleteCloudChatProject(projectsStateRef.current, projectId)
+        .then((res) => {
+          projectsStateRef.current = res.state;
+          setProjectsState(res.state);
+        })
+        .catch(() => {
+          updateProjectsState((prev) => deleteProject(prev, projectId));
+        });
+    },
+    [selectedProjectId, updateProjectsState]
+  );
+
+  const handleAssignConversationProject = useCallback(
+    (convId: string, projectId: string | null) => {
+      setMovingConvId(null);
+      setConversations((prev) =>
+        prev.map((c) => (c.id === convId ? { ...c, project_id: projectId } : c))
+      );
+      if (selectedConv?.id === convId) {
+        setSelectedConv((prev) => (prev ? { ...prev, project_id: projectId } : null));
+      }
+      if (isPreviewRuntime()) {
+        updateProjectsState((prev) => assignConversationToProject(prev, convId, projectId));
+        return;
+      }
+      void assignCloudConversationProject(projectsStateRef.current, convId, projectId)
+        .then((res) => {
+          projectsStateRef.current = res.state;
+          setProjectsState(res.state);
+        })
+        .catch(() => {
+          updateProjectsState((prev) => assignConversationToProject(prev, convId, projectId));
+        });
+    },
+    [selectedConv?.id, updateProjectsState]
+  );
+
+  const handleShareConversation = useCallback(
+    async (convOverride?: ConversationSummary | null) => {
+      const targetConv = convOverride ?? selectedConv;
+      const title = targetConv?.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat');
+      const needsFetch = Boolean(convOverride && convOverride.id !== selectedConv?.id && !isPreviewRuntime());
+      setShareSheetState({
+        open: true,
+        title,
+        messages: needsFetch ? [] : messages,
+        loading: needsFetch,
+      });
+      if (needsFetch && convOverride) {
+        try {
+          const fetched = await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
+            conversation_id: convOverride.id,
+            limit: 100,
+          });
+          setShareSheetState((prev) =>
+            prev.open
+              ? {
+                  ...prev,
+                  messages: Array.isArray(fetched) ? fetched : [],
+                  loading: false,
+                }
+              : prev
+          );
+        } catch {
+          setShareSheetState((prev) => (prev.open ? { ...prev, messages: [], loading: false } : prev));
+        }
+      }
+    },
+    [isRu, messages, selectedConv]
+  );
+
+  const handleShareSheetComplete = useCallback(
+    (res: ShareResult) => {
+      if (!res.ok) return;
+      showShareToast(
+        res.method === 'clipboard'
+          ? isRu
+            ? 'Чат скопирован для отправки'
+            : 'Chat copied for sharing'
+          : isRu
+            ? 'Чат готов к отправке'
+            : 'Chat shared'
+      );
+    },
+    [isRu, showShareToast]
+  );
+
+  const handleShareMessage = useCallback(
+    async (msg: ConversationMessage) => {
+      const text = formatConversationForShare({
+        title: selectedConv?.title || (isRu ? 'Сообщение Webbee' : 'Webbee message'),
+        messages: [msg],
+        isRu,
+      });
+      const res = await shareTextContent({
+        title: selectedConv?.title || 'Webbee',
+        text,
+      });
+      if (res.ok) {
+        showShareToast(
+          res.method === 'clipboard'
+            ? isRu
+              ? 'Сообщение скопировано'
+              : 'Message copied'
+            : isRu
+              ? 'Сообщение отправлено в Share'
+              : 'Message shared'
+        );
+      }
+    },
+    [isRu, selectedConv?.title, showShareToast]
+  );
+
+  useEffect(() => {
+    if (shareChatSignal > 0) {
+      void handleShareConversation();
+    }
+  }, [shareChatSignal, handleShareConversation]);
 
   const handleSpeakMessage = useCallback(
     async (msgId: string, text: string) => {
@@ -780,6 +1209,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setTypingPhase('context');
       setStreamingText('');
       setLiveActions([]);
+      setLiveActivityEntries([]);
       setLastTurnChips([]);
       setTurnCreditsUsed(null);
 
@@ -812,16 +1242,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         }
 
         const sendAttachments = readyAttachments.length > 0 ? readyAttachments.slice(0, 20) : undefined;
+        const voiceModeParam = usedVoiceInput ? ('live' as const) : undefined;
         const sendRes = isTauriEnvironment()
           ? await invokeCommand<ChatSendResponse>('chat_send_message', {
               text: outboundText,
               conversation_id: conv.id,
               attachments: sendAttachments,
+              ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
             })
           : await api.sendChatMessage({
               text: outboundText,
               conversation_id: conv.id,
               attachments: sendAttachments,
+              ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
             });
 
         if (!sendRes.ok || !sendRes.assistant_message_id) {
@@ -842,6 +1275,37 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         let accumulated = '';
         let resolved = false;
         const turnTools: TurnActionItem[] = [];
+        let turnActivity: ActivityGroupEntry[] = [];
+
+        const recordStreamEvent = (eventName: string, data: Record<string, unknown>) => {
+          const parsed = parseTurnStreamEvent(eventName, data);
+          if (parsed.phase) {
+            setTypingPhase(parsed.phase);
+          }
+          const { next: nextEntries } = applyParsedTurnEvent(turnActivity, parsed);
+          if (nextEntries !== turnActivity) {
+            turnActivity = nextEntries;
+            setLiveActivityEntries(turnActivity);
+          }
+          if (parsed.toolUpdate) {
+            const existingIdx = turnTools.findIndex((a) => a.tool === parsed.toolUpdate!.tool && a.ok === undefined);
+            if (existingIdx >= 0) {
+              turnTools[existingIdx] = {
+                ...turnTools[existingIdx],
+                ok: parsed.toolUpdate.ok ?? turnTools[existingIdx].ok,
+                summary: parsed.toolUpdate.summary ?? turnTools[existingIdx].summary,
+              };
+            } else {
+              turnTools.push({
+                id: parsed.toolUpdate.id || `${Date.now()}_${turnTools.length}`,
+                tool: parsed.toolUpdate.tool,
+                ok: parsed.toolUpdate.ok,
+                summary: parsed.toolUpdate.summary,
+              });
+            }
+            setLiveActions([...turnTools]);
+          }
+        };
 
         const finalizeTurn = async (finalContent?: string, credits?: number | null) => {
           if (resolved) return;
@@ -852,6 +1316,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             pollTimerRef.current = null;
           }
           const finalText = (finalContent ?? accumulated).trim();
+          const capturedGuideLines = turnActivity
+            .filter((entry) => entry.kind === 'guide' && entry.text?.trim())
+            .map((entry) => entry.text!.trim());
           if (finalText) {
             setMessages((prev) => [
               ...prev,
@@ -861,16 +1328,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 content: finalText,
                 created_at: new Date().toISOString(),
                 surface: clientSurface,
+                ...(capturedGuideLines.length > 0 ? { guide: capturedGuideLines } : {}),
               },
             ]);
           }
           if (turnTools.length > 0) {
             setLastTurnActions([...turnTools]);
           }
+          if (turnActivity.length > 0) {
+            const finalizedEntries = turnActivity.map((entry) =>
+              entry.kind === 'tool' && entry.ok === undefined ? { ...entry, ok: true } : entry
+            );
+            setTurnActivityByMsgId((prev) => ({ ...prev, [asstId]: finalizedEntries }));
+          }
           if (typeof credits === 'number') {
             setTurnCreditsUsed(credits);
           }
           setStreamingText('');
+          setLiveActivityEntries([]);
           setTypingPhase(null);
           setSending(false);
           setActiveAssistantMsgId(null);
@@ -878,12 +1353,20 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
           await loadMessages(conv!.id);
 
-          if (
+          const willAutoSpeak = Boolean(
             finalText &&
-            (voicePref.reply_mode === 'always' ||
-              (voicePref.reply_mode === 'when_spoken' && usedVoiceInput))
-          ) {
+              (voicePref.reply_mode === 'always' ||
+                (voicePref.reply_mode === 'when_spoken' && usedVoiceInput))
+          );
+          if (willAutoSpeak) {
             handleSpeakMessage(asstId, finalText).catch(() => {});
+          } else if (finalText) {
+            void notifyWebbeeAttention({
+              kind: 'reply',
+              preview: finalText,
+              settings: notificationSettingsRef.current,
+              isRu,
+            });
           }
         };
 
@@ -895,26 +1378,26 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               cursor = evt.id;
             }
             const data = evt.data || {};
-            if (evt.event === 'status') {
-              const phase = String(data.phase || 'working');
-              setTypingPhase(phase);
-              if (data.tool) {
-                const act: TurnActionItem = {
-                  id: `${Date.now()}_${turnTools.length}`,
-                  tool: String(data.tool),
-                  ok: typeof data.ok === 'boolean' ? data.ok : undefined,
-                  summary: data.summary ? String(data.summary) : undefined,
-                };
-                turnTools.push(act);
-                setLiveActions([...turnTools]);
-              }
-            } else if (evt.event === 'token') {
+            const evName = evt.event || '';
+            if (evName === 'token') {
               const delta = String(data.delta || data.text || '');
               if (delta) {
                 accumulated += delta;
                 setStreamingText(accumulated);
               }
-            } else if (evt.event === 'done') {
+            } else if (evName === 'done') {
+              const donePersisted = extractPersistedMessageActivity({
+                id: asstId,
+                guide: Array.isArray(data.guide)
+                  ? (data.guide as string[])
+                  : typeof data.guide === 'string'
+                    ? [data.guide]
+                    : undefined,
+                metadata: (data._action_meta as Record<string, unknown>) || undefined,
+              });
+              if (donePersisted.length > 0) {
+                turnActivity = mergeActivityEntries(turnActivity, donePersisted);
+              }
               const fnList = Array.isArray(data._functions_called)
                 ? (data._functions_called as unknown[])
                 : [];
@@ -922,6 +1405,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 const name = typeof fn === 'string' ? fn : String((fn as { name?: string })?.name || 'action');
                 if (!turnTools.some((a) => a.tool === name)) {
                   turnTools.push({ id: `fn_${turnTools.length}`, tool: name, ok: true });
+                }
+                if (!turnActivity.some((e) => e.kind === 'tool' && e.tool === name)) {
+                  turnActivity = [
+                    ...turnActivity,
+                    { id: `fn_act_${turnActivity.length}`, kind: 'tool', tool: name, ok: true },
+                  ];
                 }
               }
               const meta = (data._action_meta as Record<string, unknown>) || {};
@@ -939,17 +1428,35 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               }
               const content = typeof data.content === 'string' ? data.content : accumulated;
               finalizeTurn(content, credits);
-            } else if (evt.event === 'error') {
+            } else if (evName === 'error') {
               setError(String(data.error || 'Stream error'));
               finalizeTurn(accumulated);
-            } else if (evt.event === 'stream_closed' && !resolved) {
+            } else if (evName === 'stream_closed' && !resolved) {
               // Fallback poll if stream closed without done
-              invokeCommand<{ text?: string; content?: string; done?: boolean }>('chat_poll_turn_live', {
-                assistant_message_id: asstId,
-                after: cursor,
-              })
-                .then((p) => finalizeTurn(p?.text || p?.content || accumulated))
+              invokeCommand<{ text?: string; content?: string; done?: boolean; guide?: string[] | string }>(
+                'chat_poll_turn_live',
+                {
+                  assistant_message_id: asstId,
+                  after: cursor,
+                }
+              )
+                .then((p) => {
+                  const pollGuides = extractPersistedMessageActivity({
+                    id: asstId,
+                    guide: Array.isArray(p?.guide)
+                      ? p.guide
+                      : typeof p?.guide === 'string'
+                        ? [p.guide]
+                        : undefined,
+                  });
+                  if (pollGuides.length > 0) {
+                    turnActivity = mergeActivityEntries(turnActivity, pollGuides);
+                  }
+                  return finalizeTurn(p?.text || p?.content || accumulated);
+                })
                 .catch(() => finalizeTurn(accumulated));
+            } else if (evName) {
+              recordStreamEvent(evName, data);
             }
           });
 
@@ -964,15 +1471,38 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             signal: controller.signal,
             onEvent: (evt) => {
               const data = evt.data || {};
-              if (evt.event === 'status') {
-                setTypingPhase(String(data.phase || 'working'));
-              } else if (evt.event === 'token') {
+              const evName = evt.event || '';
+              if (evName === 'token') {
                 const delta = String(data.delta || data.text || '');
                 if (delta) {
                   accumulated += delta;
                   setStreamingText(accumulated);
                 }
-              } else if (evt.event === 'done') {
+              } else if (evName === 'done') {
+                const donePersisted = extractPersistedMessageActivity({
+                  id: asstId,
+                  guide: Array.isArray(data.guide)
+                    ? (data.guide as string[])
+                    : typeof data.guide === 'string'
+                      ? [data.guide]
+                      : undefined,
+                  metadata: (data._action_meta as Record<string, unknown>) || undefined,
+                });
+                if (donePersisted.length > 0) {
+                  turnActivity = mergeActivityEntries(turnActivity, donePersisted);
+                }
+                const fnList = Array.isArray(data._functions_called)
+                  ? (data._functions_called as unknown[])
+                  : [];
+                for (const fn of fnList) {
+                  const name = typeof fn === 'string' ? fn : String((fn as { name?: string })?.name || 'action');
+                  if (!turnActivity.some((e) => e.kind === 'tool' && e.tool === name)) {
+                    turnActivity = [
+                      ...turnActivity,
+                      { id: `fn_act_${turnActivity.length}`, kind: 'tool', tool: name, ok: true },
+                    ];
+                  }
+                }
                 const doneChips = normalizeStructuredChips(
                   data.next_steps ?? data.suggestions ?? data.chips
                 );
@@ -981,6 +1511,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 }
                 const content = typeof data.content === 'string' ? data.content : accumulated;
                 finalizeTurn(content, null);
+              } else if (evName === 'error') {
+                setError(String(data.error || 'Stream error'));
+                finalizeTurn(accumulated);
+              } else if (evName) {
+                recordStreamEvent(evName, data);
               }
             },
             onError: (err) => {
@@ -1226,7 +1761,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [rooms, conversations, isRu]);
 
   const filteredConversations = useMemo(() => {
-    const baseList =
+    const channelList =
       selectedRoomId === 'all'
         ? conversations
         : effectiveRooms.find((r) => r.id === selectedRoomId)?.conversations ||
@@ -1235,18 +1770,38 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).id ===
               selectedRoomId
           );
+    const projectFiltered = selectedProjectId
+      ? channelList.filter((c) => projectsState.convProjectMap[c.id] === selectedProjectId)
+      : channelList;
     const q = search.trim().toLowerCase();
-    if (!q) return baseList;
-    return baseList.filter(
-      (c) =>
-        (c.title || '').toLowerCase().includes(q) ||
-        (c.last_message_preview || '').toLowerCase().includes(q) ||
-        getChannelLabel(c as Partial<ConversationSummary> & Record<string, unknown>, isRu)
-          .toLowerCase()
-          .includes(q) ||
-        (c.room_name || '').toLowerCase().includes(q)
-    );
-  }, [conversations, effectiveRooms, selectedRoomId, search, isRu]);
+    const matched = !q
+      ? projectFiltered
+      : projectFiltered.filter(
+          (c) =>
+            (c.title || '').toLowerCase().includes(q) ||
+            (c.last_message_preview || '').toLowerCase().includes(q) ||
+            getChannelLabel(c as Partial<ConversationSummary> & Record<string, unknown>, isRu)
+              .toLowerCase()
+              .includes(q) ||
+            (c.room_name || '').toLowerCase().includes(q)
+        );
+    const pinnedSet = new Set(projectsState.pinnedIds);
+    return [...matched].sort((a, b) => {
+      const aPinned = Boolean(a.pinned) || pinnedSet.has(a.id) ? 1 : 0;
+      const bPinned = Boolean(b.pinned) || pinnedSet.has(b.id) ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+      return (b.updated_at || '').localeCompare(a.updated_at || '');
+    });
+  }, [
+    conversations,
+    effectiveRooms,
+    selectedRoomId,
+    selectedProjectId,
+    projectsState.convProjectMap,
+    projectsState.pinnedIds,
+    search,
+    isRu,
+  ]);
 
   const handleFileUploadAction = useCallback(
     async (action: UIAction) => {
@@ -1520,6 +2075,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       const trimmed = raw.trim();
       if (!trimmed && uploadedAttachments.length === 0) return;
       if (transcribing || uploadingFiles) return;
+      if (notificationSettingsRef.current.notifications_sound) {
+        unlockWebbeeNotificationAudio();
+      }
       if (overrideText === undefined) {
         setDraftText('');
         if (composerTextareaRef.current) {
@@ -1854,6 +2412,203 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               })}
             </div>
           </div>
+
+          {/* Local Chat Groups / Projects with Drag & Drop + Touch Assignment */}
+          <div className="flex flex-col gap-1.5 pt-1 border-t border-hair/60" data-testid="chat-projects-bar">
+            <div className="flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider text-subtle">
+              <span className="inline-flex items-center gap-1">
+                <Folder className="h-3 w-3 text-primary" />
+                <span>{isRu ? 'Группы' : 'Groups'}</span>
+              </span>
+              <button
+                type="button"
+                data-testid="create-project-btn"
+                onClick={() => {
+                  setCreatingProject((v) => !v);
+                  setNewProjectName('');
+                }}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-hair bg-app text-[10px] font-medium text-muted hover:text-body hover:border-[var(--imp-color-primary)] transition-colors"
+                title={isRu ? 'Создать группу' : 'Create group'}
+              >
+                <FolderPlus className="h-3 w-3 text-primary" />
+                <span>{isRu ? 'Новая' : 'New'}</span>
+              </button>
+            </div>
+
+            {creatingProject && (
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  data-testid="new-project-input"
+                  value={newProjectName}
+                  onChange={(e) => setNewProjectName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleCreateProject();
+                    if (e.key === 'Escape') {
+                      setCreatingProject(false);
+                      setNewProjectName('');
+                    }
+                  }}
+                  placeholder={isRu ? 'Название группы…' : 'Group name…'}
+                  autoFocus
+                  className="flex-1 min-w-0 bg-app border border-[var(--imp-color-primary)]/50 rounded-lg px-2 py-1 text-xs text-body placeholder:text-subtle focus:outline-none"
+                />
+                <button
+                  type="button"
+                  data-testid="confirm-create-project-btn"
+                  onClick={handleCreateProject}
+                  className="p-1.5 rounded-lg bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)] shrink-0"
+                  aria-label={isRu ? 'Создать' : 'Create'}
+                >
+                  <Check className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingProject(false);
+                    setNewProjectName('');
+                  }}
+                  className="p-1.5 rounded-lg border border-hair bg-app text-muted shrink-0"
+                  aria-label={isRu ? 'Отмена' : 'Cancel'}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {projectsState.projects.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  data-testid="project-chip-all"
+                  onClick={() => setSelectedProjectId(null)}
+                  onDragOver={(e) => {
+                    if (!draggingConvId) return;
+                    e.preventDefault();
+                    setDragTargetProjectId('__none__');
+                  }}
+                  onDragLeave={() => {
+                    if (dragTargetProjectId === '__none__') setDragTargetProjectId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
+                    if (cid) handleAssignConversationProject(cid, null);
+                    setDraggingConvId(null);
+                    setDragTargetProjectId(null);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition-colors ${
+                    dragTargetProjectId === '__none__'
+                      ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/20 text-body font-semibold'
+                      : selectedProjectId === null
+                        ? 'bg-[var(--imp-color-primary)]/14 text-body font-semibold border-[var(--imp-color-primary)]/35'
+                        : 'bg-app text-muted border-hair hover:text-body'
+                  }`}
+                >
+                  <span>{isRu ? 'Все' : 'All'}</span>
+                </button>
+
+                {projectsState.projects.map((proj) => {
+                  const isActive = selectedProjectId === proj.id;
+                  const isDropTarget = dragTargetProjectId === proj.id;
+                  const count = conversations.filter(
+                    (c) => projectsState.convProjectMap[c.id] === proj.id
+                  ).length;
+
+                  if (renamingProjectId === proj.id) {
+                    return (
+                      <div key={proj.id} className="inline-flex items-center gap-1 max-w-full">
+                        <input
+                          type="text"
+                          value={renameProjectName}
+                          onChange={(e) => setRenameProjectName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleRenameProjectSubmit(proj.id);
+                            if (e.key === 'Escape') setRenamingProjectId(null);
+                          }}
+                          autoFocus
+                          className="w-28 bg-app border border-[var(--imp-color-primary)] rounded-md px-1.5 py-0.5 text-[11px] text-body focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleRenameProjectSubmit(proj.id)}
+                          className="p-0.5 rounded text-primary"
+                          aria-label="Save"
+                        >
+                          <Check className="h-3 w-3" />
+                        </button>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={proj.id}
+                      data-testid={`project-chip-${proj.id}`}
+                      onDragOver={(e) => {
+                        if (!draggingConvId) return;
+                        e.preventDefault();
+                        setDragTargetProjectId(proj.id);
+                      }}
+                      onDragLeave={() => {
+                        if (dragTargetProjectId === proj.id) setDragTargetProjectId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
+                        if (cid) handleAssignConversationProject(cid, proj.id);
+                        setDraggingConvId(null);
+                        setDragTargetProjectId(null);
+                      }}
+                      className={`inline-flex items-center gap-1 pl-2 pr-1 py-1 rounded-lg text-[11px] border transition-colors max-w-full ${
+                        isDropTarget
+                          ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/22 text-body font-semibold ring-1 ring-[var(--imp-color-primary)]/40'
+                          : isActive
+                            ? 'bg-[var(--imp-color-primary)]/14 text-body font-semibold border-[var(--imp-color-primary)]/35'
+                            : 'bg-app text-muted border-hair hover:text-body'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedProjectId(isActive ? null : proj.id)}
+                        className="inline-flex items-center gap-1 min-w-0"
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full shrink-0"
+                          style={{ backgroundColor: proj.color || 'var(--imp-color-primary)' }}
+                        />
+                        <span className="truncate max-w-[92px]">{proj.name}</span>
+                        <span className="text-[10px] font-mono opacity-80">{count}</span>
+                      </button>
+                      {isActive && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRenamingProjectId(proj.id);
+                              setRenameProjectName(proj.name);
+                            }}
+                            className="p-0.5 rounded text-muted hover:text-body"
+                            title={isRu ? 'Переименовать группу' : 'Rename group'}
+                          >
+                            <Pencil className="h-2.5 w-2.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteProject(proj.id)}
+                            className="p-0.5 rounded text-muted hover:text-[var(--imp-color-danger)]"
+                            title={isRu ? 'Удалить группу' : 'Delete group'}
+                          >
+                            <X className="h-2.5 w-2.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-2">
@@ -1878,13 +2633,31 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 filteredConversations.map((conv) => {
                   const active = selectedConv?.id === conv.id;
                   const isEditing = editingId === conv.id;
+                  const isPinned = Boolean(conv.pinned) || projectsState.pinnedIds.includes(conv.id);
+                  const assignedProjectId = projectsState.convProjectMap[conv.id];
+                  const assignedProject = assignedProjectId
+                    ? projectsState.projects.find((p) => p.id === assignedProjectId)
+                    : undefined;
+                  const isMoving = movingConvId === conv.id;
                   const chInfo = classifyConversationChannel(
                     conv as Partial<ConversationSummary> & Record<string, unknown>
                   );
                   return (
                     <div
                       key={conv.id}
+                      draggable={!isEditing}
+                      onDragStart={(e) => {
+                        setDraggingConvId(conv.id);
+                        e.dataTransfer.setData('text/plain', conv.id);
+                        e.dataTransfer.effectAllowed = 'move';
+                      }}
+                      onDragEnd={() => {
+                        setDraggingConvId(null);
+                        setDragTargetProjectId(null);
+                      }}
                       className={`group rounded-xl border px-2.5 py-2 transition-colors ${
+                        draggingConvId === conv.id ? 'opacity-60' : ''
+                      } ${
                         active
                           ? 'bg-[var(--imp-color-primary)]/12 border-[var(--imp-color-primary)]/35'
                           : 'border-transparent hover:bg-card/70'
@@ -1912,50 +2685,156 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                           </button>
                         </div>
                       ) : (
-                        <div className="flex items-start justify-between gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedConv(conv);
-                              setDrawerOpen(false);
-                            }}
-                            className="flex-1 min-w-0 text-left"
-                          >
-                            <div className="flex items-center gap-1.5">
-                              {SURFACE_ICON[chInfo.kind] || (
-                                <MessageSquare className="h-3.5 w-3.5 text-muted shrink-0" />
-                              )}
-                              <span className="text-xs font-medium text-body truncate">
-                                {conv.title}
-                              </span>
-                            </div>
-                            <div className="text-[10px] text-muted mt-0.5 flex items-center gap-2">
-                              <span>{isRu ? chInfo.nameRu : chInfo.nameEn}</span>
-                              {conv.updated_at && <span>· {formatIsoShort(conv.updated_at)}</span>}
-                            </div>
-                          </button>
-                          <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
+                        <>
+                          <div className="flex items-start justify-between gap-1.5">
                             <button
                               type="button"
                               onClick={() => {
-                                setEditingId(conv.id);
-                                setEditTitle(conv.title);
+                                setSelectedConv(conv);
+                                setDrawerOpen(false);
                               }}
-                              className="p-1 rounded text-muted hover:text-body hover:bg-card"
-                              title={t('chat.rename')}
+                              className="flex-1 min-w-0 text-left"
                             >
-                              <Pencil className="h-3 w-3" />
+                              <div className="flex items-center gap-1.5">
+                                {isPinned && (
+                                  <Pin className="h-3 w-3 text-primary shrink-0 fill-current" />
+                                )}
+                                {SURFACE_ICON[chInfo.kind] || (
+                                  <MessageSquare className="h-3.5 w-3.5 text-muted shrink-0" />
+                                )}
+                                <span className="text-xs font-medium text-body truncate">
+                                  {conv.title}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-muted mt-0.5 flex flex-wrap items-center gap-1.5">
+                                <span>{isRu ? chInfo.nameRu : chInfo.nameEn}</span>
+                                {conv.updated_at && <span>· {formatIsoShort(conv.updated_at)}</span>}
+                                {assignedProject && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-md bg-app border border-hair text-[9.5px] text-body">
+                                    <span
+                                      className="h-1.5 w-1.5 rounded-full shrink-0"
+                                      style={{
+                                        backgroundColor:
+                                          assignedProject.color || 'var(--imp-color-primary)',
+                                      }}
+                                    />
+                                    <span className="truncate max-w-[72px]">{assignedProject.name}</span>
+                                  </span>
+                                )}
+                              </div>
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteConversation(conv.id)}
-                              className="p-1 rounded text-muted hover:text-[var(--imp-color-danger)] hover:bg-card"
-                              title={t('chat.delete')}
+                            <div
+                              className={`${
+                                active || isMoving ? 'flex' : 'hidden group-hover:flex'
+                              } items-center gap-0.5 shrink-0`}
                             >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTogglePinConversation(conv)}
+                                className={`p-1 rounded hover:bg-card ${
+                                  isPinned ? 'text-primary' : 'text-muted hover:text-body'
+                                }`}
+                                title={
+                                  isPinned
+                                    ? isRu
+                                      ? 'Открепить'
+                                      : 'Unpin'
+                                    : isRu
+                                      ? 'Закрепить'
+                                      : 'Pin'
+                                }
+                              >
+                                <Pin className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`conv-move-btn-${conv.id}`}
+                                onClick={() => setMovingConvId(isMoving ? null : conv.id)}
+                                className={`p-1 rounded hover:bg-card ${
+                                  isMoving ? 'text-primary' : 'text-muted hover:text-body'
+                                }`}
+                                title={isRu ? 'Переместить в группу' : 'Move to group'}
+                              >
+                                <FolderInput className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleShareConversation(conv)}
+                                className="p-1 rounded text-muted hover:text-body hover:bg-card"
+                                title={isRu ? 'Поделиться чатом' : 'Share chat'}
+                              >
+                                <Share2 className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingId(conv.id);
+                                  setEditTitle(conv.title);
+                                }}
+                                className="p-1 rounded text-muted hover:text-body hover:bg-card"
+                                title={t('chat.rename')}
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteConversation(conv.id)}
+                                className="p-1 rounded text-muted hover:text-[var(--imp-color-danger)] hover:bg-card"
+                                title={t('chat.delete')}
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
                           </div>
-                        </div>
+
+                          {isMoving && (
+                            <div
+                              data-testid={`conv-move-picker-${conv.id}`}
+                              className="mt-2 pt-2 border-t border-hair/70 flex flex-wrap gap-1"
+                            >
+                              {assignedProject && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAssignConversationProject(conv.id, null)}
+                                  className="px-2 py-0.5 rounded-md border border-hair bg-app text-[10px] text-muted hover:text-body"
+                                >
+                                  {isRu ? 'Убрать из группы' : 'Remove from group'}
+                                </button>
+                              )}
+                              {projectsState.projects.map((p) => (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() => handleAssignConversationProject(conv.id, p.id)}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] transition-colors ${
+                                    assignedProjectId === p.id
+                                      ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/15 text-body font-semibold'
+                                      : 'border-hair bg-app text-muted hover:text-body'
+                                  }`}
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ backgroundColor: p.color || 'var(--imp-color-primary)' }}
+                                  />
+                                  <span>{p.name}</span>
+                                </button>
+                              ))}
+                              {projectsState.projects.length === 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMovingConvId(null);
+                                    setCreatingProject(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--imp-color-primary)]/40 bg-[var(--imp-color-primary)]/10 text-[10px] text-primary"
+                                >
+                                  <FolderPlus className="h-3 w-3" />
+                                  <span>{isRu ? 'Создать первую группу' : 'Create first group'}</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   );
@@ -2051,8 +2930,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         )}
 
         {/* Message Feed Area — Panel Hub Bubbles & Chips */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 py-4">
-          <div className="mx-auto max-w-3xl flex flex-col gap-1.5">
+        <div className="relative flex-1 min-h-0 flex flex-col">
+          <div
+            ref={feedScrollRef}
+            onScroll={handleFeedScroll}
+            data-testid="hub-message-feed"
+            className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 py-4"
+          >
+            <div ref={feedContentRef} className="mx-auto max-w-3xl flex flex-col gap-1.5">
             {messages.length === 0 && !sending && !loadingMessages ? (
               <div data-testid="hub-chat-welcome" className="mx-auto max-w-md px-3 sm:px-4 py-4 sm:py-8 w-full">
                 <div className="text-center">
@@ -2123,11 +3008,43 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                   const time = m.created_at ? formatIsoShort(m.created_at) : '';
                   const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
 
+                  const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
+                  const savedEntries = isAssistant
+                    ? mergeActivityEntries(
+                        m.id ? turnActivityByMsgId[m.id] : undefined,
+                        persistedEntries
+                      )
+                    : [];
+                  const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
+                  const stepEntries = savedEntries.filter((e) => e.kind !== 'guide');
+
                   return (
-                    <div
-                      key={m.id || `msg_${idx}`}
-                      className={`flex ${isUser ? 'justify-end' : 'justify-start'} ${gap}`}
-                    >
+                    <React.Fragment key={m.id || `msg_${idx}`}>
+                      {isAssistant && guideEntries.length > 0 && (
+                        <div className="flex flex-col gap-1.5 mt-2" data-testid="hub-guide-stream">
+                          {guideEntries.map((g) => (
+                            <div key={g.id} className="flex justify-start">
+                              <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
+                                <div className="mb-0.5">
+                                  <WebbeeAvatar size="sm" />
+                                </div>
+                              </div>
+                              <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
+                                <GuideMessageBubble
+                                  text={g.text || ''}
+                                  isRu={isRu}
+                                  phase={g.phase || g.guideKind}
+                                />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div
+                        className={`flex ${isUser ? 'justify-end' : 'justify-start'} ${
+                          isAssistant && guideEntries.length > 0 ? 'mt-1' : gap
+                        }`}
+                      >
                       {isAssistant && (
                         <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
                           {showAvatar && (
@@ -2147,7 +3064,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                           }`}
                         >
                           {isAssistant && (
-                            <div className="opacity-0 group-hover:opacity-100 transition-opacity absolute -top-3 right-2 flex items-center gap-0.5 rounded-lg border border-hair bg-panel px-1 py-0.5 shadow-md">
+                            <div className="opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity absolute -top-3 right-2 flex items-center gap-0.5 rounded-lg border border-hair bg-panel px-1 py-0.5 shadow-md">
                               <button
                                 type="button"
                                 onClick={() => {
@@ -2166,12 +3083,30 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                               </button>
                               <button
                                 type="button"
+                                onClick={() => void handleShareMessage(m)}
+                                className="p-1 rounded text-muted hover:text-body"
+                                title={isRu ? 'Поделиться' : 'Share'}
+                              >
+                                <Share2 className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => void handleSpeakMessage(m.id, m.content || '')}
                                 className="p-1 rounded text-muted hover:text-body"
                                 title={t('chat.voice_speak')}
                               >
                                 <Volume2 className="h-3 w-3" />
                               </button>
+                            </div>
+                          )}
+
+                          {!isUser && stepEntries.length > 0 && (
+                            <div className="mb-2 pb-2 border-b border-hair/60">
+                              <TurnActivityBlock
+                                entries={stepEntries}
+                                isRu={isRu}
+                                live={false}
+                              />
                             </div>
                           )}
 
@@ -2203,45 +3138,53 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                             </div>
                           )}
 
-                          {isLastMessage && lastTurnActions.length > 0 && (
-                            <div className="mt-1.5 pt-1 border-t border-hair/60">
-                              <button
-                                type="button"
-                                onClick={() => setActivityExpanded((v) => !v)}
-                                className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-body transition-colors"
-                              >
-                                <Zap className="h-3 w-3 text-amber-400" />
-                                <span>
-                                  {lastTurnActions.length}{' '}
-                                  {isRu
-                                    ? lastTurnActions.length === 1
-                                      ? 'действие'
-                                      : 'действия'
-                                    : lastTurnActions.length === 1
-                                      ? 'action'
-                                      : 'actions'}
-                                </span>
-                                <ChevronRight
-                                  className={`h-3 w-3 transition-transform ${
-                                    activityExpanded ? 'rotate-90' : ''
-                                  }`}
-                                />
-                              </button>
-                              {activityExpanded && (
-                                <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
-                                  {lastTurnActions.map((act) => (
-                                    <span
-                                      key={act.id}
-                                      className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2 py-0.5 text-[11px] font-mono text-muted"
-                                    >
-                                      <Wrench className="h-2.5 w-2.5 text-primary" />
-                                      <span>{act.tool}</span>
+                          {!isUser && (() => {
+                            const hasMergedActivity =
+                              (m.id && (turnActivityByMsgId[m.id]?.length ?? 0) > 0) ||
+                              extractPersistedMessageActivity(m).length > 0;
+                            if (!hasMergedActivity && isLastMessage && lastTurnActions.length > 0) {
+                              return (
+                                <div className="mt-1.5 pt-1 border-t border-hair/60">
+                                  <button
+                                    type="button"
+                                    onClick={() => setActivityExpanded((v) => !v)}
+                                    className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-body transition-colors"
+                                  >
+                                    <Zap className="h-3 w-3 text-amber-400" />
+                                    <span>
+                                      {lastTurnActions.length}{' '}
+                                      {isRu
+                                        ? lastTurnActions.length === 1
+                                          ? 'действие'
+                                          : 'действия'
+                                        : lastTurnActions.length === 1
+                                          ? 'action'
+                                          : 'actions'}
                                     </span>
-                                  ))}
+                                    <ChevronRight
+                                      className={`h-3 w-3 transition-transform ${
+                                        activityExpanded ? 'rotate-90' : ''
+                                      }`}
+                                    />
+                                  </button>
+                                  {activityExpanded && (
+                                    <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
+                                      {lastTurnActions.map((act) => (
+                                        <span
+                                          key={act.id}
+                                          className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2 py-0.5 text-[11px] font-mono text-muted"
+                                        >
+                                          <Wrench className="h-2.5 w-2.5 text-primary" />
+                                          <span>{act.tool}</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
-                              )}
-                            </div>
-                          )}
+                              );
+                            }
+                            return null;
+                          })()}
                         </div>
 
                         {showTimestamp && (time || m.surface) && (
@@ -2255,6 +3198,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                             {time && <span className="tabular-nums">{time}</span>}
                           </div>
                         )}
+
+                        {!isUser && (() => {
+                          const usageLine = chargedLineOf(m as unknown as Parameters<typeof chargedLineOf>[0], isRu);
+                          return usageLine ? (
+                            <div
+                              data-testid="turn-charged-usage"
+                              className="mt-0.5 pl-1 text-[10px] tabular-nums text-subtle"
+                              title={isRu ? 'Ход по записям списания' : 'This turn as charged'}
+                            >
+                              {usageLine}
+                            </div>
+                          ) : null;
+                        })()}
 
                         {isLastMessage && latestChips.length > 0 && (
                           <div
@@ -2286,55 +3242,120 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                         )}
                       </div>
                     </div>
+                    </React.Fragment>
                   );
                 })}
 
-                {/* Live Streaming Assistant Bubble */}
-                {sending && (
-                  <div className="flex justify-start mt-2">
-                    <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
-                      <div className="mb-0.5">
-                        <WebbeeAvatar size="sm" pulsing />
+                {/* Live Guide Dialogue Replies + Streaming Assistant Bubble */}
+                {sending && (() => {
+                  const liveGuideEntries = liveActivityEntries.filter(
+                    (e) => e.kind === 'guide' && e.text?.trim()
+                  );
+                  const liveStepEntries = liveActivityEntries.filter((e) => e.kind !== 'guide');
+                  return (
+                    <>
+                      {liveGuideEntries.length > 0 && (
+                        <div className="flex flex-col gap-1.5 mt-2" data-testid="hub-live-guide-stream">
+                          {liveGuideEntries.map((g, gIdx) => (
+                            <div key={g.id} className="flex justify-start">
+                              <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
+                                <div className="mb-0.5">
+                                  <WebbeeAvatar
+                                    size="sm"
+                                    pulsing={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
+                                <GuideMessageBubble
+                                  text={g.text || ''}
+                                  isRu={isRu}
+                                  phase={g.phase || g.guideKind}
+                                  live={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
+                                />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="flex justify-start mt-1.5">
+                        <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
+                          <div className="mb-0.5">
+                            <WebbeeAvatar size="sm" pulsing />
+                          </div>
+                        </div>
+                        <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
+                          <div className="rounded-2xl rounded-bl-sm bg-panel border border-hair px-3.5 py-2.5 text-sm text-body">
+                            {(liveStepEntries.length > 0 || !streamingText.trim()) && (
+                              <div className={streamingText.trim() ? 'mb-2 pb-2 border-b border-hair/60' : ''}>
+                                {liveStepEntries.length > 0 ? (
+                                  <TurnActivityBlock
+                                    entries={liveStepEntries}
+                                    isRu={isRu}
+                                    live
+                                    phase={typingPhase}
+                                    defaultOpen
+                                  />
+                                ) : (
+                                  <div className="flex items-center gap-2 text-xs text-muted py-0.5">
+                                    <span className="flex items-center gap-1" aria-hidden="true">
+                                      <span className="typing-dot" />
+                                      <span className="typing-dot" />
+                                      <span className="typing-dot" />
+                                    </span>
+                                    <span>{formatTurnPhaseLabel(typingPhase, isRu)}</span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            {streamingText.trim() && (
+                              <div className="text-[13.5px]">
+                                <UiMarkdown content={streamingText} />
+                              </div>
+                            )}
+                            {liveStepEntries.length === 0 && liveActions.length > 0 && (
+                              <div className="mt-2 pt-1.5 border-t border-hair/60 flex flex-wrap gap-1.5">
+                                {liveActions.map((act) => (
+                                  <span
+                                    key={act.id}
+                                    className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2 py-0.5 text-[10px] font-mono text-muted"
+                                  >
+                                    <Wrench className="h-2.5 w-2.5 text-primary" />
+                                    <span>{act.tool}</span>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
-                      <div className="rounded-2xl rounded-bl-sm bg-panel border border-hair px-3.5 py-2.5 text-sm text-body">
-                        {streamingText.trim() ? (
-                          <div className="text-[13.5px]">
-                            <UiMarkdown content={streamingText} />
-                          </div>
-                        ) : (
-                          <div className="flex items-center gap-2 text-xs text-muted py-0.5">
-                            <span className="flex items-center gap-1" aria-hidden="true">
-                              <span className="typing-dot" />
-                              <span className="typing-dot" />
-                              <span className="typing-dot" />
-                            </span>
-                            <span>{typingPhase || t('chat.typing')}</span>
-                          </div>
-                        )}
-                        {liveActions.length > 0 && (
-                          <div className="mt-2 pt-1.5 border-t border-hair/60 flex flex-wrap gap-1.5">
-                            {liveActions.map((act) => (
-                              <span
-                                key={act.id}
-                                className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2 py-0.5 text-[10px] font-mono text-muted"
-                              >
-                                <Wrench className="h-2.5 w-2.5 text-primary" />
-                                <span>{act.tool}</span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
+                    </>
+                  );
+                })()}
               </div>
             )}
 
             <div ref={feedEndRef} />
           </div>
+        </div>
+
+        {/* Floating Scroll-to-Bottom Button when user scrolled up in history */}
+        {showScrollToBottom && (
+          <button
+            type="button"
+            data-testid="chat-scroll-to-bottom"
+            onClick={() => {
+              stickToBottomRef.current = true;
+              setShowScrollToBottom(false);
+              scrollFeedToBottom('smooth');
+            }}
+            aria-label={isRu ? 'В самый низ' : 'Scroll to bottom'}
+            title={isRu ? 'В самый низ' : 'Scroll to bottom'}
+            className="absolute right-4 bottom-3 z-20 inline-flex h-11 w-11 items-center justify-center rounded-full border border-hair bg-panel/95 text-body shadow-lg backdrop-blur-md transition-all hover:border-[var(--imp-color-primary)] hover:text-primary active:scale-95"
+          >
+            <ArrowDown className="h-4.5 w-4.5" />
+          </button>
+        )}
         </div>
 
         {/* Canonical UnifiedPromptComposer (shared contract across Panel, Desktop & Mobile) */}
@@ -2474,7 +3495,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 }}
                 aria-label={isRu ? 'Живой разговор' : 'Live Voice'}
                 title={isRu ? 'Живой разговор' : 'Live Voice'}
-                className="shrink-0 h-[44px] w-[44px] rounded-full flex items-center justify-center bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)] shadow-sm active:scale-95 transition-transform"
+                className="shrink-0 h-12 w-12 rounded-full flex items-center justify-center bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)] shadow-sm active:scale-95 transition-transform"
               >
                 <AudioLines className="h-5 w-5" />
               </button>
@@ -2490,6 +3511,28 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           queueTestId="chat-message-queue"
         />
       </div>
+
+      {/* Full-width Share Chat Sheet */}
+      <ShareChatSheet
+        open={shareSheetState.open}
+        title={shareSheetState.title}
+        messages={shareSheetState.messages}
+        loading={shareSheetState.loading}
+        isRu={isRu}
+        onClose={() => setShareSheetState((prev) => ({ ...prev, open: false }))}
+        onShared={handleShareSheetComplete}
+      />
+
+      {/* Share Feedback Toast */}
+      {shareToast && (
+        <div
+          data-testid="chat-share-toast"
+          role="status"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 rounded-full border border-[var(--imp-color-primary)]/40 bg-panel px-4 py-1.5 text-xs font-medium text-body shadow-xl"
+        >
+          {shareToast}
+        </div>
+      )}
 
       {/* Telegram Quick Connect Modal (1-to-1 with Panel /v1/connectors/telegram/*) */}
       {telegramModalOpen && (

@@ -1,5 +1,11 @@
 import { gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
 import { getClientSurface } from '../features/mobile/platform';
+import {
+  buildDeviceIdentityHeaders,
+  clientKindOf,
+  getDeviceIdentitySync,
+  type DeviceIdentityPayload,
+} from './deviceIdentity';
 // Imperal Cloud Gateway API Client
 import {
   UserAccount,
@@ -128,9 +134,12 @@ class ApiClient {
   }
 
   private async request<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
+    const deviceHeaders = buildDeviceIdentityHeaders();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      'X-Imperal-Surface': getClientSurface(),
+      ...deviceHeaders,
       ...((options.headers as Record<string, string>) || {}),
     };
 
@@ -187,9 +196,22 @@ class ApiClient {
   }
 
   async loginWithPassword(email: string, password: string): Promise<AuthTokenResponse> {
+    const identity: DeviceIdentityPayload = getDeviceIdentitySync();
+    const kind = clientKindOf(identity);
     return this.request<AuthTokenResponse>('/v1/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        ...(kind ? { client_kind: kind } : {}),
+        surface: getClientSurface(),
+        device_type: identity.device_type,
+        os_name: identity.os_name,
+        os_version: identity.os_version,
+        device_name: identity.device_name,
+        app_version: identity.app_version,
+        ...(identity.device_id ? { device_id: identity.device_id } : {}),
+      }),
     });
   }
 
@@ -200,11 +222,22 @@ class ApiClient {
 
   async startDeviceFlow(): Promise<DeviceAuthResponse> {
     const { verifier, challenge } = await this.generatePkce();
+    const identity: DeviceIdentityPayload = getDeviceIdentitySync();
+    const kind = clientKindOf(identity);
     const res = await this.request<DeviceAuthResponse>('/v1/auth/cli/device/authorize', {
       method: 'POST',
       body: JSON.stringify({
         code_challenge: challenge,
         code_challenge_method: 'S256',
+        ...(kind ? { client_kind: kind } : {}),
+        surface: getClientSurface(),
+        client_name: identity.device_name,
+        device_type: identity.device_type,
+        os_name: identity.os_name,
+        os_version: identity.os_version,
+        device_name: identity.device_name,
+        app_version: identity.app_version,
+        ...(identity.device_id ? { device_id: identity.device_id } : {}),
       }),
     });
     res.code_verifier = verifier;
@@ -213,12 +246,24 @@ class ApiClient {
 
   async pollDeviceToken(deviceCode: string, codeVerifier: string): Promise<{ pending: boolean; tokens?: AuthTokenResponse; error?: string }> {
     const url = `${this.baseUrl}/v1/auth/cli/device/token`;
+    const identity: DeviceIdentityPayload = getDeviceIdentitySync();
     const response = await gatewayFetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Imperal-Surface': getClientSurface(),
+        ...buildDeviceIdentityHeaders(identity),
+      },
       body: JSON.stringify({
         device_code: deviceCode,
         code_verifier: codeVerifier,
+        device_type: identity.device_type,
+        os_name: identity.os_name,
+        os_version: identity.os_version,
+        device_name: identity.device_name,
+        app_version: identity.app_version,
+        ...(identity.device_id ? { device_id: identity.device_id } : {}),
       }),
     });
 
@@ -241,10 +286,66 @@ class ApiClient {
   }
 
   async refreshToken(refreshToken: string): Promise<AuthTokenResponse> {
+    const identity: DeviceIdentityPayload = getDeviceIdentitySync();
     return this.request<AuthTokenResponse>('/v1/auth/refresh', {
       method: 'POST',
-      body: JSON.stringify({ refresh_token: refreshToken }),
+      body: JSON.stringify({
+        refresh_token: refreshToken,
+        device_type: identity.device_type,
+        os_name: identity.os_name,
+        os_version: identity.os_version,
+        device_name: identity.device_name,
+        app_version: identity.app_version,
+        ...(identity.device_id ? { device_id: identity.device_id } : {}),
+      }),
     });
+  }
+
+  /**
+   * Registers the native iOS/device public key (EC P-256) for Decision v1 assertions
+   * (`POST /v1/auth/sessions/device-key`). Gracefully reports `unsupported: true` pre-deploy.
+   */
+  async registerDeviceKey(payload: {
+    device_id: string;
+    public_key_b64: string;
+    algorithm?: string;
+    device_type?: string;
+    os_name?: string;
+    os_version?: string;
+    device_name?: string;
+    app_version?: string;
+  }): Promise<{ ok: boolean; status: number; unsupported?: boolean; error?: string }> {
+    const identity = getDeviceIdentitySync();
+    try {
+      await this.request('/v1/auth/sessions/device-key', {
+        method: 'POST',
+        body: JSON.stringify({
+          device_id: payload.device_id,
+          public_key_b64: payload.public_key_b64,
+          algorithm: payload.algorithm || 'ES256',
+          device_type: payload.device_type || identity.device_type,
+          os_name: payload.os_name || identity.os_name,
+          os_version: payload.os_version || identity.os_version,
+          device_name: payload.device_name || identity.device_name,
+          app_version: payload.app_version || identity.app_version,
+        }),
+      });
+      return { ok: true, status: 200 };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async getMe(): Promise<UserAccount> {
@@ -327,12 +428,30 @@ class ApiClient {
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }
 
-  async createConversation(title: string, _roomId?: string): Promise<Record<string, unknown>> {
-    const body = { title, primary_surface: getClientSurface() };
-    return this.request('/v1/conversations', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
+  async createConversation(
+    title: string,
+    _roomId?: string,
+    projectId?: string | null
+  ): Promise<Record<string, unknown>> {
+    const cleanPid = typeof projectId === 'string' && projectId.trim() ? projectId.trim() : null;
+    const body: Record<string, unknown> = { title, primary_surface: getClientSurface() };
+    if (cleanPid) {
+      body.project_id = cleanPid;
+    }
+    try {
+      return await this.request('/v1/conversations', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      if (cleanPid && err instanceof ApiRequestError && err.status === 422) {
+        return this.request('/v1/conversations', {
+          method: 'POST',
+          body: JSON.stringify({ title, primary_surface: getClientSurface() }),
+        });
+      }
+      throw err;
+    }
   }
 
   async sendChatMessage(params: {
@@ -1272,7 +1391,7 @@ class ApiClient {
       responseBase64: true,
     });
 
-    if (isLive && (response.status === 404 || response.status === 405)) {
+    if (isLive && (response.status === 404 || response.status === 405 || response.status >= 500)) {
       response = await gatewayFetch(`${this.baseUrl}/v1/voice/speak`, {
         method: 'POST',
         headers,
@@ -1290,15 +1409,241 @@ class ApiClient {
     return { audio_blob: blob, content_type: contentType };
   }
 
+  async createVoiceLiveTicket(): Promise<{
+    ticket: string;
+    ws_url?: string;
+    expires_in?: number;
+    gateway_url?: string;
+  }> {
+    const res = await this.request<{
+      ticket?: string;
+      ws_url?: string;
+      expires_in?: number;
+    }>('/v1/voice/live/ticket', {
+      method: 'POST',
+    });
+    return {
+      ticket: String(res?.ticket || ''),
+      ws_url: typeof res?.ws_url === 'string' ? res.ws_url : undefined,
+      expires_in: typeof res?.expires_in === 'number' ? res.expires_in : undefined,
+      gateway_url: this.baseUrl,
+    };
+  }
+
   async getAgentsRoom(): Promise<unknown> {
     return this.request('/v1/agents');
   }
 
   async renameConversation(conversationId: string, title: string): Promise<unknown> {
+    return this.updateConversation(conversationId, { title });
+  }
+
+  async updateConversation(
+    conversationId: string,
+    patch: { title?: string; pinned?: boolean; archived?: boolean; project_id?: string | null }
+  ): Promise<unknown> {
+    const body: Record<string, unknown> = {};
+    if (typeof patch.title === 'string') body.title = patch.title;
+    if (typeof patch.pinned === 'boolean') body.pinned = patch.pinned;
+    if (typeof patch.archived === 'boolean') body.archived = patch.archived;
+    if (patch.project_id !== undefined) {
+      body.project_id =
+        patch.project_id === null
+          ? null
+          : typeof patch.project_id === 'string' && patch.project_id.trim()
+            ? patch.project_id.trim()
+            : null;
+    }
     return this.request(`/v1/conversations/${encodeURIComponent(conversationId)}`, {
       method: 'PATCH',
-      body: JSON.stringify({ title }),
+      body: JSON.stringify(body),
     });
+  }
+
+  async listChatProjects(opts?: {
+    include_archived?: boolean;
+    silent?: boolean;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    unsupported: boolean;
+    version: number;
+    projects: Array<Record<string, unknown>>;
+    error?: string | null;
+  }> {
+    const qs = opts?.include_archived ? '?include_archived=true' : '?include_archived=false';
+    try {
+      const body = await this.request<Record<string, unknown>>(`/v1/chat/projects${qs}`, {
+        method: 'GET',
+      });
+      const projects = Array.isArray(body?.projects)
+        ? (body.projects as Array<Record<string, unknown>>)
+        : Array.isArray(body)
+          ? (body as Array<Record<string, unknown>>)
+          : [];
+      return {
+        ok: true,
+        status: 200,
+        unsupported: false,
+        version: typeof body?.version === 'number' ? body.version : 1,
+        projects,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          version: 0,
+          projects: [],
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        version: 0,
+        projects: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async createChatProject(input: {
+    name: string;
+    description?: string | null;
+    icon?: string | null;
+    color?: string | null;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    unsupported: boolean;
+    project: Record<string, unknown> | null;
+    error?: string | null;
+  }> {
+    const payload: Record<string, unknown> = { name: input.name.trim() };
+    if (input.description !== undefined) payload.description = input.description;
+    if (input.icon !== undefined) payload.icon = input.icon;
+    if (input.color !== undefined) payload.color = input.color;
+    try {
+      const body = await this.request<Record<string, unknown>>('/v1/chat/projects', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const proj =
+        body && typeof body.project === 'object' && body.project !== null
+          ? (body.project as Record<string, unknown>)
+          : body;
+      return { ok: true, status: 201, unsupported: false, project: proj, error: null };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          project: null,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        project: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async updateChatProject(
+    projectId: string,
+    patch: {
+      name?: string;
+      description?: string | null;
+      icon?: string | null;
+      color?: string | null;
+      archived?: boolean;
+    }
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    unsupported: boolean;
+    project: Record<string, unknown> | null;
+    error?: string | null;
+  }> {
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/chat/projects/${encodeURIComponent(projectId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      const proj =
+        body && typeof body.project === 'object' && body.project !== null
+          ? (body.project as Record<string, unknown>)
+          : body;
+      return { ok: true, status: 200, unsupported: false, project: proj, error: null };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          project: null,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        project: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async deleteChatProject(projectId: string): Promise<{
+    ok: boolean;
+    status: number;
+    unsupported: boolean;
+    deleted_id?: string | null;
+    unassigned_conversations?: number;
+    error?: string | null;
+  }> {
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/chat/projects/${encodeURIComponent(projectId)}`,
+        { method: 'DELETE' }
+      );
+      return {
+        ok: true,
+        status: 200,
+        unsupported: false,
+        deleted_id: typeof body?.deleted_id === 'string' ? body.deleted_id : projectId,
+        unassigned_conversations:
+          typeof body?.unassigned_conversations === 'number' ? body.unassigned_conversations : 0,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async deleteConversation(conversationId: string): Promise<{ ok: boolean }> {
@@ -1734,6 +2079,212 @@ class ApiClient {
 
   async unlinkTelegram(): Promise<{ ok?: boolean; linked?: boolean }> {
     return this.request('/v1/connectors/telegram/unlink', { method: 'POST' });
+  }
+
+  // ─── Centralized Sharing v1 (/v1/shares — Imperal Core) ──────────────────
+
+  private normalizeCentralShare(raw: unknown): import('../types').CentralShareGrant | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    const str = (v: unknown): string | undefined =>
+      typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    const id = str(obj.id) ?? str(obj.share_id) ?? str(obj.grant_id);
+    const resourceId = str(obj.resource_id) ?? str(obj.target_id) ?? '';
+    if (!id) return null;
+    return {
+      id,
+      resource_type: str(obj.resource_type) ?? str(obj.kind) ?? 'conversation',
+      resource_id: resourceId,
+      resource_title: str(obj.resource_title) ?? str(obj.title) ?? str(obj.label) ?? null,
+      role: str(obj.role) ?? str(obj.permission) ?? 'viewer',
+      grantee_type: str(obj.grantee_type) ?? str(obj.subject_type) ?? (str(obj.share_url) || str(obj.url) ? 'link' : 'email'),
+      grantee_id: str(obj.grantee_id) ?? str(obj.subject_id) ?? null,
+      grantee_email: str(obj.grantee_email) ?? str(obj.email) ?? null,
+      grantee_label:
+        str(obj.grantee_label) ??
+        str(obj.grantee_email) ??
+        str(obj.email) ??
+        str(obj.grantee_id) ??
+        null,
+      owner_id: str(obj.owner_id) ?? null,
+      share_url: str(obj.share_url) ?? str(obj.url) ?? null,
+      expires_at:
+        typeof obj.expires_at === 'string' || typeof obj.expires_at === 'number'
+          ? obj.expires_at
+          : null,
+      created_at: str(obj.created_at) ?? null,
+      updated_at: str(obj.updated_at) ?? null,
+      revoked: Boolean(obj.revoked || obj.status === 'revoked'),
+    };
+  }
+
+  async listCentralShares(params?: {
+    resource_type?: string;
+    resource_id?: string;
+    scope?: 'owned' | 'shared_with_me' | 'all';
+  }): Promise<import('../types').CentralShareListResult> {
+    const qs = new URLSearchParams();
+    if (params?.resource_type) qs.set('resource_type', params.resource_type);
+    if (params?.resource_id) qs.set('resource_id', params.resource_id);
+    if (params?.scope) qs.set('scope', params.scope);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    try {
+      const body = await this.request<Record<string, unknown> | unknown[]>(
+        `/v1/shares${suffix}`,
+        { method: 'GET' }
+      );
+      const rawList = Array.isArray(body)
+        ? body
+        : Array.isArray(body?.shares)
+          ? body.shares
+          : Array.isArray(body?.items)
+            ? body.items
+            : Array.isArray(body?.grants)
+              ? body.grants
+              : [];
+      const shares = rawList
+        .map((item) => this.normalizeCentralShare(item))
+        .filter((s): s is import('../types').CentralShareGrant => s !== null);
+      const version =
+        !Array.isArray(body) && typeof body?.version === 'number' ? body.version : undefined;
+      return { ok: true, status: 200, unsupported: false, shares, version, error: null };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          shares: [],
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        shares: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async createCentralShare(
+    payload: import('../types').CentralShareCreatePayload
+  ): Promise<import('../types').CentralShareMutationResult> {
+    try {
+      const body = await this.request<Record<string, unknown>>('/v1/shares', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      const rawShare =
+        body && typeof body.share === 'object' && body.share !== null
+          ? body.share
+          : body && typeof body.grant === 'object' && body.grant !== null
+            ? body.grant
+            : body;
+      return {
+        ok: true,
+        status: 201,
+        unsupported: false,
+        share: this.normalizeCentralShare(rawShare),
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          share: null,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        share: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async updateCentralShare(
+    shareId: string,
+    patch: { role?: import('../types').CentralShareRole; expires_at?: string | null; label?: string }
+  ): Promise<import('../types').CentralShareMutationResult> {
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/shares/${encodeURIComponent(shareId.trim())}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      const rawShare =
+        body && typeof body.share === 'object' && body.share !== null
+          ? body.share
+          : body && typeof body.grant === 'object' && body.grant !== null
+            ? body.grant
+            : body;
+      return {
+        ok: true,
+        status: 200,
+        unsupported: false,
+        share: this.normalizeCentralShare(rawShare),
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          share: null,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        share: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async revokeCentralShare(shareId: string): Promise<import('../types').CentralShareRevokeResult> {
+    const cleanId = shareId.trim();
+    try {
+      await this.request(`/v1/shares/${encodeURIComponent(cleanId)}`, {
+        method: 'DELETE',
+      });
+      return {
+        ok: true,
+        status: 200,
+        unsupported: false,
+        share_id: cleanId,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          share_id: cleanId,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        share_id: cleanId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 }
 

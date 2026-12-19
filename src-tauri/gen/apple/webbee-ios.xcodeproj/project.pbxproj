@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		0A362B35468DEFFAB9AA391D /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 60E9790A92BCED7C2A65BE78 /* Metal.framework */; };
 		107BDAC426968F9CFD145997 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 4B9AFF669B307107C6DFE257 /* UIKit.framework */; };
+		12E83966636DD8B25BBE5573 /* WatchPcmMicCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E1DC727FEDF3D999875CDE9 /* WatchPcmMicCapture.swift */; };
 		17879D9C7144DB3D1D2580F1 /* ActivityKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 21107DD1B48FAD3F5FB4DDE8 /* ActivityKit.framework */; };
 		273912F11BD097C2A1648F0C /* WatchSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D0B725E854E7C23FE639A13D /* WatchSettingsView.swift */; };
 		2AE78900EC298096B95A7FC7 /* WatchAuthStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0C9107744E297E6F703818A /* WatchAuthStore.swift */; };
@@ -17,12 +18,14 @@
 		2CCBC3D220BFA04521F29AE0 /* WebbeeWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 1CBA88986694A7CC69F6C0A9 /* WebbeeWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		30339BC0C71A593B4BC773BC /* WatchGatewayClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3312E23F22E0AB0C1DC66B5A /* WatchGatewayClient.swift */; };
 		3A8E00B0B9B6EBB7BDAC3802 /* assets in Resources */ = {isa = PBXBuildFile; fileRef = B77E0FE7F601F7BF8AED6ACC /* assets */; };
+		3C57BC1005292FBB2E3463D0 /* WatchLiveVoiceWS.swift in Sources */ = {isa = PBXBuildFile; fileRef = FABAFD16BFF043702CB5D015 /* WatchLiveVoiceWS.swift */; };
 		48433CAB0CB6250B3A1FD565 /* WatchStreamingSpeaker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 556AB62A371AA6F190C0278D /* WatchStreamingSpeaker.swift */; };
 		515C3E6F0532A3B251C0AF69 /* WebbeeLiveActivityWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78B8515D8FD1A5A34FAF05A7 /* WebbeeLiveActivityWidget.swift */; };
 		5ED1F725F5C173CE8E42BF5C /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 18DFBED6D25603EAD86D1921 /* LaunchScreen.storyboard */; };
 		779E4A9BC48A62363A8EB27F /* WebbeeIOSBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F5E2A06B383E4B7A6B559FE /* WebbeeIOSBridge.swift */; };
 		7814BADB649175AED8085C65 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 04E01C70F740A8488B8CF2FC /* MetalKit.framework */; };
 		859F9DFCCC2D1D2F7E485C90 /* WebbeeIsland.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 9873CEA922F34112FB38EF97 /* WebbeeIsland.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		911A2C2782DE1A78C5C733C7 /* LocalAuthentication.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 12E576BD23ED384ED5D5B45B /* LocalAuthentication.framework */; };
 		91C8ED533C3D3B867A0FE9FB /* main.mm in Sources */ = {isa = PBXBuildFile; fileRef = AFD86830CDB940422618A122 /* main.mm */; };
 		985BA7B37BB61CA799366CF4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4D379BAC66F6302FAEB13F91 /* Assets.xcassets */; };
 		9D870A7A2E43CE1346AAA8D7 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D4111EAEF49B740901ED8161 /* SwiftUI.framework */; };
@@ -90,6 +93,7 @@
 /* Begin PBXFileReference section */
 		04E01C70F740A8488B8CF2FC /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
 		0E560A66C2798F9A29D1F050 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		12E576BD23ED384ED5D5B45B /* LocalAuthentication.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = LocalAuthentication.framework; path = System/Library/Frameworks/LocalAuthentication.framework; sourceTree = SDKROOT; };
 		18DFBED6D25603EAD86D1921 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		1CBA88986694A7CC69F6C0A9 /* WebbeeWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WebbeeWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		1F61BFA5824027020F81EBB1 /* keychain.rs */ = {isa = PBXFileReference; path = keychain.rs; sourceTree = "<group>"; };
@@ -115,6 +119,7 @@
 		6ED5F43DC6E106045C6AC92B /* WatchKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WatchKit.framework; path = System/Library/Frameworks/WatchKit.framework; sourceTree = SDKROOT; };
 		78B8515D8FD1A5A34FAF05A7 /* WebbeeLiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebbeeLiveActivityWidget.swift; sourceTree = "<group>"; };
 		8422B23AF172B8DB832B12B5 /* rooms.rs */ = {isa = PBXFileReference; path = rooms.rs; sourceTree = "<group>"; };
+		8E1DC727FEDF3D999875CDE9 /* WatchPcmMicCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchPcmMicCapture.swift; sourceTree = "<group>"; };
 		94D21D6539AA57E66AC49296 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		9873CEA922F34112FB38EF97 /* WebbeeIsland.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = WebbeeIsland.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		9986327280111B9F9C89AB2A /* webbee-ios_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "webbee-ios_iOS.entitlements"; sourceTree = "<group>"; };
@@ -131,6 +136,7 @@
 		D4111EAEF49B740901ED8161 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		DDFF77C396DFE9EA978809E0 /* mobile_bridge.rs */ = {isa = PBXFileReference; path = mobile_bridge.rs; sourceTree = "<group>"; };
 		F4A7CFCFCA9AD93D70893202 /* WatchSettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSettingsStore.swift; sourceTree = "<group>"; };
+		FABAFD16BFF043702CB5D015 /* WatchLiveVoiceWS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchLiveVoiceWS.swift; sourceTree = "<group>"; };
 		FD72662B66F393AD11E99857 /* settings_store.rs */ = {isa = PBXFileReference; path = settings_store.rs; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -143,6 +149,7 @@
 				2BB45529332D7F5D4392BE3C /* ActivityKit.framework in Frameworks */,
 				D7C156374A3EC907A492F54A /* AVFoundation.framework in Frameworks */,
 				D39CD24D0B5C74A0645627CF /* CoreGraphics.framework in Frameworks */,
+				911A2C2782DE1A78C5C733C7 /* LocalAuthentication.framework in Frameworks */,
 				0A362B35468DEFFAB9AA391D /* Metal.framework in Frameworks */,
 				7814BADB649175AED8085C65 /* MetalKit.framework in Frameworks */,
 				E7800F848D0E1905EB0A165C /* QuartzCore.framework in Frameworks */,
@@ -236,6 +243,7 @@
 				62A1E66A60FB1244EA8C89E0 /* AVFoundation.framework */,
 				4DC917779FF915AF88935B7A /* CoreGraphics.framework */,
 				2872FB169EAA8ACB446B2E68 /* libapp.a */,
+				12E576BD23ED384ED5D5B45B /* LocalAuthentication.framework */,
 				60E9790A92BCED7C2A65BE78 /* Metal.framework */,
 				04E01C70F740A8488B8CF2FC /* MetalKit.framework */,
 				6E9679647210F47B33115354 /* QuartzCore.framework */,
@@ -306,6 +314,8 @@
 				4D41474DFE55953FB2695DF0 /* Assets.xcassets */,
 				C0C9107744E297E6F703818A /* WatchAuthStore.swift */,
 				3312E23F22E0AB0C1DC66B5A /* WatchGatewayClient.swift */,
+				FABAFD16BFF043702CB5D015 /* WatchLiveVoiceWS.swift */,
+				8E1DC727FEDF3D999875CDE9 /* WatchPcmMicCapture.swift */,
 				F4A7CFCFCA9AD93D70893202 /* WatchSettingsStore.swift */,
 				D0B725E854E7C23FE639A13D /* WatchSettingsView.swift */,
 				556AB62A371AA6F190C0278D /* WatchStreamingSpeaker.swift */,
@@ -315,14 +325,14 @@
 			path = WebbeeWatch;
 			sourceTree = "<group>";
 		};
-		"TEMP_7B11D09E-CED0-4115-8D6B-71BBF2111C75" /* arm64 */ = {
+		"TEMP_82BAC5D7-7274-4338-9937-2697BA902281" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = arm64;
 			sourceTree = "<group>";
 		};
-		"TEMP_8344ACD8-4DC5-4A8A-A064-0E094D482C9A" /* x86_64 */ = {
+		"TEMP_D137A9F3-A803-4A34-B6B3-C8C853D58A64" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -499,6 +509,8 @@
 			files = (
 				2AE78900EC298096B95A7FC7 /* WatchAuthStore.swift in Sources */,
 				30339BC0C71A593B4BC773BC /* WatchGatewayClient.swift in Sources */,
+				3C57BC1005292FBB2E3463D0 /* WatchLiveVoiceWS.swift in Sources */,
+				12E83966636DD8B25BBE5573 /* WatchPcmMicCapture.swift in Sources */,
 				CB565472F75265E2C6AF402F /* WatchSettingsStore.swift in Sources */,
 				273912F11BD097C2A1648F0C /* WatchSettingsView.swift in Sources */,
 				48433CAB0CB6250B3A1FD565 /* WatchStreamingSpeaker.swift in Sources */,

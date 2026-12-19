@@ -17,6 +17,8 @@ pub struct GatewayHttpRequest {
     pub headers: HashMap<String, String>,
     pub body: Option<String>,
     #[serde(default)]
+    pub body_base64: Option<String>,
+    #[serde(default)]
     pub response_base64: bool,
 }
 
@@ -138,12 +140,37 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(format!("Invalid base64 byte: {}", b)),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 async fn send_once(
     client: &Client,
     method: &Method,
     url: &Url,
     headers: &HashMap<String, String>,
-    body: Option<&String>,
+    body_bytes: Option<&[u8]>,
 ) -> Result<reqwest::Response, String> {
     let mut builder = client.request(method.clone(), url.clone());
     for (k, v) in headers {
@@ -152,14 +179,36 @@ async fn send_once(
         }
         builder = builder.header(k.as_str(), v.as_str());
     }
+    let has_header = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
     #[cfg(target_os = "ios")]
     {
-        if !headers.keys().any(|k| k.eq_ignore_ascii_case("x-imperal-surface")) {
+        if !has_header("x-imperal-surface") {
             builder = builder.header("X-Imperal-Surface", "ios");
         }
+        if !has_header("x-imperal-device-type") {
+            builder = builder.header("X-Imperal-Device-Type", "mobile");
+        }
+        if !has_header("x-imperal-os-name") {
+            builder = builder.header("X-Imperal-OS-Name", "iOS");
+        }
+        if !has_header("x-imperal-device-name") {
+            builder = builder.header("X-Imperal-Device-Name", "Webbee iPhone");
+        }
     }
-    if let Some(b) = body {
-        builder = builder.body(b.clone());
+    #[cfg(not(target_os = "ios"))]
+    {
+        if !has_header("x-imperal-device-type") {
+            builder = builder.header("X-Imperal-Device-Type", "desktop");
+        }
+        if !has_header("x-imperal-os-name") {
+            builder = builder.header("X-Imperal-OS-Name", std::env::consts::OS);
+        }
+    }
+    if !has_header("x-imperal-app-version") {
+        builder = builder.header("X-Imperal-App-Version", env!("CARGO_PKG_VERSION"));
+    }
+    if let Some(bytes) = body_bytes {
+        builder = builder.body(bytes.to_vec());
     }
     builder
         .send()
@@ -174,9 +223,15 @@ pub async fn gateway_http_request(req: GatewayHttpRequest) -> Result<GatewayHttp
         .map_err(|e| format!("Invalid HTTP method: {}", e))?;
 
     let client = Client::builder()
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let body_bytes: Option<Vec<u8>> = if let Some(b64) = req.body_base64.as_deref() {
+        Some(base64_decode(b64)?)
+    } else {
+        req.body.as_ref().map(|s| s.as_bytes().to_vec())
+    };
 
     let mut headers = req.headers.clone();
     let can_refresh = !is_auth_refresh_exempt(&url) && has_bearer_auth(&headers);
@@ -191,14 +246,14 @@ pub async fn gateway_http_request(req: GatewayHttpRequest) -> Result<GatewayHttp
         }
     }
 
-    let mut resp = send_once(&client, &method, &url, &headers, req.body.as_ref()).await?;
+    let mut resp = send_once(&client, &method, &url, &headers, body_bytes.as_deref()).await?;
 
     // Reactive single-flight refresh on 401
     if resp.status().as_u16() == 401 && can_refresh {
         if let Ok(refreshed) = crate::keychain::refresh_credentials_if_needed(&refresh_gw, true).await {
             if !refreshed.access_token.trim().is_empty() {
                 replace_bearer_header(&mut headers, &refreshed.access_token);
-                resp = send_once(&client, &method, &url, &headers, req.body.as_ref()).await?;
+                resp = send_once(&client, &method, &url, &headers, body_bytes.as_deref()).await?;
             }
         }
     }
@@ -281,5 +336,17 @@ mod tests {
         assert!(is_auth_refresh_exempt(&authorize));
         assert!(is_auth_refresh_exempt(&code));
         assert!(is_auth_refresh_exempt(&token));
+    }
+
+    #[test]
+    fn base64_roundtrips_binary_multipart_payload() {
+        let sample: Vec<u8> = b"----WebbeeBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n"
+            .iter()
+            .copied()
+            .chain([0u8, 1, 2, 127, 128, 254, 255])
+            .collect();
+        let encoded = base64_encode(&sample);
+        let decoded = base64_decode(&encoded).expect("valid base64");
+        assert_eq!(decoded, sample);
     }
 }

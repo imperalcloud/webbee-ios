@@ -13,8 +13,8 @@
     "ios:build:lib": "pnpm build && cargo build --manifest-path src-tauri/Cargo.toml --lib --release --target aarch64-apple-ios --features custom-protocol && mkdir -p src-tauri/gen/apple/Externals/arm64/release && cp src-tauri/target/aarch64-apple-ios/release/libwebbee_ios_lib.a src-tauri/gen/apple/Externals/arm64/release/libapp.a"
   },
   "dependencies": {
-    "@imperal/design-tokens": "github:imperalcloud/imperal-design-tokens#v0.3.0",
-    "@imperal/ui-kit": "github:imperalcloud/imperal-ui-kit#v0.3.1",
+    "@imperal/design-tokens": "github:imperalcloud/imperal-design-tokens#v0.5.1",
+    "@imperal/ui-kit": "github:imperalcloud/imperal-ui-kit#v0.4.0",
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-opener": "^2.2.5",
     "lucide-react": "^1.16.0",
@@ -30,6 +30,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "tailwindcss": "^4.0.0",
     "typescript": "^5.7.0",
+    "vite": "^6.0.0",
     "vitest": "^3.0.0"
   }
 }

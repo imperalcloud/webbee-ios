@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { invokeCommand, isTauriRuntime } from '../bridge';
+import {
+  gatewayFetch,
+  invokeCommand,
+  isTauriRuntime,
+  serializeFormDataToMultipart,
+} from '../bridge';
 
 describe('Bridge Subsystem', () => {
   const originalWindow = (globalThis as unknown as { window?: unknown }).window;
@@ -108,5 +113,49 @@ describe('Bridge Subsystem', () => {
     const res = await invokeCommand('greet', { name: 'Sister' });
     expect(mockInvoke).toHaveBeenCalledWith('greet', { name: 'Sister' }, undefined);
     expect(res).toEqual({ success: true });
+  });
+
+  it('serializes FormData into RFC 7578 multipart and proxies it via gateway_http_request in Tauri', async () => {
+    const fd = new FormData();
+    fd.append('filename', 'report.pdf');
+    fd.append('purpose', 'chat_attachment');
+    fd.append('file', new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])], { type: 'application/pdf' }), 'report.pdf');
+
+    const serialized = await serializeFormDataToMultipart(fd);
+    expect(serialized.contentType).toMatch(/^multipart\/form-data; boundary=----WebbeeBoundary/);
+    expect(serialized.byteLength).toBeGreaterThan(40);
+    const decoded = atob(serialized.bodyBase64);
+    expect(decoded).toContain('name="filename"');
+    expect(decoded).toContain('report.pdf');
+    expect(decoded).toContain('Content-Type: application/pdf');
+    expect(decoded).toContain('%PDF');
+
+    const mockInvoke = vi.fn().mockResolvedValue({
+      status: 201,
+      ok: true,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ file_id: 'fil_proxy_1', filename: 'report.pdf' }),
+      is_base64: false,
+    });
+    (globalThis as unknown as { window: { __TAURI_INTERNALS__: { invoke: typeof mockInvoke } } }).window = {
+      __TAURI_INTERNALS__: { invoke: mockInvoke },
+    };
+
+    const resp = await gatewayFetch('https://auth.imperal.io/v1/files', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok_1', Accept: 'application/json' },
+      body: fd,
+    });
+    expect(resp.status).toBe(201);
+    expect(await resp.json()).toEqual({ file_id: 'fil_proxy_1', filename: 'report.pdf' });
+
+    const [cmd, payload] = mockInvoke.mock.calls[0] as [string, { req: Record<string, unknown> }];
+    expect(cmd).toBe('gateway_http_request');
+    expect(payload.req.url).toBe('https://auth.imperal.io/v1/files');
+    expect(payload.req.method).toBe('POST');
+    expect(payload.req.body).toBeUndefined();
+    expect(typeof payload.req.body_base64).toBe('string');
+    const hdrs = payload.req.headers as Record<string, string>;
+    expect(hdrs['Content-Type']).toMatch(/^multipart\/form-data; boundary=/);
   });
 });

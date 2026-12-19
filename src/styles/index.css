@@ -2,6 +2,7 @@
 
 @import "tailwindcss";
 @import "@imperal/design-tokens/index.css";
+@import "@imperal/design-tokens/presets/mobile.css";
 @import "@imperal/ui-kit/styles.css" layer(uikit);
 @source "../../node_modules/@imperal/ui-kit/dist";
 
@@ -19,12 +20,7 @@
 
 @layer base {
   :root {
-    --imp-density-factor: 1;
-    --imp-radius-scale: 1;
     --imp-shell-rail-width: 12.25rem;
-    --imp-font-heading: var(--imp-font-sans);
-    --imp-surface-hue: 285.8;
-    --imp-surface-tint: 0;
     color-scheme: dark;
   }
 
@@ -246,6 +242,10 @@
 
 /* Panel Hub Composer Field (.composer-field) — raised pill with focus halo & drop target */
 .composer-field {
+  min-height: 48px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+  justify-content: center;
   background-color: var(--imp-color-surface-1);
   border-color: var(--imp-color-border);
   box-shadow: 0 8px 28px -8px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.2);
@@ -273,6 +273,19 @@
 .composer-field.is-drop-target {
   border-color: var(--imp-color-primary);
   background-color: color-mix(in srgb, var(--imp-color-primary) 8%, var(--imp-color-surface-1));
+}
+
+.composer-field.is-recording {
+  border-color: color-mix(in srgb, var(--imp-color-danger) 55%, var(--imp-color-border));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--imp-color-danger) 16%, transparent),
+    0 10px 30px -8px rgba(0, 0, 0, 0.42);
+}
+
+[data-theme="light"] .composer-field.is-recording {
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--imp-color-danger) 14%, transparent),
+    0 10px 26px -8px rgba(15, 23, 42, 0.14);
 }
 
 /* Unified Imperal Panel Markdown Typography (.imp-markdown inside DMarkdown / UiMarkdown) */

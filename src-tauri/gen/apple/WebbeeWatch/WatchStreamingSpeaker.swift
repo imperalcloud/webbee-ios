@@ -75,17 +75,17 @@ struct WatchSentenceAccumulator {
         let remNS = remainder as NSString
         let totalLen = remNS.length
 
-        // First chunk can flush slightly earlier for ultra-fast TTFA on Watch
-        let minFirstChunk = 18
-        let minNextChunk = 28
-        let hardSplitLimit = 220
+        // First chunk flushes very early so Watch begins speaking from the opening words
+        let minFirstChunk = 8
+        let minNextChunk = 22
+        let hardSplitLimit = 180
 
         var i = 0
         while i < totalLen {
             let ch = remNS.character(at: i)
             let spanLen = i - localOffset + 1
             let isSentenceEnd = (ch == 0x2E /* . */ || ch == 0x21 /* ! */ || ch == 0x3F /* ? */ || ch == 0x2026 /* … */ || ch == 0x0A /* \n */)
-            let isClauseEnd = (ch == 0x3B /* ; */ || ch == 0x3A /* : */ || ch == 0x2014 /* — */)
+            let isClauseEnd = (ch == 0x2C /* , */ || ch == 0x3B /* ; */ || ch == 0x3A /* : */ || ch == 0x2014 /* — */)
             let nextIsBoundary: Bool = {
                 if i + 1 >= totalLen { return true }
                 let nextCh = remNS.character(at: i + 1)
@@ -106,7 +106,9 @@ struct WatchSentenceAccumulator {
                 } else {
                     shouldCut = true
                 }
-            } else if isClauseEnd && nextIsBoundary && emittedCount == 0 && chunks.isEmpty && spanLen >= 55 {
+            } else if isClauseEnd && nextIsBoundary && emittedCount == 0 && chunks.isEmpty && spanLen >= 20 {
+                shouldCut = true
+            } else if emittedCount == 0 && chunks.isEmpty && spanLen >= 48 && ch == 0x20 {
                 shouldCut = true
             } else if spanLen >= hardSplitLimit && (ch == 0x20 || ch == 0x2C) {
                 shouldCut = true
@@ -152,23 +154,42 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
     var onStartSpeaking: (() -> Void)?
     var onAudioLevel: ((Float) -> Void)?
     var onAllFinished: ((Bool) -> Void)?
+    var onError: ((String) -> Void)?
 
     private var generation: UInt64 = 0
     private var queue: [QueuedItem] = []
     private var isDraining = false
     private var inputFinished = false
     private var hasSpokenAny = false
+    private var lastPlaybackError: String?
     private var activePlayer: AVAudioPlayer?
     private var playbackContinuation: CheckedContinuation<Void, Never>?
     private var meterTimer: Timer?
     private var playbackRate: Float = 1.2
+
+    // Real-time PCM16 streaming engine for full-duplex WS `/v1/voice/live`
+    private var pcmEngine: AVAudioEngine?
+    private var pcmPlayerNode: AVAudioPlayerNode?
+    private var pcmSampleRate: Double = 24_000
+    private var pendingPcmBuffers: Int = 0
 
     func beginTurn(rate: Double) {
         interrupt()
         generation &+= 1
         inputFinished = false
         hasSpokenAny = false
+        lastPlaybackError = nil
         playbackRate = Float(WatchSettingsStore.clampSpeed(rate))
+    }
+
+    /// Pre-warms AVAudioSession + AVAudioEngine in `.playback` mode while Webbee is transcribing/thinking,
+    /// eliminating cold-start latency on the first TTS audio frame and helping keep watchOS audio alive.
+    func warmUpPlaybackSession(sampleRate: Double = 24_000) {
+        do {
+            try ensurePcmEngine(sampleRate: sampleRate)
+        } catch {
+            NSLog("[WatchStreamingSpeaker] warmUpPlaybackSession warning: %@", error.localizedDescription)
+        }
     }
 
     func updatePlaybackRate(_ rate: Double) {
@@ -178,6 +199,158 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
             player.enableRate = true
             player.rate = clamped
         }
+    }
+
+    /// Cancels any currently playing/queued Guide commentary without ending the turn
+    /// so the main answer TTS stream takes over cleanly with zero overlapping voices.
+    func stopQueuedSpeechForTakeover() {
+        generation &+= 1
+        for item in queue {
+            item.fetchTask.cancel()
+        }
+        queue.removeAll()
+        stopMeterTimer()
+        if let player = activePlayer {
+            player.stop()
+            activePlayer = nil
+        }
+        if let cont = playbackContinuation {
+            playbackContinuation = nil
+            cont.resume()
+        }
+        isDraining = false
+        stopPcmEngine()
+        inputFinished = false
+    }
+
+    /// Enqueues already-encoded audio bytes (e.g. MP3 frames from WS `/v1/voice/live`).
+    func enqueueAudioData(_ data: Data) {
+        guard !data.isEmpty else { return }
+        let currentGen = generation
+        let task = Task<Data?, Never> { data }
+        queue.append(QueuedItem(id: UUID(), generation: currentGen, fetchTask: task))
+        if !isDraining {
+            startDrain(for: currentGen)
+        }
+    }
+
+    /// Streams raw 16-bit signed little-endian mono PCM chunks from WS `/v1/voice/live`
+    /// onto an AVAudioEngine + AVAudioUnitTimePitch pipeline for zero-gap playback at 1.0x–2.5x.
+    func enqueuePcm16(_ data: Data, sampleRate: Double = 24_000) {
+        let sampleCount = data.count / 2
+        guard sampleCount > 0 else { return }
+
+        // If an MP3/Guide player was active, stop it cleanly before PCM playback
+        if activePlayer != nil || !queue.isEmpty {
+            stopQueuedSpeechForTakeover()
+        }
+
+        let currentGen = generation
+        do {
+            try ensurePcmEngine(sampleRate: sampleRate)
+            guard let playerNode = pcmPlayerNode,
+                  let format = AVAudioFormat(
+                      commonFormat: .pcmFormatFloat32,
+                      sampleRate: sampleRate,
+                      channels: 1,
+                      interleaved: false
+                  ),
+                  let buffer = AVAudioPCMBuffer(
+                      pcmFormat: format,
+                      frameCapacity: AVAudioFrameCount(sampleCount)
+                  ),
+                  let channelData = buffer.floatChannelData?[0] else {
+                return
+            }
+
+            buffer.frameLength = AVAudioFrameCount(sampleCount)
+            var sumSq: Float = 0
+            data.withUnsafeBytes { rawBuf in
+                let int16Ptr = rawBuf.bindMemory(to: Int16.self)
+                for i in 0..<sampleCount {
+                    let s = Float(Int16(littleEndian: int16Ptr[i])) / 32768.0
+                    channelData[i] = s
+                    sumSq += s * s
+                }
+            }
+            let rms = sqrt(sumSq / Float(sampleCount))
+            let normalizedLevel = max(0.08, min(1.0, rms * 3.8))
+
+            if !hasSpokenAny {
+                hasSpokenAny = true
+                onStartSpeaking?()
+            }
+            onAudioLevel?(normalizedLevel)
+
+            pendingPcmBuffers += 1
+            playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == currentGen else { return }
+                    self.pendingPcmBuffers = max(0, self.pendingPcmBuffers - 1)
+                    if self.pendingPcmBuffers == 0 {
+                        self.onAudioLevel?(0)
+                        if self.inputFinished && !self.isDraining && self.queue.isEmpty && self.activePlayer == nil {
+                            self.onAllFinished?(self.hasSpokenAny)
+                        }
+                    }
+                }
+            }
+            if !playerNode.isPlaying {
+                playerNode.play()
+            }
+        } catch {
+            NSLog("[WatchStreamingSpeaker] enqueuePcm16 error: %@", error.localizedDescription)
+            lastPlaybackError = error.localizedDescription
+            onError?(error.localizedDescription)
+        }
+    }
+
+    private func ensurePcmEngine(sampleRate: Double) throws {
+        if let engine = pcmEngine, engine.isRunning, abs(pcmSampleRate - sampleRate) < 1.0 {
+            return
+        }
+        stopPcmEngine()
+
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playback, mode: .default, options: [])
+        try session.setActive(true)
+
+        let engine = AVAudioEngine()
+        let playerNode = AVAudioPlayerNode()
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        ) else {
+            throw NSError(domain: "WatchStreamingSpeaker", code: -1, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid PCM format"
+            ])
+        }
+
+        engine.attach(playerNode)
+        engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+        engine.prepare()
+        try engine.start()
+        playerNode.play()
+
+        pcmEngine = engine
+        pcmPlayerNode = playerNode
+        pcmSampleRate = sampleRate
+    }
+
+    private func stopPcmEngine() {
+        pendingPcmBuffers = 0
+        if let node = pcmPlayerNode {
+            node.stop()
+        }
+        if let engine = pcmEngine {
+            engine.stop()
+            engine.reset()
+        }
+        pcmPlayerNode = nil
+        pcmEngine = nil
     }
 
     func enqueue(
@@ -201,7 +374,7 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
 
     func markInputComplete() {
         inputFinished = true
-        if !isDraining && queue.isEmpty && activePlayer == nil {
+        if !isDraining && queue.isEmpty && activePlayer == nil && pendingPcmBuffers == 0 {
             onAllFinished?(hasSpokenAny)
         }
     }
@@ -223,6 +396,7 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
             cont.resume()
         }
         isDraining = false
+        stopPcmEngine()
         onAudioLevel?(0)
     }
 
@@ -264,15 +438,20 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
         guard self.generation == gen else { return }
         do {
             let session = AVAudioSession.sharedInstance()
-            var opts: AVAudioSession.CategoryOptions = []
-            if #available(watchOS 11.0, *) {
-                opts = [.allowBluetoothA2DP]
-            }
-            try session.setCategory(.playback, mode: .spokenAudio, options: opts)
+            // On watchOS, .allowBluetoothA2DP is INVALID with .playback (throws OSStatus -50);
+            // Bluetooth A2DP is always implicitly enabled for .playback, and built-in Watch speaker
+            // plays at full level with mode .default and empty options.
+            try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
 
-            let audioPlayer = try AVAudioPlayer(data: data)
+            let audioPlayer: AVAudioPlayer
+            if let mp3Player = try? AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue) {
+                audioPlayer = mp3Player
+            } else {
+                audioPlayer = try AVAudioPlayer(data: data)
+            }
             audioPlayer.delegate = self
+            audioPlayer.volume = 1.0
             audioPlayer.enableRate = true
             audioPlayer.rate = playbackRate
             audioPlayer.isMeteringEnabled = true
@@ -289,6 +468,8 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 self.playbackContinuation = cont
                 if !audioPlayer.play() {
+                    NSLog("[WatchStreamingSpeaker] AVAudioPlayer.play() returned false (bytes=%d)", data.count)
+                    self.lastPlaybackError = "Audio play failed"
                     self.stopMeterTimer()
                     self.activePlayer = nil
                     self.playbackContinuation = nil
@@ -296,6 +477,9 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
                 }
             }
         } catch {
+            NSLog("[WatchStreamingSpeaker] playChunk error: %@", error.localizedDescription)
+            lastPlaybackError = error.localizedDescription
+            onError?(error.localizedDescription)
             stopMeterTimer()
             activePlayer = nil
         }

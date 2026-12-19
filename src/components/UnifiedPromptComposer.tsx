@@ -287,7 +287,7 @@ export const UnifiedPromptComposer: React.FC<UnifiedPromptComposerProps> = ({
                   }
                 : undefined
             }
-            className={`composer-field relative flex-1 flex flex-col gap-2 rounded-[1.25rem] border px-3 sm:px-4 py-2.5 min-w-0 max-w-full ${
+            className={`composer-field relative flex-1 flex flex-col gap-2 rounded-[1.25rem] border px-3 sm:px-4 py-2 min-w-0 max-w-full ${
               dragOver ? 'is-drop-target' : ''
             }`}
           >

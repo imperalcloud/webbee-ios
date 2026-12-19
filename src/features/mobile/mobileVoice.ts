@@ -10,6 +10,9 @@
  * 4. Voice Activity Detection (VAD) energy tracker for hands-free Live Conversation mode.
  */
 
+import { invokeCommand, isTauriEnvironment } from '../../lib/bridge';
+import { detectPlatform } from './platform';
+
 export interface AudioFormatChoice {
   mimeType: string;
   filename: string;
@@ -373,6 +376,37 @@ export function encodePcmToWav(
   return buffer;
 }
 
+/**
+ * Downsamples a single Float32 PCM frame to 16 kHz mono signed 16-bit little-endian PCM
+ * for real-time streaming over `WS /v1/voice/live`.
+ */
+export function downsampleFloat32ToPcm16(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate = 16_000
+): ArrayBuffer {
+  if (input.length === 0) return new ArrayBuffer(0);
+  const ratio = inputSampleRate > targetSampleRate ? inputSampleRate / targetSampleRate : 1;
+  const outLength = Math.max(1, Math.floor(input.length / ratio));
+  const buffer = new ArrayBuffer(outLength * 2);
+  const view = new DataView(buffer);
+
+  for (let i = 0; i < outLength; i += 1) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j += 1) {
+      sum += input[j] || 0;
+    }
+    const avg = sum / (end - start);
+    const clamped = Math.max(-1, Math.min(1, avg));
+    const sample = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    view.setInt16(i * 2, sample, true);
+  }
+
+  return buffer;
+}
+
 export function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let binary = '';
@@ -432,7 +466,35 @@ class MobileAudioPlayer {
   private unlockedHtmlAudio: HTMLAudioElement | null = null;
   private activeObjectUrl: string | null = null;
   private activeResolve: (() => void) | null = null;
+  private scheduledIdleResolvers: Array<() => void> = [];
   private playbackRate: VoicePlaybackSpeed = loadSavedVoiceSpeed();
+  private nativeVoiceSessionActive = false;
+  private nativeScheduledUntilMs = 0;
+
+  private isNativeIosAudioSupported(): boolean {
+    return isTauriEnvironment() && detectPlatform() === 'ios';
+  }
+
+  /**
+   * Starts the native iOS AVAudioEngine session so Live Voice TTS keeps playing
+   * uninterrupted when the app enters the background / Dynamic Island.
+   */
+  startNativeVoiceSession(): void {
+    if (!this.isNativeIosAudioSupported()) return;
+    this.nativeVoiceSessionActive = true;
+    this.nativeScheduledUntilMs = 0;
+    void invokeCommand('ios_voice_audio_start_session').catch(() => {});
+  }
+
+  /** Tears down the native iOS Live Voice audio session when the overlay closes. */
+  endNativeVoiceSession(): void {
+    const wasActive = this.nativeVoiceSessionActive;
+    this.nativeVoiceSessionActive = false;
+    this.nativeScheduledUntilMs = 0;
+    if (wasActive && this.isNativeIosAudioSupported()) {
+      void invokeCommand('ios_voice_audio_end_session').catch(() => {});
+    }
+  }
 
   getPlaybackRate(): VoicePlaybackSpeed {
     return this.playbackRate;
@@ -517,6 +579,10 @@ class MobileAudioPlayer {
 
   stop(): void {
     this.nextStartTime = 0;
+    this.nativeScheduledUntilMs = 0;
+    if (this.nativeVoiceSessionActive && this.isNativeIosAudioSupported()) {
+      void invokeCommand('ios_voice_audio_stop').catch(() => {});
+    }
     for (const src of this.scheduledSources) {
       try {
         src.onended = null;
@@ -527,6 +593,11 @@ class MobileAudioPlayer {
       }
     }
     this.scheduledSources.clear();
+    if (this.scheduledIdleResolvers.length > 0) {
+      const resolvers = this.scheduledIdleResolvers;
+      this.scheduledIdleResolvers = [];
+      for (const resolve of resolvers) resolve();
+    }
     if (this.activeSource) {
       try {
         this.activeSource.onended = null;
@@ -637,6 +708,22 @@ class MobileAudioPlayer {
     contentType: string;
     decoded?: AudioBuffer | null;
   }): Promise<void> {
+    if (this.nativeVoiceSessionActive && this.isNativeIosAudioSupported()) {
+      try {
+        const ok = await invokeCommand<boolean>('ios_voice_audio_play_encoded', {
+          audio_base64: chunk.base64,
+          playback_rate: this.playbackRate || 1,
+        });
+        if (ok) {
+          const approxBytes = Math.floor((chunk.base64.length * 3) / 4);
+          const approxMs = Math.max(250, Math.min(25_000, Math.round((approxBytes / 6_000) * 1000 / (this.playbackRate || 1))));
+          this.nativeScheduledUntilMs = Math.max(Date.now(), this.nativeScheduledUntilMs) + approxMs;
+          return;
+        }
+      } catch {
+        // Fall through to WebView audio playback
+      }
+    }
     if (this.playbackRate !== 1 && typeof Audio !== 'undefined') {
       try {
         const arrayBuf = base64ToArrayBuffer(chunk.base64);
@@ -744,6 +831,89 @@ class MobileAudioPlayer {
       src.onended = done;
       src.start(startAt);
     });
+  }
+
+  /**
+   * Schedules a raw mono signed 16-bit little-endian PCM chunk (from WS `/v1/voice/live`,
+   * typically 24 kHz) directly onto the Web Audio timeline for zero-gap streaming playback.
+   */
+  async playPcm16Chunk(pcm16: Uint8Array, sampleRate = 24_000): Promise<void> {
+    if (!pcm16 || pcm16.byteLength < 2) return;
+    const sampleCount = Math.floor(pcm16.byteLength / 2);
+    if (sampleCount <= 0) return;
+    const rate = this.playbackRate || 1;
+
+    if (this.nativeVoiceSessionActive && this.isNativeIosAudioSupported()) {
+      try {
+        const copy = new Uint8Array(sampleCount * 2);
+        copy.set(pcm16.subarray(0, sampleCount * 2));
+        const b64 = arrayBufferToBase64(copy.buffer);
+        const ok = await invokeCommand<boolean>('ios_voice_audio_play_pcm16', {
+          pcm16_base64: b64,
+          sample_rate: sampleRate,
+          playback_rate: rate,
+        });
+        if (ok) {
+          const durationMs = Math.round(((sampleCount / sampleRate) * 1000) / rate);
+          const now = Date.now();
+          this.nativeScheduledUntilMs = Math.max(now, this.nativeScheduledUntilMs) + durationMs;
+          return;
+        }
+      } catch {
+        // Fall through to Web Audio API
+      }
+    }
+
+    const ctx = await this.ensureContext();
+    if (!ctx) return;
+
+    const audioBuffer = ctx.createBuffer(1, sampleCount, sampleRate);
+    const channel = audioBuffer.getChannelData(0);
+    const view = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
+    for (let i = 0; i < sampleCount; i += 1) {
+      channel[i] = view.getInt16(i * 2, true) / 32768;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuffer;
+    src.playbackRate.value = rate;
+    src.connect(ctx.destination);
+
+    const startAt = Math.max(ctx.currentTime + 0.008, this.nextStartTime);
+    this.nextStartTime = startAt + audioBuffer.duration / rate;
+    this.activeSource = src;
+    this.scheduledSources.add(src);
+    src.onended = () => {
+      this.scheduledSources.delete(src);
+      if (this.activeSource === src) {
+        this.activeSource = null;
+      }
+      if (this.scheduledSources.size === 0 && this.scheduledIdleResolvers.length > 0) {
+        const resolvers = this.scheduledIdleResolvers;
+        this.scheduledIdleResolvers = [];
+        for (const resolve of resolvers) resolve();
+      }
+    };
+    src.start(startAt);
+  }
+
+  /** Resolves once all currently scheduled Web Audio or native iOS PCM chunks finish playing (or stop() is called). */
+  waitForScheduledIdle(): Promise<void> {
+    const remainingNativeMs = this.nativeScheduledUntilMs - Date.now();
+    const waitNative =
+      this.nativeVoiceSessionActive && remainingNativeMs > 20
+        ? new Promise<void>((resolve) => {
+            window.setTimeout(resolve, Math.min(remainingNativeMs + 80, 30_000));
+          })
+        : Promise.resolve();
+
+    if (this.scheduledSources.size === 0) {
+      return waitNative;
+    }
+    const waitWeb = new Promise<void>((resolve) => {
+      this.scheduledIdleResolvers.push(resolve);
+    });
+    return Promise.all([waitWeb, waitNative]).then(() => undefined);
   }
 }
 
@@ -1107,8 +1277,12 @@ export type LiveMicMode = 'capture' | 'monitor' | 'paused';
 export interface FullDuplexLiveMicCallbacks {
   onLevel?: (rms: number) => void;
   onBands?: (bands: number[]) => void;
+  /** Fires continuously in capture mode with 16 kHz mono PCM16 frames for WS `/v1/voice/live`. */
+  onPcm16Frame?: (pcm16: ArrayBuffer) => void;
   /** Fires in capture mode once VAD detects end of utterance (or commitNow is called). */
   onUtteranceReady?: (clip: RecordedAudioClip) => void;
+  /** Fires in capture mode on silence/commit when streaming directly over WS without WAV encoding. */
+  onUtteranceEnd?: () => void;
   /** Fires in monitor mode when sustained human voice interrupts Webbee. */
   onBargeIn?: () => void;
 }
@@ -1223,7 +1397,15 @@ export class FullDuplexLiveMic {
         if (dropped) this.preRollSamples -= dropped.length;
       }
       if (this.mode === 'capture') {
-        this.utteranceChunks.push(copy);
+        if (this.callbacks.onPcm16Frame) {
+          const pcm16 = downsampleFloat32ToPcm16(copy, this.sampleRate, 16_000);
+          if (pcm16.byteLength > 0) {
+            this.callbacks.onPcm16Frame(pcm16);
+          }
+        }
+        if (this.callbacks.onUtteranceReady || !this.callbacks.onUtteranceEnd) {
+          this.utteranceChunks.push(copy);
+        }
       }
     };
 
@@ -1307,6 +1489,23 @@ export class FullDuplexLiveMic {
     this.bargeInState = createInitialBargeInState(Date.now());
   }
 
+  /** Resumes Web Audio capture context after iOS returns from background / Dynamic Island. */
+  async resumeAudioIfSuspended(): Promise<boolean> {
+    if (!this.active) return false;
+    const hasLiveTrack = Boolean(
+      this.stream && this.stream.getAudioTracks().some((t) => t.readyState === 'live')
+    );
+    if (!hasLiveTrack) return false;
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      try {
+        await this.audioCtx.resume();
+      } catch {
+        return false;
+      }
+    }
+    return Boolean(this.audioCtx && this.audioCtx.state === 'running');
+  }
+
   /** Keeps mic hardware warm while suppressing VAD & speakerphone echo barge-in. */
   enterPausedMode(): void {
     this.mode = 'paused';
@@ -1317,12 +1516,18 @@ export class FullDuplexLiveMic {
     this.bargeInState = createInitialBargeInState(Date.now());
   }
 
-  /** Immediately commits the currently buffered utterance as a 16kHz mono WAV clip. */
+  /** Immediately commits the currently buffered utterance as a 16kHz mono WAV clip (or signals WS end). */
   commitNow(): RecordedAudioClip | null {
     if (!this.active || this.mode !== 'capture') return null;
     const durationMs = Math.max(0, Date.now() - this.utteranceStartedAt);
     const chunks = this.utteranceChunks;
     this.enterPausedMode();
+    if (this.callbacks.onUtteranceEnd) {
+      this.callbacks.onUtteranceEnd();
+      if (!this.callbacks.onUtteranceReady) {
+        return null;
+      }
+    }
     if (chunks.length === 0) return null;
     const wav = encodePcmToWav(chunks, this.sampleRate, 16_000);
     const clip: RecordedAudioClip = {

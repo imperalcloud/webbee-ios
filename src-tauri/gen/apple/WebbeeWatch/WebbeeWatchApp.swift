@@ -16,6 +16,7 @@ struct WatchRootView: View {
     @ObservedObject var authStore: WatchAuthStore
     @ObservedObject var settings: WatchSettingsStore
     @StateObject private var voice: WatchVoiceSession
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
     @State private var previewApplied = false
 
@@ -43,8 +44,16 @@ struct WatchRootView: View {
             authStore.activateSession()
             applyDebugSimulatorPreviewIfRequested()
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active && authStore.isAuthenticated {
+                Task {
+                    _ = await authStore.ensureFreshAccessToken(force: false)
+                }
+            }
+        }
         .task(id: authStore.isAuthenticated) {
             guard authStore.isAuthenticated else { return }
+            _ = await authStore.ensureFreshAccessToken(force: false)
             await authStore.refreshProfileIfNeeded()
             await voice.loadAvailableVoices()
         }
@@ -76,22 +85,29 @@ struct WatchRootView: View {
             VStack(spacing: 6) {
                 ZStack {
                     Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.42, green: 0.39, blue: 1.0),
-                                    Color(red: 0.22, green: 0.74, blue: 0.97),
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 34, height: 34)
-                        .shadow(color: Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.45), radius: 6, y: 1)
+                        .fill(Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.24))
+                        .frame(width: 46, height: 46)
 
-                    Image(systemName: "waveform")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
+                    Image("WebbeeOrb")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 38, height: 38)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 0.42, green: 0.39, blue: 1.0),
+                                            Color(red: 0.22, green: 0.74, blue: 0.97),
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.5
+                                )
+                        )
+                        .shadow(color: Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.45), radius: 6, y: 1)
                 }
 
                 Text("Webbee")
@@ -305,42 +321,62 @@ struct WatchRootView: View {
                     .accessibilityLabel(isRu ? "Настройки" : "Settings")
                 }
 
-                // Hero Interactive Voice Orb (reacts to live mic + TTS audio levels, supports barge-in)
+                // Hero Interactive Webbee Voice Orb (centered circular Webbee icon like iPhone; tap orb to start/stop/barge-in)
                 Button {
                     voice.togglePrimaryAction()
                 } label: {
                     ZStack {
-                        // Outer soft pulse halo
+                        // Outer soft pulse halo reacting to live mic/TTS levels
                         Circle()
                             .fill(orbPrimaryColor.opacity(haloOpacity))
-                            .frame(width: 72, height: 72)
+                            .frame(width: 96, height: 96)
                             .scaleEffect(orbScale)
                             .animation(.easeOut(duration: 0.12), value: voice.audioLevel)
                             .animation(.easeInOut(duration: 0.35), value: voice.phase)
 
-                        // Subtle ring
+                        // Glowing phase ring around the Webbee circle
                         Circle()
-                            .stroke(orbSecondaryColor.opacity(ringOpacity), lineWidth: 1.5)
-                            .frame(width: 60, height: 60)
-                            .scaleEffect(0.92 + CGFloat(voice.audioLevel) * 0.18)
-                            .animation(.easeOut(duration: 0.12), value: voice.audioLevel)
-
-                        // Core orb
-                        Circle()
-                            .fill(
+                            .stroke(
                                 LinearGradient(
                                     colors: [orbPrimaryColor, orbSecondaryColor],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
-                                )
+                                ),
+                                lineWidth: voice.phase == .idle ? 2.0 : 2.6
                             )
-                            .frame(width: 50, height: 50)
-                            .shadow(color: orbPrimaryColor.opacity(0.45), radius: 8, x: 0, y: 2)
+                            .opacity(ringOpacity)
+                            .frame(width: 82, height: 82)
+                            .scaleEffect(0.94 + CGFloat(voice.audioLevel) * 0.14)
+                            .animation(.easeOut(duration: 0.12), value: voice.audioLevel)
 
-                        Image(systemName: orbSymbolName)
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundColor(.white)
+                        // Centered circular Webbee icon (matching iPhone Live Voice orb)
+                        Image("WebbeeOrb")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 68, height: 68)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .stroke(orbPrimaryColor.opacity(0.85), lineWidth: 1.8)
+                            )
+                            .shadow(color: orbPrimaryColor.opacity(0.5), radius: 10, x: 0, y: 2)
+
+                        // Corner phase badge (matching iPhone .imp-voice-orb-badge)
+                        ZStack {
+                            Circle()
+                                .fill(orbPrimaryColor)
+                                .frame(width: 22, height: 22)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color.black, lineWidth: 2)
+                                )
+                            Image(systemName: orbSymbolName)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                        .offset(x: 24, y: 24)
                     }
+                    .frame(width: 98, height: 98)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(statusLabel)
@@ -351,25 +387,21 @@ struct WatchRootView: View {
                         .frame(height: 10)
                 }
 
-                // Concise status label
+                // Concise status label (shows live phase / Guide step while working)
                 Text(statusLabel)
                     .font(.caption2.weight(.medium))
                     .foregroundColor(statusColor)
                     .multilineTextAlignment(.center)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .minimumScaleFactor(0.8)
 
-                // Context-aware quick action row
-                if voice.phase != .idle {
-                    Button(role: .destructive) {
-                        voice.stopAll()
-                    } label: {
-                        Label(isRu ? "Стоп" : "Stop", systemImage: "stop.fill")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                } else if !voice.lastReplyText.isEmpty {
+                // Live Guide commentary & action steps feed (eliminates blind waiting on Watch)
+                if !voice.currentGuideText.isEmpty || !voice.activityItems.isEmpty {
+                    liveActivityCard
+                }
+
+                // Quick actions only when idle with a previous reply; tapping the center orb stops any active phase
+                if voice.phase == .idle && !voice.lastReplyText.isEmpty {
                     HStack(spacing: 6) {
                         Button {
                             voice.replayLastReply()
@@ -392,14 +424,22 @@ struct WatchRootView: View {
                     }
                 }
 
-                // Latest user prompt + streaming Webbee reply (Digital Crown scrollable)
+                // Latest user prompt (including live partial STT) + streaming Webbee reply
                 if !voice.lastReplyText.isEmpty || !voice.lastUserText.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
                         if !voice.lastUserText.isEmpty {
-                            Text(voice.lastUserText)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
+                            HStack(alignment: .top, spacing: 4) {
+                                if voice.phase == .listening {
+                                    Circle()
+                                        .fill(Color(red: 0.94, green: 0.27, blue: 0.38))
+                                        .frame(width: 5, height: 5)
+                                        .padding(.top, 4)
+                                }
+                                Text(voice.lastUserText)
+                                    .font(.caption2)
+                                    .foregroundColor(voice.phase == .listening ? .white.opacity(0.92) : .secondary)
+                                    .lineLimit(3)
+                            }
                         }
                         if !voice.lastReplyText.isEmpty {
                             Text(voice.lastReplyText)
@@ -420,6 +460,101 @@ struct WatchRootView: View {
             }
             .padding(.horizontal, 6)
             .padding(.bottom, 10)
+        }
+    }
+
+    // MARK: - Live Guide & Action Steps Card
+
+    private var liveActivityCard: some View {
+        let isWorking = voice.phase == .thinking || voice.phase == .transcribing
+        let actionSteps = voice.activityItems.filter { $0.kind != .guide }
+        let recentSteps = Array(actionSteps.suffix(4))
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: "safari.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(red: 0.56, green: 0.52, blue: 1.0))
+
+                Text(isRu ? "Гид" : "Guide")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(Color(red: 0.72, green: 0.69, blue: 1.0))
+
+                Spacer(minLength: 2)
+
+                if isWorking {
+                    ProgressView()
+                        .scaleEffect(0.55)
+                        .frame(width: 12, height: 12)
+                }
+            }
+
+            if !voice.currentGuideText.isEmpty {
+                Text(voice.currentGuideText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundColor(.white.opacity(0.95))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !recentSteps.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(recentSteps) { item in
+                        HStack(alignment: .top, spacing: 4) {
+                            activityIcon(for: item, isWorking: isWorking)
+                                .frame(width: 11, height: 11)
+                                .padding(.top, 1.5)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.86))
+                                    .lineLimit(2)
+                                if let detail = item.detail, !detail.isEmpty {
+                                    Text(detail)
+                                        .font(.system(size: 9))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color(red: 0.56, green: 0.52, blue: 1.0).opacity(0.32), lineWidth: 0.8)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func activityIcon(for item: WatchActivityItem, isWorking: Bool) -> some View {
+        switch item.kind {
+        case .thinking:
+            Image(systemName: "brain.head.profile")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(Color(red: 0.72, green: 0.69, blue: 1.0))
+        case .guide:
+            Image(systemName: "safari.fill")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(Color(red: 0.56, green: 0.52, blue: 1.0))
+        case .step, .tool:
+            if let ok = item.ok {
+                Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(ok ? Color(red: 0.06, green: 0.73, blue: 0.51) : Color(red: 0.98, green: 0.45, blue: 0.45))
+            } else if isWorking {
+                ProgressView()
+                    .scaleEffect(0.45)
+            } else {
+                Image(systemName: "wrench.and.screwdriver.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundColor(Color(red: 0.96, green: 0.62, blue: 0.04))
+            }
         }
     }
 
@@ -502,14 +637,17 @@ struct WatchRootView: View {
                 : (ru ? "Нажми и говори" : "Tap to talk")
         case .listening:
             return voice.mode == .live
-                ? (ru ? "Слушаю…" : "Listening…")
+                ? (ru ? "Слушаю… · тап стоп" : "Listening… · tap to stop")
                 : (ru ? "Нажми для отправки" : "Tap to send")
         case .transcribing:
             return ru ? "Распознаю…" : "Understanding…"
         case .thinking:
+            if !voice.livePhaseLabel.isEmpty {
+                return voice.livePhaseLabel
+            }
             return ru ? "Думаю…" : "Thinking…"
         case .speaking:
-            return ru ? "Говорю… · тап перебить" : "Speaking… · tap to interrupt"
+            return ru ? "Говорю… · тап стоп" : "Speaking… · tap to stop"
         case .error(let msg):
             return msg
         }
@@ -540,8 +678,28 @@ struct WatchRootView: View {
             previewApplied = true
             authStore.accessToken = "preview-token"
             authStore.userEmail = "admin@imperal.io"
-            voice.phase = .speaking
-            voice.audioLevel = 0.62
+            voice.phase = .thinking
+            voice.audioLevel = 0.48
+            voice.livePhaseLabel = isRu ? "Гид оценивает задачу…" : "Guide assessing…"
+            voice.currentGuideText = isRu
+                ? "Уже проверяю статус кластера и последние задачи — через пару секунд расскажу."
+                : "Checking cluster health and active tasks right now — I will report back in a moment."
+            voice.activityItems = [
+                WatchActivityItem(
+                    id: "step_1",
+                    kind: .tool,
+                    label: isRu ? "Команда на сервере" : "Server command",
+                    detail: "uptime && systemctl is-active",
+                    ok: true
+                ),
+                WatchActivityItem(
+                    id: "step_2",
+                    kind: .step,
+                    label: isRu ? "Сверяю метрики шлюза" : "Checking gateway metrics",
+                    detail: nil,
+                    ok: nil
+                ),
+            ]
             voice.lastUserText = isRu ? "Какие задачи сейчас в работе?" : "What tasks are running right now?"
             voice.lastReplyText = isRu
                 ? "У тебя всё стабильно: шлюз и ядро работают ровно, активных инцидентов нет."

@@ -20,6 +20,12 @@ export interface LiveVoiceTurnSignal {
 export interface LiveVoiceTurnHooks {
   onDelta?: (delta: string, accumulated: string) => void;
   onPhase?: (phase: string) => void;
+  /** Called as soon as the Guide emits a live beat/commentary during the turn. */
+  onGuide?: (text: string, phase?: string) => void;
+  /** Called immediately when the backend emits a fast spoken `say` phrase (before `done`). */
+  onSay?: (text: string) => void;
+  /** Called for any raw SSE activity event (`guide`, `thinking`, `progress`, `tool_call`, `tool_result`, `step_started`, `step_finished`, `status`). */
+  onActivityEvent?: (event: string, data: Record<string, unknown>) => void;
   /** Called as soon as gateway assigns assistant_message_id (used as turn_id for TTS billing dedup). */
   onTurnId?: (turnId: string) => void;
   signal?: LiveVoiceTurnSignal;
@@ -436,8 +442,34 @@ export async function streamBrowserLiveVoiceTurn(
           cursor = evt.id;
         }
         const data = evt.data || {};
+        if (
+          evt.event === "status" ||
+          evt.event === "guide" ||
+          evt.event === "thinking" ||
+          evt.event === "progress" ||
+          evt.event === "tool_call" ||
+          evt.event === "tool_result" ||
+          evt.event === "step_started" ||
+          evt.event === "step_finished"
+        ) {
+          hooks?.onActivityEvent?.(evt.event, data);
+        }
         if (evt.event === "status") {
           hooks?.onPhase?.(String(data.phase || "working"));
+        } else if (evt.event === "guide") {
+          const guideText = String(data.text || data.message || data.summary || "").trim();
+          const guidePhase = data.phase ? String(data.phase) : undefined;
+          if (guidePhase) {
+            hooks?.onPhase?.(guidePhase);
+          }
+          if (guideText) {
+            hooks?.onGuide?.(guideText, guidePhase);
+          }
+        } else if (evt.event === "say") {
+          const sayText = String(data.text || data.delta || data.content || data.message || "").trim();
+          if (sayText) {
+            hooks?.onSay?.(sayText);
+          }
         } else if (evt.event === "token") {
           const delta = String(data.delta || data.text || "");
           if (delta) {

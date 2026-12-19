@@ -11,8 +11,11 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  Share2,
   ShieldCheck,
   Sun,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { VerificationCenterView } from '../verification/VerificationCenterView';
@@ -51,6 +54,14 @@ export interface MobileUltraShellProps {
   onOpenThreads?: () => void;
   /** Starts a fresh conversation from the top row. */
   onNewChat?: () => void;
+  /** Shares the active conversation via native iOS Share Sheet / Web Share / clipboard. */
+  onShareChat?: () => void;
+  /** Whether a shareable conversation is currently open. */
+  canShareChat?: boolean;
+  /** Current notification sound toggle state (webbee-uh-oh-playful-soft.wav). */
+  notificationsSound?: boolean;
+  /** Toggles the Webbee notification sound on/off directly from the mobile menu. */
+  onToggleNotificationSound?: () => void;
   /** Voice turn callback for MobileVoiceOverlay (returns assistant reply text). */
   onVoiceTurn?: (transcript: string, hooks?: LiveVoiceTurnHooks) => Promise<string>;
   /** Optional controlled open state for the Live Voice overlay (triggered from composer). */
@@ -58,6 +69,9 @@ export interface MobileUltraShellProps {
   onVoiceOpenChange?: (open: boolean) => void;
   /** Optional preferred TTS voice id. */
   voiceName?: string;
+  /** Active conversation id synced between chat and full-duplex Live Voice WS. */
+  conversationId?: string | null;
+  onConversationIdChange?: (conversationId: string) => void;
   /** Primary full-screen canvas — Conversations (1-to-1 with Panel). */
   children: React.ReactNode;
   /** Renderers for compact on-demand sheets (no heavy desktop chrome). */
@@ -70,6 +84,11 @@ const COPY = {
   en: {
     threads: 'Chat threads',
     newChat: 'New chat',
+    shareChat: 'Share chat',
+    shareChatSub: 'Export or share via iOS Share Sheet',
+    notifSoundOn: 'Notification sound: On',
+    notifSoundOff: 'Notification sound: Off',
+    notifSoundSub: 'Webbee chime when a reply arrives',
     defaultTitle: 'Webbee',
     security: 'Security Center',
     securitySub: 'Approvals, device codes & active sessions',
@@ -93,6 +112,11 @@ const COPY = {
   ru: {
     threads: 'Чаты',
     newChat: 'Новый чат',
+    shareChat: 'Поделиться чатом',
+    shareChatSub: 'Отправить или сохранить через iOS Share Sheet',
+    notifSoundOn: 'Звук уведомлений: Вкл',
+    notifSoundOff: 'Звук уведомлений: Выкл',
+    notifSoundSub: 'Фирменный сигнал, когда отвечает Webbee',
     defaultTitle: 'Webbee',
     security: 'Центр безопасности',
     securitySub: 'Подтверждения, коды устройств и сессии',
@@ -139,10 +163,16 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
   activeThreadTitle,
   onOpenThreads,
   onNewChat,
+  onShareChat,
+  canShareChat = false,
+  notificationsSound = true,
+  onToggleNotificationSound,
   onVoiceTurn,
   voiceOpen: controlledVoiceOpen,
   onVoiceOpenChange,
   voiceName,
+  conversationId,
+  onConversationIdChange,
   children,
   renderByollm,
   renderApps,
@@ -196,6 +226,19 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {onShareChat && canShareChat && (
+              <button
+                type="button"
+                onClick={onShareChat}
+                aria-label={c.shareChat}
+                title={c.shareChat}
+                data-testid="mobile-header-share-btn"
+                className="imp-mobile-icon-btn"
+              >
+                <Share2 className="h-[17px] w-[17px]" />
+              </button>
+            )}
+
             {onNewChat && (
               <button
                 type="button"
@@ -440,6 +483,64 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
 
           <div className="my-2 border-t border-[var(--imp-color-border-subtle)]" />
 
+          {onShareChat && canShareChat && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveSheet(null);
+                onShareChat();
+              }}
+              data-testid="mobile-menu-share-chat"
+              className="imp-mobile-menu-row"
+            >
+              <span className="imp-mobile-menu-icon">
+                <Share2 className="h-4 w-4 text-[var(--imp-color-primary)]" />
+              </span>
+              <span className="min-w-0 flex-1 text-left">
+                <span className="block text-[13px] font-medium text-[var(--imp-color-text)]">
+                  {c.shareChat}
+                </span>
+                <span className="block truncate text-[11px] text-[var(--imp-color-text-muted)]">
+                  {c.shareChatSub}
+                </span>
+              </span>
+            </button>
+          )}
+
+          {onToggleNotificationSound && (
+            <button
+              type="button"
+              onClick={onToggleNotificationSound}
+              data-testid="mobile-menu-notification-sound"
+              className="imp-mobile-menu-row"
+            >
+              <span className="imp-mobile-menu-icon">
+                {notificationsSound ? (
+                  <Volume2 className="h-4 w-4 text-[var(--imp-color-primary)]" />
+                ) : (
+                  <VolumeX className="h-4 w-4 text-[var(--imp-color-text-muted)]" />
+                )}
+              </span>
+              <span className="min-w-0 flex-1 text-left">
+                <span className="block text-[13px] font-medium text-[var(--imp-color-text)]">
+                  {notificationsSound ? c.notifSoundOn : c.notifSoundOff}
+                </span>
+                <span className="block truncate text-[11px] text-[var(--imp-color-text-muted)]">
+                  {c.notifSoundSub}
+                </span>
+              </span>
+              <span
+                className={`inline-flex h-5 w-9 items-center rounded-full p-0.5 transition-colors ${
+                  notificationsSound
+                    ? 'bg-[var(--imp-color-primary)] justify-end'
+                    : 'bg-[var(--imp-color-border-strong,var(--imp-color-border-subtle))] justify-start'
+                }`}
+              >
+                <span className="h-4 w-4 rounded-full bg-white shadow-xs" />
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleTheme}
@@ -524,6 +625,8 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
           open={voiceOpen}
           locale={locale}
           voiceId={voiceName}
+          conversationId={conversationId}
+          onConversationIdChange={onConversationIdChange}
           onClose={() => setVoiceOpen(false)}
           onSendVoiceMessage={onVoiceTurn}
         />

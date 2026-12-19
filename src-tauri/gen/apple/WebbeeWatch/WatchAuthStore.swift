@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import Security
 import WatchConnectivity
+import WatchKit
 
 enum WatchDeviceAuthState: Equatable {
     case idle
@@ -244,22 +245,129 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
 
     // MARK: - Autonomous JWT Expiry Check & Refresh
 
-    /// Returns true if the JWT `exp` claim is missing or expires within `leewaySeconds`.
-    func isAccessTokenExpiredOrExpiring(leewaySeconds: TimeInterval = 45) -> Bool {
-        let tok = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !tok.isEmpty else { return true }
+    /// Extracts UNIX `exp` claim from a JWT without verifying signature.
+    static func jwtExp(from token: String) -> TimeInterval? {
+        jwtClaimDouble(from: token, key: "exp")
+    }
+
+    /// Extracts UNIX `iat` claim from a JWT without verifying signature.
+    static func jwtIat(from token: String) -> TimeInterval? {
+        jwtClaimDouble(from: token, key: "iat")
+    }
+
+    private static func jwtClaimDouble(from token: String, key: String) -> TimeInterval? {
+        let tok = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty else { return nil }
         let parts = tok.split(separator: ".")
-        guard parts.count == 3 else { return false }
+        guard parts.count == 3 else { return nil }
         var b64 = String(parts[1])
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
         while b64.count % 4 != 0 { b64.append("=") }
         guard let data = Data(base64Encoded: b64),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exp = (json["exp"] as? Double) ?? (json["exp"] as? Int).map(Double.init) else {
-            return false
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
         }
+        return (json[key] as? Double) ?? (json[key] as? Int).map(Double.init)
+    }
+
+    /// Returns true if `incoming` is demonstrably newer (or current is empty/expired).
+    private func isIncomingTokenFresher(_ incoming: String, than current: String) -> Bool {
+        let inc = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cur = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !inc.isEmpty else { return false }
+        if cur.isEmpty { return true }
+        if inc == cur { return false }
+
+        let now = Date().timeIntervalSince1970
+        let incExp = Self.jwtExp(from: inc)
+        let curExp = Self.jwtExp(from: cur)
+
+        if let ie = incExp, let ce = curExp {
+            if ie > ce { return true }
+            if ie < ce { return false }
+        } else if let ie = incExp, ie > now {
+            return true
+        } else if let ce = curExp, ce <= now {
+            return true
+        }
+
+        if let ii = Self.jwtIat(from: inc), let ci = Self.jwtIat(from: cur) {
+            return ii > ci
+        }
+        return true
+    }
+
+    /// Returns true if the JWT `exp` claim is missing or expires within `leewaySeconds`.
+    func isAccessTokenExpiredOrExpiring(leewaySeconds: TimeInterval = 90) -> Bool {
+        let tok = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tok.isEmpty else { return true }
+        guard let exp = Self.jwtExp(from: tok) else { return false }
         return Date().timeIntervalSince1970 + leewaySeconds >= exp
+    }
+
+    /// Awaits a live auth sync reply from paired iPhone (used as fallback when Watch's RT was rotated by iPhone).
+    private func awaitSyncFromPhone(timeoutSeconds: TimeInterval = 5.0) async -> Bool {
+        guard WCSession.isSupported() else { return false }
+        let session = WCSession.default
+        if session.activationState != .activated {
+            session.activate()
+        }
+        let cachedCtx = session.receivedApplicationContext
+        if !cachedCtx.isEmpty {
+            applyPayload(cachedCtx)
+            if !accessToken.isEmpty && !isAccessTokenExpiredOrExpiring(leewaySeconds: 30) {
+                return true
+            }
+        }
+        guard session.isReachable else { return false }
+
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let finish: @MainActor (Bool) -> Void = { ok in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: ok)
+            }
+
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                finish(false)
+            }
+
+            session.sendMessage(["action": "syncAuth", "forceRefresh": true]) { [weak self] reply in
+                Task { @MainActor in
+                    self?.applyPayload(reply)
+                    let ok = (self?.accessToken.isEmpty == false)
+                        && (self?.isAccessTokenExpiredOrExpiring(leewaySeconds: 30) == false)
+                    finish(ok)
+                }
+            } errorHandler: { _ in
+                Task { @MainActor in
+                    finish(false)
+                }
+            }
+        }
+    }
+
+    /// Pushes freshly rotated Watch tokens back to iPhone so shared sessions never desync on single-use RT rotation.
+    private func pushRefreshedTokensToPhone(access: String, refresh: String) {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        var payload: [String: Any] = [
+            "action": "pushRefreshedAuth",
+            "access_token": access,
+            "gateway_url": gatewayUrl,
+            "synced_at": Date().timeIntervalSince1970,
+        ]
+        if !refresh.isEmpty {
+            payload["refresh_token"] = refresh
+        }
+        try? session.updateApplicationContext(payload)
+        if session.isReachable {
+            session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+        }
     }
 
     /// Ensures a fresh access token, refreshing via `/v1/auth/refresh` when expired or forced.
@@ -281,10 +389,18 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                 if let url = URL(string: "\(cleanBase)/v1/auth/refresh") {
                     var req = URLRequest(url: url)
                     req.httpMethod = "POST"
+                    req.timeoutInterval = 15
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.setValue("application/json", forHTTPHeaderField: "Accept")
-                    req.setValue(WatchGatewayClient.canonicalSurface, forHTTPHeaderField: "X-Imperal-Surface")
-                    req.httpBody = try? JSONSerialization.data(withJSONObject: ["refresh_token": rt])
+                    WatchGatewayClient.applyDeviceIdentityHeaders(&req)
+                    var refreshBody: [String: Any] = [
+                        "refresh_token": rt,
+                        "surface": WatchGatewayClient.canonicalSurface,
+                    ]
+                    for (k, v) in WatchGatewayClient.currentDeviceIdentity().bodyFields {
+                        refreshBody[k] = v
+                    }
+                    req.httpBody = try? JSONSerialization.data(withJSONObject: refreshBody)
                     if let (data, resp) = try? await URLSession.shared.data(for: req),
                        let http = resp as? HTTPURLResponse,
                        (200...299).contains(http.statusCode),
@@ -293,19 +409,25 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                        !newAccess.isEmpty {
                         self.accessToken = newAccess
                         self.saveKeychainValue(newAccess, account: self.tokenAccount)
-                        if let newRefresh = (json["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !newRefresh.isEmpty {
-                            self.refreshToken = newRefresh
-                            self.saveKeychainValue(newRefresh, account: self.refreshTokenAccount)
+                        let rotatedRefresh = (json["refresh_token"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if !rotatedRefresh.isEmpty {
+                            self.refreshToken = rotatedRefresh
+                            self.saveKeychainValue(rotatedRefresh, account: self.refreshTokenAccount)
                         }
                         self.lastSyncError = nil
+                        self.pushRefreshedTokensToPhone(
+                            access: newAccess,
+                            refresh: rotatedRefresh.isEmpty ? self.refreshToken : rotatedRefresh
+                        )
                         return newAccess
                     }
                 }
             }
-            // Fallback: pull latest credentials from paired iPhone if reachable
-            if WCSession.isSupported(), WCSession.default.isReachable {
-                self.requestSyncFromPhone()
+
+            // Fallback: await fresh credentials from paired iPhone (handles case where iPhone rotated RT first)
+            if await self.awaitSyncFromPhone() {
+                return self.accessToken
             }
             return self.accessToken.isEmpty ? nil : self.accessToken
         }
@@ -321,18 +443,31 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
     private func applyPayload(_ payload: [String: Any]) {
         if let token = payload["access_token"] as? String {
             let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Do not overwrite standalone Watch sign-in with an empty iPhone payload
-            if !trimmed.isEmpty && trimmed != accessToken {
+            // Only adopt an incoming token if it is fresher than Watch's current token
+            // (prevents stale WatchConnectivity context from overwriting a newly refreshed Watch JWT).
+            if !trimmed.isEmpty && isIncomingTokenFresher(trimmed, than: accessToken) {
                 accessToken = trimmed
                 saveKeychainValue(trimmed, account: tokenAccount)
                 cancelStandaloneDeviceSignIn()
+                if let rtoken = payload["refresh_token"] as? String {
+                    let cleanRt = rtoken.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanRt.isEmpty && cleanRt != refreshToken {
+                        refreshToken = cleanRt
+                        saveKeychainValue(cleanRt, account: refreshTokenAccount)
+                    }
+                }
+            } else if refreshToken.isEmpty, let rtoken = payload["refresh_token"] as? String {
+                let cleanRt = rtoken.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanRt.isEmpty {
+                    refreshToken = cleanRt
+                    saveKeychainValue(cleanRt, account: refreshTokenAccount)
+                }
             }
-        }
-        if let rtoken = payload["refresh_token"] as? String {
-            let trimmed = rtoken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && trimmed != refreshToken {
-                refreshToken = trimmed
-                saveKeychainValue(trimmed, account: refreshTokenAccount)
+        } else if refreshToken.isEmpty, let rtoken = payload["refresh_token"] as? String {
+            let cleanRt = rtoken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanRt.isEmpty {
+                refreshToken = cleanRt
+                saveKeychainValue(cleanRt, account: refreshTokenAccount)
             }
         }
         if let gw = payload["gateway_url"] as? String {

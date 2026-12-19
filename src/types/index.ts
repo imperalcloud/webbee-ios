@@ -223,6 +223,52 @@ export interface ConversationInfo {
   message_count: number;
   last_message_preview?: string | null;
   status?: string | null;
+  pinned?: boolean;
+  archived?: boolean;
+  project_id?: string | null;
+}
+
+export interface ChatProject {
+  id: string;
+  name: string;
+  description?: string | null;
+  icon?: string | null;
+  color?: string | null;
+  archived?: boolean;
+  owner_id?: string | null;
+  role?: string | null;
+  shared?: boolean;
+  member_count?: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  /** Legacy numeric timestamp alias kept for UI sorting compatibility */
+  createdAt?: number;
+}
+
+export interface ChatProjectsListApiResult {
+  ok: boolean;
+  status: number;
+  unsupported?: boolean;
+  projects: ChatProject[];
+  version?: number;
+  error?: string | null;
+}
+
+export interface ChatProjectMutationApiResult {
+  ok: boolean;
+  status: number;
+  unsupported?: boolean;
+  project: ChatProject | null;
+  error?: string | null;
+}
+
+export interface ChatProjectDeleteApiResult {
+  ok: boolean;
+  status: number;
+  unsupported?: boolean;
+  deleted_id?: string | null;
+  unassigned_conversations?: number;
+  error?: string | null;
 }
 
 export interface RoomInfo {
@@ -258,6 +304,7 @@ export interface ConversationMessage {
   created_at: string;
   surface?: string | null;
   model?: string | null;
+  guide?: string[] | null;
   next_steps?: Array<string | ConversationNextStep> | null;
   suggestions?: Array<string | ConversationNextStep> | null;
   attachments?: ChatAttachmentRef[] | null;
@@ -712,11 +759,29 @@ export interface ChatAttachment {
   previewText?: string;
 }
 
+export interface FileRef {
+  file_id: string;
+  document_id?: string | null;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256?: string | null;
+  status: string;
+  /** Legacy compatibility aliases used by existing attachment chips & chat payloads */
+  name?: string;
+  size?: number;
+}
+
 export interface ChatAttachmentRef {
   file_id: string;
+  document_id?: string | null;
   name: string;
+  filename?: string;
   mime_type?: string;
   size?: number;
+  size_bytes?: number;
+  sha256?: string | null;
+  status?: string;
 }
 
 export interface ChatUploadedAttachment {
@@ -927,4 +992,71 @@ export interface OrchestraRoomState {
   inRooms: OrchestraSessionRoomEntry[];
   rooms: OrchestraRoom[];
   error: string;
+}
+
+// ─── Centralized Sharing v1 (/v1/shares, Imperal Core — separate from sharelock) ───
+
+export type CentralShareResourceType =
+  | 'conversation'
+  | 'project'
+  | 'file'
+  | 'room'
+  | 'board'
+  | string;
+
+export type CentralShareRole = 'viewer' | 'commenter' | 'editor' | 'admin' | string;
+
+export interface CentralShareGrant {
+  id: string;
+  resource_type: CentralShareResourceType;
+  resource_id: string;
+  resource_title?: string | null;
+  role: CentralShareRole;
+  grantee_type?: 'user' | 'email' | 'group' | 'link' | string;
+  grantee_id?: string | null;
+  grantee_email?: string | null;
+  grantee_label?: string | null;
+  owner_id?: string | null;
+  share_url?: string | null;
+  expires_at?: string | number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  revoked?: boolean;
+}
+
+export interface CentralShareCreatePayload {
+  resource_type: CentralShareResourceType;
+  resource_id: string;
+  role: CentralShareRole;
+  grantee_type?: 'user' | 'email' | 'group' | 'link' | string;
+  grantee_email?: string;
+  grantee_id?: string;
+  label?: string;
+  expires_in_seconds?: number;
+  expires_at?: string;
+}
+
+export interface CentralShareListResult {
+  ok: boolean;
+  status: number;
+  unsupported: boolean;
+  shares: CentralShareGrant[];
+  version?: number;
+  error?: string | null;
+}
+
+export interface CentralShareMutationResult {
+  ok: boolean;
+  status: number;
+  unsupported: boolean;
+  share: CentralShareGrant | null;
+  error?: string | null;
+}
+
+export interface CentralShareRevokeResult {
+  ok: boolean;
+  status: number;
+  unsupported: boolean;
+  share_id: string;
+  error?: string | null;
 }

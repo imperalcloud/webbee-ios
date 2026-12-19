@@ -13,16 +13,21 @@ enum WatchVoicePhase: Equatable {
 }
 
 /// Core Live Conversation engine for standalone WebbeeWatch:
-/// - Hands-free Live mode (adaptive VAD silence commit) & Tap-to-talk mode
-/// - Instant barge-in (tap orb while speaking to interrupt TTS and start listening immediately)
-/// - Sentence-by-sentence streaming TTS during SSE generation with 1.0x–2.5x pitch-preserving playback speed
-/// - Real-time mic & speaker audio level telemetry for the Watch Voice Orb
+/// - Primary path: full-duplex `WS /v1/voice/live` (streaming 16 kHz PCM16 mic + real-time `stt_partial`,
+///   server-spoken Guide `opening`/`going` beats, streaming 24 kHz PCM16/MP3 TTS, instant `barge_in`)
+///   paired with parallel read-only SSE `/v1/chat/turn/{id}/stream` for live Guide commentary & action steps.
+/// - Resilient fallback: `AVAudioRecorder` -> `/v1/voice/stt` -> SSE `/v1/chat/send` + streaming sentence TTS
+///   (with live Guide voice & takeover so voices never overlap).
 @MainActor
-final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelegate {
+final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelegate, WKExtendedRuntimeSessionDelegate {
     @Published var phase: WatchVoicePhase = .idle
     @Published var audioLevel: Float = 0.0
     @Published var lastUserText: String = ""
     @Published var lastReplyText: String = ""
+    @Published var livePhaseLabel: String = ""
+    @Published var currentGuideText: String = ""
+    @Published var activityItems: [WatchActivityItem] = []
+    @Published var isFullDuplexWS: Bool = false
     @Published var conversationId: String? = nil
     @Published var turnCount: Int = 0
 
@@ -31,23 +36,38 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
 
     private let gateway = WatchGatewayClient()
     private let speaker = WatchStreamingSpeaker()
+    private let liveWS = WatchLiveVoiceWS()
+    private let pcmMic = WatchPcmMicCapture()
+    private var extendedSession: WKExtendedRuntimeSession?
 
+    // Fallback HTTP/SSE recorder
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
     private var meterTimer: Timer?
     private var activeTask: Task<Void, Never>?
     private var replayTask: Task<Void, Never>?
+    private var sseObserverTask: Task<Void, Never>?
     private var isStoppedManually = false
 
-    // VAD tracking for hands-free Live mode
+    // Active WS turn state
+    private var wsTurnHasAudio = false
+    private var wsTurnActive = false
+    private var wsActiveTurnSeq: Int = 0
+    private var spokenGuideTexts = Set<String>()
+
+    // Fallback VAD tracking for hands-free Live mode
     private var recordingStartedAt: Date = Date()
     private var speechDetected = false
     private var speechStartedAt: Date?
     private var lastSpeechAt: Date?
+    private var noiseFloorDb: Float = -54.0
+    private var noiseSampleCount: Int = 0
+    private var lastTtsError: String?
 
-    // Thresholds tuned for Apple Watch mic
-    private let speechPowerThresholdDb: Float = -35.0
-    private let minSpeechSeconds: TimeInterval = 0.22
+    private let minSpeechPowerThresholdDb: Float = -46.0
+    private let maxSpeechPowerThresholdDb: Float = -28.0
+    private let speechMarginOverNoiseDb: Float = 8.5
+    private let minSpeechSeconds: TimeInterval = 0.18
     private let maxUtteranceSeconds: TimeInterval = 35.0
 
     var isRu: Bool {
@@ -63,11 +83,14 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         self.settings = settings
         super.init()
         configureSpeakerCallbacks()
+        configureLiveWsCallbacks()
+        configurePcmMicCallbacks()
     }
 
     private func configureSpeakerCallbacks() {
         speaker.onStartSpeaking = { [weak self] in
             guard let self else { return }
+            self.lastTtsError = nil
             self.phase = .speaking
             self.playHaptic(.success)
         }
@@ -77,18 +100,248 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 self.audioLevel = level
             }
         }
-        speaker.onAllFinished = { [weak self] _ in
+        speaker.onError = { [weak self] message in
+            guard let self else { return }
+            self.lastTtsError = message
+        }
+        speaker.onAllFinished = { [weak self] didSpeak in
             guard let self else { return }
             self.audioLevel = 0
             guard !self.isStoppedManually else {
+                self.endKeepAliveSession()
                 self.phase = .idle
                 return
             }
-            if self.settings.mode == .live && self.phase == .speaking {
-                // Seamless hands-free loop: listen for the next turn automatically
+            if !didSpeak, let ttsErr = self.lastTtsError, !ttsErr.isEmpty {
+                self.endKeepAliveSession()
+                self.phase = .error(ttsErr)
+                self.playHaptic(.failure)
+                return
+            }
+            if self.settings.mode == .live && (self.phase == .speaking || self.phase == .thinking) {
                 self.startListening()
             } else if self.phase == .speaking || self.phase == .thinking {
+                self.endKeepAliveSession()
                 self.phase = .idle
+            }
+        }
+    }
+
+    private func configurePcmMicCallbacks() {
+        pcmMic.onAudioLevel = { [weak self] level in
+            guard let self, self.phase == .listening else { return }
+            self.audioLevel = level
+        }
+        pcmMic.onPcm16Chunk = { [weak self] data in
+            guard let self, self.phase == .listening, self.liveWS.isConnected else { return }
+            self.liveWS.sendPcm16(data)
+        }
+        pcmMic.onVadUtteranceEnd = { [weak self] in
+            guard let self, self.phase == .listening, self.settings.mode == .live else { return }
+            self.commitWsUtterance()
+        }
+    }
+
+    private func configureLiveWsCallbacks() {
+        liveWS.onReady = { [weak self] ready in
+            guard let self else { return }
+            self.isFullDuplexWS = true
+            if let cid = ready.conversationId, !cid.isEmpty {
+                self.conversationId = cid
+            }
+        }
+        liveWS.onSttPartial = { [weak self] text, _ in
+            guard let self, !self.isStoppedManually else { return }
+            let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                self.lastUserText = clean
+            }
+        }
+        liveWS.onSttFinal = { [weak self] text, _ in
+            guard let self, !self.isStoppedManually else { return }
+            if text.isEmpty {
+                self.wsTurnActive = false
+                if self.settings.mode == .live {
+                    self.startListening()
+                } else {
+                    self.phase = .idle
+                }
+                return
+            }
+            self.lastUserText = text
+            self.phase = .thinking
+            self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("thinking", isRu: self.isRu)
+        }
+        liveWS.onTurnStart = { [weak self] evt in
+            guard let self, !self.isStoppedManually else { return }
+            self.wsTurnActive = true
+            self.wsActiveTurnSeq = evt.turnSeq
+            self.wsTurnHasAudio = false
+            self.lastReplyText = ""
+            self.currentGuideText = ""
+            self.activityItems = []
+            self.spokenGuideTexts.removeAll()
+            if let cid = evt.conversationId, !cid.isEmpty {
+                self.conversationId = cid
+            }
+            self.phase = .thinking
+            self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(evt.phase, isRu: self.isRu)
+            if self.settings.autoSpeak {
+                self.speaker.beginTurn(rate: self.settings.playbackSpeed)
+            }
+            if !evt.assistantMessageId.isEmpty {
+                self.startParallelActivitySSE(assistantId: evt.assistantMessageId)
+            }
+        }
+        liveWS.onPhase = { [weak self] phaseName, _ in
+            guard let self, !self.isStoppedManually else { return }
+            self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(phaseName, isRu: self.isRu)
+        }
+        liveWS.onSay = { [weak self] sayText, _ in
+            guard let self, !self.isStoppedManually else { return }
+            self.currentGuideText = sayText
+            if self.lastReplyText.isEmpty {
+                self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("speaking", isRu: self.isRu)
+            }
+        }
+        liveWS.onTextDelta = { [weak self] delta, _ in
+            guard let self, !self.isStoppedManually else { return }
+            self.lastReplyText += delta
+        }
+        liveWS.onTtsStart = { [weak self] _ in
+            guard let self, !self.isStoppedManually else { return }
+            if self.settings.autoSpeak && !self.wsTurnHasAudio {
+                self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("speaking", isRu: self.isRu)
+            }
+        }
+        liveWS.onAudioFrame = { [weak self] frame in
+            guard let self, self.settings.autoSpeak, !self.isStoppedManually else { return }
+            guard self.wsActiveTurnSeq == 0 || frame.turnSeq == self.wsActiveTurnSeq else { return }
+            self.wsTurnHasAudio = true
+            if frame.codec.lowercased().contains("pcm") {
+                self.speaker.enqueuePcm16(frame.payload, sampleRate: Double(frame.sampleRate))
+            } else {
+                self.speaker.enqueueAudioData(frame.payload)
+            }
+        }
+        liveWS.onTurnDone = { [weak self] evt in
+            guard let self else { return }
+            self.sseObserverTask?.cancel()
+            self.sseObserverTask = nil
+            self.wsTurnActive = false
+            if self.isStoppedManually || evt.cancelled {
+                return
+            }
+            if let err = evt.error, !err.isEmpty {
+                self.speaker.interrupt()
+                self.phase = .error(err)
+                self.playHaptic(.failure)
+                return
+            }
+            if !evt.finalText.isEmpty {
+                self.lastReplyText = evt.finalText
+            }
+            self.turnCount += 1
+            self.livePhaseLabel = ""
+
+            if self.settings.autoSpeak {
+                if self.wsTurnHasAudio {
+                    self.speaker.markInputComplete()
+                } else if !self.lastReplyText.isEmpty {
+                    // Safety net: WS returned final text without audio frames
+                    self.speakReplyViaHttpFallback(text: self.lastReplyText, turnId: evt.assistantMessageId)
+                } else {
+                    self.finishTurnWithoutSpeech()
+                }
+            } else {
+                self.finishTurnWithoutSpeech()
+            }
+        }
+        liveWS.onError = { [weak self] _, message in
+            guard let self, !self.isStoppedManually else { return }
+            NSLog("[WebbeeWatch] WS live error: %@", message)
+            if self.wsTurnActive {
+                self.wsTurnActive = false
+                self.sseObserverTask?.cancel()
+                self.sseObserverTask = nil
+                self.speaker.interrupt()
+                self.phase = .error(message)
+                self.playHaptic(.failure)
+            }
+        }
+        liveWS.onDisconnect = { [weak self] reason in
+            guard let self else { return }
+            self.isFullDuplexWS = false
+            if let reason {
+                NSLog("[WebbeeWatch] WS live disconnected: %@", reason)
+            }
+            if self.phase == .listening && !self.isStoppedManually {
+                self.pcmMic.stop()
+                self.beginFallbackRecording()
+            }
+        }
+    }
+
+    private func finishTurnWithoutSpeech() {
+        playHaptic(.success)
+        if settings.mode == .live && !isStoppedManually {
+            startListening()
+        } else {
+            endKeepAliveSession()
+            phase = .idle
+        }
+    }
+
+    // MARK: - Watch Keep-Alive (WKExtendedRuntimeSession prevents wrist-lock / suspend mid-turn)
+
+    private func beginKeepAliveSession() {
+        if let existing = extendedSession,
+           existing.state == .running || existing.state == .scheduled {
+            return
+        }
+        let session = WKExtendedRuntimeSession()
+        session.delegate = self
+        extendedSession = session
+        session.start()
+    }
+
+    private func endKeepAliveSession() {
+        if let existing = extendedSession {
+            existing.delegate = nil
+            if existing.state == .running || existing.state == .scheduled {
+                existing.invalidate()
+            }
+            extendedSession = nil
+        }
+    }
+
+    nonisolated func extendedRuntimeSessionDidStart(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        NSLog("[WebbeeWatch] WKExtendedRuntimeSession started — screen/audio keep-alive active")
+    }
+
+    nonisolated func extendedRuntimeSessionWillExpire(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        NSLog("[WebbeeWatch] WKExtendedRuntimeSession expiring")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.extendedSession === extendedRuntimeSession {
+                self.extendedSession = nil
+            }
+            if !self.isStoppedManually && self.phase != .idle {
+                self.beginKeepAliveSession()
+            }
+        }
+    }
+
+    nonisolated func extendedRuntimeSession(
+        _ extendedRuntimeSession: WKExtendedRuntimeSession,
+        didInvalidateWith reason: WKExtendedRuntimeSessionInvalidationReason,
+        error: (any Error)?
+    ) {
+        NSLog("[WebbeeWatch] WKExtendedRuntimeSession invalidated reason=%d err=%@", reason.rawValue, error?.localizedDescription ?? "none")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.extendedSession === extendedRuntimeSession {
+                self.extendedSession = nil
             }
         }
     }
@@ -98,6 +351,122 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         WKInterfaceDevice.current().play(type)
     }
 
+    // MARK: - Parallel SSE Observer (Guide commentary + live action steps)
+
+    private func startParallelActivitySSE(assistantId: String) {
+        sseObserverTask?.cancel()
+        let gw = authStore.gatewayUrl
+        sseObserverTask = Task { [weak self] in
+            guard let self else { return }
+            guard let token = await self.authStore.ensureFreshAccessToken(force: false), !token.isEmpty else {
+                return
+            }
+            let refreshCb: @Sendable () async -> String? = { [weak self] in
+                guard let self else { return nil }
+                return await self.authStore.ensureFreshAccessToken(force: true)
+            }
+            // Note: WS /v1/voice/live already speaks Guide opening/going beats inside WS binary audio,
+            // so this parallel SSE observer updates Watch UI only (zero duplicate speech).
+            await self.gateway.observeTurnActivitySSE(
+                assistantId: assistantId,
+                token: token,
+                gatewayUrl: gw,
+                onRefreshToken: refreshCb,
+                onActivity: { [weak self] evt in
+                    Task { @MainActor [weak self] in
+                        self?.applyActivityEvent(evt)
+                    }
+                }
+            )
+        }
+    }
+
+    private func applyActivityEvent(_ evt: WatchTurnActivityEvent) {
+        guard !isStoppedManually else { return }
+        if let p = evt.phase, !p.isEmpty {
+            livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(p, isRu: isRu)
+        }
+        if let g = evt.guideText, !g.isEmpty {
+            currentGuideText = g
+            let alreadyExists = activityItems.contains { $0.kind == .guide && $0.label == g }
+            if !alreadyExists {
+                appendActivityItem(WatchActivityItem(
+                    id: "guide-\(activityItems.count)-\(g.hashValue)",
+                    kind: .guide,
+                    label: g,
+                    detail: evt.guidePhase,
+                    ok: true
+                ))
+            }
+        }
+        if let say = evt.sayText, !say.isEmpty {
+            currentGuideText = say
+            let alreadyExists = activityItems.contains { $0.kind == .guide && $0.label == say }
+            if !alreadyExists {
+                appendActivityItem(WatchActivityItem(
+                    id: "say-\(activityItems.count)-\(say.hashValue)",
+                    kind: .guide,
+                    label: say,
+                    detail: "say",
+                    ok: true
+                ))
+            }
+        }
+        if let th = evt.thinkingText, !th.isEmpty {
+            let clean = String(th.prefix(110))
+            if let last = activityItems.last, last.kind == .thinking && last.label == clean {
+                return
+            }
+            appendActivityItem(WatchActivityItem(
+                id: "think-\(activityItems.count)-\(clean.hashValue)",
+                kind: .thinking,
+                label: clean,
+                detail: nil,
+                ok: true
+            ))
+        }
+        if let stepLabel = evt.stepLabel ?? (evt.stepId != nil ? "" : nil) {
+            let sid = evt.stepId ?? "step-\(activityItems.count)"
+            if let idx = activityItems.firstIndex(where: { $0.id == sid }) {
+                if !stepLabel.isEmpty { activityItems[idx].label = stepLabel }
+                if let ok = evt.stepOk { activityItems[idx].ok = ok }
+            } else if !stepLabel.isEmpty {
+                appendActivityItem(WatchActivityItem(
+                    id: sid,
+                    kind: .step,
+                    label: stepLabel,
+                    detail: nil,
+                    ok: evt.stepOk
+                ))
+            }
+        }
+        if let toolName = evt.toolName, !toolName.isEmpty {
+            let tid = evt.toolId ?? "tool-\(toolName)-\(activityItems.count)"
+            let display = WatchTurnTextFormatter.formatToolDisplayName(toolName, isRu: isRu)
+            if let idx = activityItems.firstIndex(where: { $0.id == tid }) {
+                if let ok = evt.toolOk { activityItems[idx].ok = ok }
+                if let summary = evt.toolSummary, !summary.isEmpty {
+                    activityItems[idx].detail = summary
+                }
+            } else {
+                appendActivityItem(WatchActivityItem(
+                    id: tid,
+                    kind: .tool,
+                    label: display,
+                    detail: evt.toolSummary,
+                    ok: evt.toolOk
+                ))
+            }
+        }
+    }
+
+    private func appendActivityItem(_ item: WatchActivityItem) {
+        activityItems.append(item)
+        if activityItems.count > 10 {
+            activityItems.removeFirst(activityItems.count - 10)
+        }
+    }
+
     // MARK: - User Actions
 
     func togglePrimaryAction() {
@@ -105,15 +474,16 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         case .idle, .error:
             startListening()
         case .listening:
-            finishListeningAndProcess()
-        case .speaking:
-            // Instant barge-in: stop speaking and immediately listen again
-            speaker.interrupt()
-            replayTask?.cancel()
-            replayTask = nil
-            startListening()
-        case .transcribing, .thinking:
-            // Cancel current turn
+            if settings.mode == .live {
+                stopAll()
+            } else {
+                if isFullDuplexWS && liveWS.isConnected {
+                    commitWsUtterance()
+                } else {
+                    finishFallbackRecordingAndProcess()
+                }
+            }
+        case .transcribing, .thinking, .speaking:
             stopAll()
         }
     }
@@ -141,16 +511,28 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         conversationId = nil
         lastUserText = ""
         lastReplyText = ""
+        currentGuideText = ""
+        livePhaseLabel = ""
+        activityItems = []
         turnCount = 0
         playHaptic(.click)
     }
 
     func stopAll(playStopHaptic: Bool = true) {
         isStoppedManually = true
+        if wsTurnActive && liveWS.isConnected {
+            liveWS.sendBargeIn()
+        }
+        wsTurnActive = false
         activeTask?.cancel()
         activeTask = nil
         replayTask?.cancel()
         replayTask = nil
+        sseObserverTask?.cancel()
+        sseObserverTask = nil
+        pcmMic.stop()
+        liveWS.disconnect(sendBye: true)
+        isFullDuplexWS = false
         stopMeterTimer()
         if let rec = recorder {
             rec.stop()
@@ -159,7 +541,9 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         cleanupTempRecording()
         speaker.interrupt()
+        endKeepAliveSession()
         audioLevel = 0
+        livePhaseLabel = ""
         phase = .idle
         if playStopHaptic {
             playHaptic(.stop)
@@ -196,12 +580,17 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         stopAll(playStopHaptic: false)
         isStoppedManually = false
         phase = .thinking
+        speakReplyViaHttpFallback(text: text, turnId: nil)
+    }
 
+    private func speakReplyViaHttpFallback(text: String, turnId: String?) {
         let gw = authStore.gatewayUrl
         let selectedVoice = settings.voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let rate = settings.playbackSpeed
 
         speaker.beginTurn(rate: rate)
+        lastTtsError = nil
+        replayTask?.cancel()
         replayTask = Task { [weak self] in
             guard let self else { return }
             guard let token = await self.authStore.ensureFreshAccessToken(force: false), !token.isEmpty else {
@@ -212,23 +601,30 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 guard let self else { return nil }
                 return await self.authStore.ensureFreshAccessToken(force: true)
             }
-            self.speaker.enqueue(text: text) { [gateway = self.gateway] chunkText in
-                try? await gateway.speakText(
-                    text: chunkText,
-                    token: token,
-                    gatewayUrl: gw,
-                    voice: selectedVoice.isEmpty ? nil : selectedVoice,
-                    mode: "live",
-                    stream: true,
-                    turnId: nil,
-                    onRefreshToken: refreshCb
-                )
+            self.speaker.enqueue(text: text) { [weak self, gateway = self.gateway] chunkText in
+                do {
+                    return try await gateway.speakText(
+                        text: chunkText,
+                        token: token,
+                        gatewayUrl: gw,
+                        voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                        mode: "live",
+                        stream: true,
+                        turnId: turnId,
+                        onRefreshToken: refreshCb
+                    )
+                } catch {
+                    await MainActor.run { [weak self] in
+                        self?.lastTtsError = error.localizedDescription
+                    }
+                    return nil
+                }
             }
             self.speaker.markInputComplete()
         }
     }
 
-    // MARK: - Listening & VAD
+    // MARK: - Listening Entrypoint (Full-Duplex WS Primary -> Recorder Fallback)
 
     func startListening() {
         guard authStore.isAuthenticated else {
@@ -238,27 +634,129 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
 
         isStoppedManually = false
+        beginKeepAliveSession()
         speaker.interrupt()
         replayTask?.cancel()
         replayTask = nil
         activeTask?.cancel()
         activeTask = nil
+        sseObserverTask?.cancel()
+        sseObserverTask = nil
 
         let session = AVAudioSession.sharedInstance()
         session.requestRecordPermission { [weak self] granted in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.isStoppedManually else { return }
                 if !granted {
                     self.phase = .error(self.isRu ? "Нужен доступ к микрофону" : "Mic access required")
                     self.playHaptic(.failure)
                     return
                 }
-                self.beginRecording()
+                self.beginPreferredListening()
             }
         }
     }
 
-    private func beginRecording() {
+    private func beginPreferredListening() {
+        // Fast path: reuse already-open full-duplex WS connection between live turns
+        if liveWS.isConnected {
+            startWsMicCapture()
+            return
+        }
+
+        phase = .thinking
+        livePhaseLabel = isRu ? "Подключаю Live…" : "Connecting Live…"
+
+        let gw = authStore.gatewayUrl
+        let currentConvId = conversationId
+        let selectedVoice = settings.voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            guard let token = await self.authStore.ensureFreshAccessToken(force: false), !token.isEmpty else {
+                self.phase = .error(self.isRu ? "Нужен вход" : "Sign in required")
+                self.playHaptic(.failure)
+                return
+            }
+            let refreshCb: @Sendable () async -> String? = { [weak self] in
+                guard let self else { return nil }
+                return await self.authStore.ensureFreshAccessToken(force: true)
+            }
+
+            do {
+                let ticketInfo = try? await self.gateway.createVoiceLiveTicket(
+                    token: token,
+                    gatewayUrl: gw,
+                    onRefreshToken: refreshCb
+                )
+                try Task.checkCancellation()
+                let ready = try await self.liveWS.connect(
+                    gatewayUrl: gw,
+                    token: token,
+                    ticket: ticketInfo?.ticket,
+                    wsUrlOverride: ticketInfo?.wsUrl,
+                    conversationId: currentConvId,
+                    voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                    timeoutSeconds: 4.5
+                )
+                try Task.checkCancellation()
+                guard !self.isStoppedManually else {
+                    self.liveWS.disconnect(sendBye: true)
+                    return
+                }
+                self.isFullDuplexWS = true
+                if let cid = ready.conversationId, !cid.isEmpty {
+                    self.conversationId = cid
+                }
+                self.livePhaseLabel = ""
+                self.startWsMicCapture()
+            } catch is CancellationError {
+                self.phase = .idle
+            } catch {
+                NSLog("[WebbeeWatch] WS connect unavailable, using HTTP/SSE fallback: %@", error.localizedDescription)
+                guard !self.isStoppedManually else { return }
+                self.isFullDuplexWS = false
+                self.livePhaseLabel = ""
+                self.beginFallbackRecording()
+            }
+        }
+    }
+
+    private func startWsMicCapture() {
+        do {
+            try pcmMic.start(
+                liveMode: settings.mode == .live,
+                silenceSeconds: settings.vadPause.silenceSeconds
+            )
+            audioLevel = 0.08
+            phase = .listening
+            playHaptic(.start)
+        } catch {
+            NSLog("[WebbeeWatch] WatchPcmMicCapture failed, falling back to AVAudioRecorder: %@", error.localizedDescription)
+            liveWS.disconnect(sendBye: false)
+            isFullDuplexWS = false
+            beginFallbackRecording()
+        }
+    }
+
+    private func commitWsUtterance() {
+        pcmMic.stop()
+        beginKeepAliveSession()
+        audioLevel = 0
+        wsTurnActive = true
+        wsTurnHasAudio = false
+        phase = .transcribing
+        livePhaseLabel = isRu ? "Распознаю…" : "Understanding…"
+        if settings.autoSpeak {
+            speaker.beginTurn(rate: settings.playbackSpeed)
+            speaker.warmUpPlaybackSession()
+        }
+        liveWS.sendUtteranceEnd()
+    }
+
+    // MARK: - Fallback Recording + VAD (when WS /v1/voice/live is unreachable)
+
+    private func beginFallbackRecording() {
         do {
             let session = AVAudioSession.sharedInstance()
             let categoryOptions: AVAudioSession.CategoryOptions
@@ -267,11 +765,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             } else {
                 categoryOptions = []
             }
-            try session.setCategory(
-                .playAndRecord,
-                mode: .voiceChat,
-                options: categoryOptions
-            )
+            try session.setCategory(.playAndRecord, mode: .default, options: categoryOptions)
             try session.setActive(true)
 
             let url = FileManager.default.temporaryDirectory
@@ -280,10 +774,10 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
 
             let recSettings: [String: Any] = [
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-                AVSampleRateKey: 16_000,
+                AVSampleRateKey: 24_000,
                 AVNumberOfChannelsKey: 1,
-                AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
-                AVEncoderBitRateKey: 32_000,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+                AVEncoderBitRateKey: 64_000,
             ]
 
             let rec = try AVAudioRecorder(url: url, settings: recSettings)
@@ -301,11 +795,14 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             speechDetected = false
             speechStartedAt = nil
             lastSpeechAt = nil
-            audioLevel = 0.1
+            noiseFloorDb = -54.0
+            noiseSampleCount = 0
+            audioLevel = 0.08
             phase = .listening
             playHaptic(.start)
             startMeterTimer()
         } catch {
+            NSLog("[WebbeeWatch] beginFallbackRecording failed: %@", error.localizedDescription)
             phase = .error(isRu ? "Ошибка аудио" : "Audio error")
             playHaptic(.failure)
         }
@@ -328,16 +825,34 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
     private func pollMeters() {
         guard phase == .listening, let rec = recorder, rec.isRecording else { return }
         rec.updateMeters()
-        let power = rec.averagePower(forChannel: 0) // -160 .. 0 dB
-        // Normalize [-55 .. -5] dB -> [0 .. 1]
-        let normalized = max(0.0, min(1.0, (power + 55.0) / 50.0))
+        let avgPower = rec.averagePower(forChannel: 0)
+        let peakPower = rec.peakPower(forChannel: 0)
+        let effectiveDb = max(avgPower, peakPower - 6.0)
+        let normalized = max(0.0, min(1.0, (effectiveDb + 58.0) / 48.0))
         audioLevel = normalized
 
         let now = Date()
         let elapsed = now.timeIntervalSince(recordingStartedAt)
 
         if settings.mode == .live {
-            if power >= speechPowerThresholdDb {
+            if !speechDetected && avgPower > -120.0 {
+                if noiseSampleCount < 4 {
+                    noiseFloorDb = noiseSampleCount == 0
+                        ? min(-38.0, avgPower)
+                        : (noiseFloorDb * 0.65 + min(-38.0, avgPower) * 0.35)
+                    noiseSampleCount += 1
+                } else if avgPower < noiseFloorDb + 4.0 {
+                    noiseFloorDb = noiseFloorDb * 0.92 + avgPower * 0.08
+                }
+            }
+
+            let adaptiveThreshold = max(
+                minSpeechPowerThresholdDb,
+                min(maxSpeechPowerThresholdDb, noiseFloorDb + speechMarginOverNoiseDb)
+            )
+            let isSpeechFrame = (effectiveDb >= adaptiveThreshold) || (peakPower >= adaptiveThreshold + 5.0)
+
+            if isSpeechFrame {
                 if !speechDetected {
                     speechDetected = true
                     speechStartedAt = now
@@ -347,7 +862,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
 
             if elapsed >= maxUtteranceSeconds {
                 if speechDetected {
-                    finishListeningAndProcess()
+                    finishFallbackRecordingAndProcess()
                 } else {
                     stopAll(playStopHaptic: false)
                 }
@@ -359,19 +874,16 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                let lastSpeech = lastSpeechAt {
                 let speechDur = lastSpeech.timeIntervalSince(startSpeech)
                 let silenceDur = now.timeIntervalSince(lastSpeech)
-                let silenceThreshold = settings.vadPause.silenceSeconds
-                if speechDur >= minSpeechSeconds && silenceDur >= silenceThreshold {
-                    finishListeningAndProcess()
+                if speechDur >= minSpeechSeconds && silenceDur >= settings.vadPause.silenceSeconds {
+                    finishFallbackRecordingAndProcess()
                 }
             }
         } else if elapsed >= maxUtteranceSeconds {
-            finishListeningAndProcess()
+            finishFallbackRecordingAndProcess()
         }
     }
 
-    // MARK: - Turn Processing (STT -> SSE Stream -> Streaming Sentence TTS)
-
-    private func finishListeningAndProcess() {
+    private func finishFallbackRecordingAndProcess() {
         stopMeterTimer()
         audioLevel = 0
         guard let rec = recorder else {
@@ -392,20 +904,26 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
 
         let gatewayUrl = authStore.gatewayUrl
         let currentConvId = conversationId
-        let continueLive = (settings.mode == .live)
-        let shouldSpeak = settings.autoSpeak
         let selectedVoice = settings.voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
-        let playbackRate = settings.playbackSpeed
+        let shouldSpeak = settings.autoSpeak
+        let rate = settings.playbackSpeed
+        let continueLive = settings.mode == .live
 
         phase = .transcribing
-        playHaptic(.directionUp)
+        lastReplyText = ""
+        currentGuideText = ""
+        activityItems = []
+        spokenGuideTexts.removeAll()
+        livePhaseLabel = isRu ? "Распознаю…" : "Understanding…"
 
         activeTask = Task { [weak self] in
             guard let self else { return }
             do {
-                guard let freshToken = await self.authStore.ensureFreshAccessToken(force: false),
-                      !freshToken.isEmpty else {
-                    throw WatchGatewayError.missingToken
+                guard let initialToken = await self.authStore.ensureFreshAccessToken(force: false),
+                      !initialToken.isEmpty else {
+                    self.phase = .error(self.isRu ? "Нужен вход" : "Sign in required")
+                    self.playHaptic(.failure)
+                    return
                 }
                 let refreshCallback: @Sendable () async -> String? = { [weak self] in
                     guard let self else { return nil }
@@ -416,13 +934,13 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                     audioData: audioData,
                     filename: "watch.m4a",
                     mimeType: "audio/mp4",
-                    token: freshToken,
+                    token: initialToken,
                     gatewayUrl: gatewayUrl,
                     onRefreshToken: refreshCallback
                 )
                 try Task.checkCancellation()
 
-                guard !transcript.isEmpty else {
+                if transcript.isEmpty {
                     if continueLive && !self.isStoppedManually {
                         self.startListening()
                     } else {
@@ -432,38 +950,46 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 }
 
                 self.lastUserText = transcript
-                self.lastReplyText = ""
                 self.phase = .thinking
-
-                let latestToken = await self.authStore.ensureFreshAccessToken(force: false) ?? freshToken
+                self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("thinking", isRu: self.isRu)
 
                 var accumulator = WatchSentenceAccumulator()
                 var activeTurnId: String? = nil
-
+                var mainAnswerStarted = false
                 if shouldSpeak {
-                    self.speaker.beginTurn(rate: playbackRate)
+                    self.speaker.beginTurn(rate: rate)
+                    self.speaker.warmUpPlaybackSession()
+                    self.lastTtsError = nil
                 }
 
                 let enqueueSentence: (String) -> Void = { [weak self] sentence in
                     guard let self, shouldSpeak, !self.isStoppedManually else { return }
                     let turnIdSnapshot = activeTurnId
-                    self.speaker.enqueue(text: sentence) { [gateway = self.gateway] chunkText in
-                        guard let ttsToken = await self.authStore.ensureFreshAccessToken(force: false) else {
+                    self.speaker.enqueue(text: sentence) { [weak self, gateway = self.gateway] chunkText in
+                        guard let self, let ttsToken = await self.authStore.ensureFreshAccessToken(force: false) else {
                             return nil
                         }
-                        return try? await gateway.speakText(
-                            text: chunkText,
-                            token: ttsToken,
-                            gatewayUrl: gatewayUrl,
-                            voice: selectedVoice.isEmpty ? nil : selectedVoice,
-                            mode: "live",
-                            stream: true,
-                            turnId: turnIdSnapshot,
-                            onRefreshToken: refreshCallback
-                        )
+                        do {
+                            return try await gateway.speakText(
+                                text: chunkText,
+                                token: ttsToken,
+                                gatewayUrl: gatewayUrl,
+                                voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                                mode: "live",
+                                stream: true,
+                                turnId: turnIdSnapshot,
+                                onRefreshToken: refreshCallback
+                            )
+                        } catch {
+                            await MainActor.run { [weak self] in
+                                self?.lastTtsError = error.localizedDescription
+                            }
+                            return nil
+                        }
                     }
                 }
 
+                let latestToken = await self.authStore.ensureFreshAccessToken(force: false) ?? initialToken
                 let reply = try await self.gateway.sendAndStreamReply(
                     text: transcript,
                     conversationId: currentConvId,
@@ -485,9 +1011,29 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                             self.lastReplyText = partial
                             if shouldSpeak {
                                 let readySentences = accumulator.consume(fullText: partial, isFinal: false)
-                                for sentence in readySentences {
-                                    enqueueSentence(sentence)
+                                if !readySentences.isEmpty {
+                                    if !mainAnswerStarted {
+                                        mainAnswerStarted = true
+                                        self.speaker.stopQueuedSpeechForTakeover()
+                                    }
+                                    for sentence in readySentences {
+                                        enqueueSentence(sentence)
+                                    }
                                 }
+                            }
+                        }
+                    },
+                    onActivityEvent: { [weak self] actEvt in
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.isStoppedManually else { return }
+                            self.applyActivityEvent(actEvt)
+                            // In HTTP/SSE fallback (WS not active), speak early `say` or Guide beats live before main reply begins
+                            if shouldSpeak && !mainAnswerStarted,
+                               let spokenBeat = actEvt.sayText ?? actEvt.guideText,
+                               !spokenBeat.isEmpty,
+                               !self.spokenGuideTexts.contains(spokenBeat) {
+                                self.spokenGuideTexts.insert(spokenBeat)
+                                enqueueSentence(spokenBeat)
                             }
                         }
                     }
@@ -502,26 +1048,28 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 }
                 self.lastReplyText = reply.text
                 self.turnCount += 1
+                self.livePhaseLabel = ""
 
                 if shouldSpeak {
                     let tailSentences = accumulator.consume(fullText: reply.text, isFinal: true)
+                    if !tailSentences.isEmpty && !mainAnswerStarted {
+                        mainAnswerStarted = true
+                        self.speaker.stopQueuedSpeechForTakeover()
+                    }
                     for sentence in tailSentences {
                         enqueueSentence(sentence)
                     }
                     self.speaker.markInputComplete()
                 } else {
-                    self.playHaptic(.success)
-                    if continueLive && !self.isStoppedManually {
-                        self.startListening()
-                    } else {
-                        self.phase = .idle
-                    }
+                    self.finishTurnWithoutSpeech()
                 }
             } catch is CancellationError {
                 self.speaker.interrupt()
+                self.endKeepAliveSession()
                 self.phase = .idle
             } catch {
                 self.speaker.interrupt()
+                self.endKeepAliveSession()
                 self.phase = .error(error.localizedDescription)
                 self.playHaptic(.failure)
             }

@@ -28,6 +28,67 @@ pub struct ConversationSummary {
     pub message_count: Option<u64>,
     pub unread: Option<bool>,
     pub preview: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChatProject {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub member_count: Option<u64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChatProjectsListResponse {
+    pub ok: bool,
+    pub status: u16,
+    pub unsupported: bool,
+    pub projects: Vec<ChatProject>,
+    pub version: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChatProjectMutationResponse {
+    pub ok: bool,
+    pub status: u16,
+    pub unsupported: bool,
+    pub project: Option<ChatProject>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ChatProjectDeleteResponse {
+    pub ok: bool,
+    pub status: u16,
+    pub unsupported: bool,
+    pub deleted_id: Option<String>,
+    pub unassigned_conversations: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -48,6 +109,8 @@ pub struct ConversationMessage {
     pub created_at: Option<String>,
     pub surface: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<Vec<String>>,
     pub metadata: Option<Value>,
 }
 
@@ -176,6 +239,9 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
         .and_then(|x| x.as_u64());
     let unread = v.get("unread").and_then(|x| x.as_bool());
     let preview = first_non_empty_str(v, &["preview", "last_message_preview", "last_message", "snippet"]);
+    let pinned = v.get("pinned").and_then(|x| x.as_bool());
+    let archived = v.get("archived").and_then(|x| x.as_bool());
+    let project_id = first_non_empty_str(v, &["project_id"]);
 
     Some(ConversationSummary {
         id,
@@ -189,6 +255,38 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
         message_count,
         unread,
         preview,
+        pinned,
+        archived,
+        project_id,
+    })
+}
+
+fn parse_chat_project(v: &Value) -> Option<ChatProject> {
+    let id = first_non_empty_str(v, &["id", "project_id"])?;
+    let name = first_non_empty_str(v, &["name", "title"])?;
+    let description = first_non_empty_str(v, &["description"]);
+    let icon = first_non_empty_str(v, &["icon"]);
+    let color = first_non_empty_str(v, &["color"]);
+    let archived = v.get("archived").and_then(|x| x.as_bool()).unwrap_or(false);
+    let owner_id = first_non_empty_str(v, &["owner_id"]);
+    let role = first_non_empty_str(v, &["role"]);
+    let shared = v.get("shared").and_then(|x| x.as_bool()).unwrap_or(false);
+    let member_count = v.get("member_count").and_then(|x| x.as_u64());
+    let created_at = first_non_empty_str(v, &["created_at"]);
+    let updated_at = first_non_empty_str(v, &["updated_at"]);
+    Some(ChatProject {
+        id,
+        name,
+        description,
+        icon,
+        color,
+        archived,
+        owner_id,
+        role,
+        shared,
+        member_count,
+        created_at,
+        updated_at,
     })
 }
 
@@ -379,6 +477,36 @@ pub async fn get_conversation_messages(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let guide = m
+                .get("guide")
+                .or_else(|| m.get("metadata").and_then(|meta| meta.get("guide")))
+                .and_then(|v| {
+                    if let Some(arr) = v.as_array() {
+                        let lines: Vec<String> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                item.as_str()
+                                    .or_else(|| item.get("text").and_then(|t| t.as_str()))
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            })
+                            .collect();
+                        if lines.is_empty() {
+                            None
+                        } else {
+                            Some(lines)
+                        }
+                    } else if let Some(s) = v.as_str() {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(vec![trimmed.to_string()])
+                        }
+                    } else {
+                        None
+                    }
+                });
             ConversationMessage {
                 id,
                 role,
@@ -394,6 +522,7 @@ pub async fn get_conversation_messages(
                     .or_else(|| m.get("model_tier"))
                     .and_then(|v| v.as_str())
                     .map(String::from),
+                guide,
                 metadata: m.get("metadata").cloned(),
             }
         })
@@ -457,14 +586,22 @@ pub fn build_desktop_create_conversation_payload(title: &str) -> Value {
 pub async fn create_conversation_with_status(
     title: String,
     _room_id: Option<String>,
+    project_id: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<(u16, ConversationSummary), String> {
     let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
     let client = build_http_client()?;
     let url = format!("{}/v1/conversations", gw);
-    // Strict gateway contract: POST /v1/conversations accepts ONLY {title, primary_surface}.
-    // Any extra field (including surface or room_id) is rejected with HTTP 422.
-    let body = build_desktop_create_conversation_payload(&title);
+    let mut body = build_desktop_create_conversation_payload(&title);
+    if let Some(pid) = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("project_id".to_string(), Value::String(pid.to_string()));
+        }
+    }
 
     let resp = client
         .post(&url)
@@ -500,9 +637,11 @@ pub async fn create_conversation_with_status(
 pub async fn create_conversation(
     title: String,
     room_id: Option<String>,
+    project_id: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<ConversationSummary, String> {
-    let (_status, conv) = create_conversation_with_status(title, room_id, gateway_url).await?;
+    let (_status, conv) =
+        create_conversation_with_status(title, room_id, project_id, gateway_url).await?;
     Ok(conv)
 }
 
@@ -1396,20 +1535,404 @@ pub async fn rename_conversation(
     title: String,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
+    update_conversation(
+        conversation_id,
+        Some(title),
+        None,
+        None,
+        None,
+        None,
+        gateway_url,
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_conversation(
+    conversation_id: String,
+    title: Option<String>,
+    pinned: Option<bool>,
+    archived: Option<bool>,
+    project_id: Option<String>,
+    clear_project: Option<bool>,
+    gateway_url: Option<String>,
+) -> Result<Value, String> {
+    validate_safe_id(&conversation_id, "conversation_id")?;
+    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
     let client = build_http_client()?;
     let url = format!("{}/v1/conversations/{}", gw, conversation_id);
-    let resp = client
+    // Gateway contract: PATCH /v1/conversations/{id} accepts {title, pinned, archived, project_id}.
+    let mut payload = serde_json::Map::new();
+    if let Some(t) = title {
+        payload.insert("title".to_string(), Value::String(t));
+    }
+    if let Some(p) = pinned {
+        payload.insert("pinned".to_string(), Value::Bool(p));
+    }
+    if let Some(a) = archived {
+        payload.insert("archived".to_string(), Value::Bool(a));
+    }
+    if clear_project == Some(true) {
+        payload.insert("project_id".to_string(), Value::Null);
+    } else if let Some(pid) = project_id {
+        let trimmed = pid.trim();
+        if trimmed.is_empty() {
+            payload.insert("project_id".to_string(), Value::Null);
+        } else {
+            payload.insert("project_id".to_string(), Value::String(trimmed.to_string()));
+        }
+    }
+    let body = Value::Object(payload);
+
+    let mut resp = client
         .patch(&url)
-        .bearer_auth(&token)
-        .json(&json!({ "title": title }))
+        .bearer_auth(&active_token)
+        .header("Accept", "application/json")
+        .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Failed to rename conversation: {}", e))?;
+        .map_err(|e| format!("Failed to update conversation: {}", e))?;
+    if resp.status().as_u16() == 401 {
+        if let Some(fresh) = force_refresh_token(&gw).await {
+            active_token = fresh;
+            resp = client
+                .patch(&url)
+                .bearer_auth(&active_token)
+                .header("Accept", "application/json")
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to update conversation: {}", e))?;
+        }
+    }
     if !resp.status().is_success() {
-        return Err(format!("Gateway HTTP {} renaming conversation", resp.status()));
+        return Err(format!(
+            "Gateway HTTP {} updating conversation",
+            resp.status()
+        ));
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+fn is_projects_unsupported_status(status: u16) -> bool {
+    matches!(status, 404 | 405 | 501)
+}
+
+fn extract_chat_project_error_detail(payload: &Value, status: u16) -> String {
+    first_non_empty_str(payload, &["detail", "error", "message"])
+        .unwrap_or_else(|| format!("HTTP {}", status))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn list_chat_projects(
+    include_archived: Option<bool>,
+    gateway_url: Option<String>,
+) -> Result<ChatProjectsListResponse, String> {
+    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
+    let client = build_http_client()?;
+    let include = include_archived.unwrap_or(false);
+    let url = if include {
+        format!("{}/v1/chat/projects?include_archived=true", gw)
+    } else {
+        format!("{}/v1/chat/projects", gw)
+    };
+
+    let mut resp = client
+        .get(&url)
+        .bearer_auth(&active_token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to list chat projects: {}", e))?;
+    if resp.status().as_u16() == 401 {
+        if let Some(fresh) = force_refresh_token(&gw).await {
+            active_token = fresh;
+            resp = client
+                .get(&url)
+                .bearer_auth(&active_token)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("Failed to list chat projects: {}", e))?;
+        }
+    }
+
+    let status = resp.status().as_u16();
+    let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if is_projects_unsupported_status(status) {
+        return Ok(ChatProjectsListResponse {
+            ok: false,
+            status,
+            unsupported: true,
+            projects: Vec::new(),
+            version: 0,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Ok(ChatProjectsListResponse {
+            ok: false,
+            status,
+            unsupported: false,
+            projects: Vec::new(),
+            version: 0,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+
+    let arr = payload
+        .get("projects")
+        .and_then(|v| v.as_array())
+        .or_else(|| payload.get("items").and_then(|v| v.as_array()))
+        .or_else(|| payload.as_array());
+    let projects: Vec<ChatProject> = arr
+        .map(|items| items.iter().filter_map(parse_chat_project).collect())
+        .unwrap_or_default();
+    let version = payload.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+
+    Ok(ChatProjectsListResponse {
+        ok: true,
+        status,
+        unsupported: false,
+        projects,
+        version,
+        error: None,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn create_chat_project(
+    name: String,
+    description: Option<String>,
+    icon: Option<String>,
+    color: Option<String>,
+    gateway_url: Option<String>,
+) -> Result<ChatProjectMutationResponse, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Project name must not be empty".to_string());
+    }
+    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
+    let client = build_http_client()?;
+    let url = format!("{}/v1/chat/projects", gw);
+
+    let mut body = serde_json::Map::new();
+    body.insert("name".to_string(), Value::String(trimmed.to_string()));
+    if let Some(d) = description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("description".to_string(), Value::String(d.to_string()));
+    }
+    if let Some(i) = icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("icon".to_string(), Value::String(i.to_string()));
+    }
+    if let Some(c) = color.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("color".to_string(), Value::String(c.to_string()));
+    }
+    let body_val = Value::Object(body);
+
+    let mut resp = client
+        .post(&url)
+        .bearer_auth(&active_token)
+        .header("Accept", "application/json")
+        .json(&body_val)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to create chat project: {}", e))?;
+    if resp.status().as_u16() == 401 {
+        if let Some(fresh) = force_refresh_token(&gw).await {
+            active_token = fresh;
+            resp = client
+                .post(&url)
+                .bearer_auth(&active_token)
+                .header("Accept", "application/json")
+                .json(&body_val)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to create chat project: {}", e))?;
+        }
+    }
+
+    let status = resp.status().as_u16();
+    let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if is_projects_unsupported_status(status) {
+        return Ok(ChatProjectMutationResponse {
+            ok: false,
+            status,
+            unsupported: true,
+            project: None,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Ok(ChatProjectMutationResponse {
+            ok: false,
+            status,
+            unsupported: false,
+            project: None,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+
+    let project_val = payload.get("project").unwrap_or(&payload);
+    let project = parse_chat_project(project_val);
+    Ok(ChatProjectMutationResponse {
+        ok: project.is_some(),
+        status,
+        unsupported: false,
+        project,
+        error: None,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn update_chat_project(
+    project_id: String,
+    name: Option<String>,
+    description: Option<String>,
+    icon: Option<String>,
+    color: Option<String>,
+    archived: Option<bool>,
+    gateway_url: Option<String>,
+) -> Result<ChatProjectMutationResponse, String> {
+    validate_safe_id(&project_id, "project_id")?;
+    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
+    let client = build_http_client()?;
+    let url = format!("{}/v1/chat/projects/{}", gw, project_id);
+
+    let mut body = serde_json::Map::new();
+    if let Some(n) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("name".to_string(), Value::String(n.to_string()));
+    }
+    if let Some(d) = description {
+        body.insert("description".to_string(), Value::String(d));
+    }
+    if let Some(i) = icon {
+        body.insert("icon".to_string(), Value::String(i));
+    }
+    if let Some(c) = color {
+        body.insert("color".to_string(), Value::String(c));
+    }
+    if let Some(a) = archived {
+        body.insert("archived".to_string(), Value::Bool(a));
+    }
+    let body_val = Value::Object(body);
+
+    let mut resp = client
+        .patch(&url)
+        .bearer_auth(&active_token)
+        .header("Accept", "application/json")
+        .json(&body_val)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to update chat project: {}", e))?;
+    if resp.status().as_u16() == 401 {
+        if let Some(fresh) = force_refresh_token(&gw).await {
+            active_token = fresh;
+            resp = client
+                .patch(&url)
+                .bearer_auth(&active_token)
+                .header("Accept", "application/json")
+                .json(&body_val)
+                .send()
+                .await
+                .map_err(|e| format!("Failed to update chat project: {}", e))?;
+        }
+    }
+
+    let status = resp.status().as_u16();
+    let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if is_projects_unsupported_status(status) {
+        return Ok(ChatProjectMutationResponse {
+            ok: false,
+            status,
+            unsupported: true,
+            project: None,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Ok(ChatProjectMutationResponse {
+            ok: false,
+            status,
+            unsupported: false,
+            project: None,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+
+    let project_val = payload.get("project").unwrap_or(&payload);
+    let project = parse_chat_project(project_val);
+    Ok(ChatProjectMutationResponse {
+        ok: project.is_some(),
+        status,
+        unsupported: false,
+        project,
+        error: None,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn delete_chat_project(
+    project_id: String,
+    gateway_url: Option<String>,
+) -> Result<ChatProjectDeleteResponse, String> {
+    validate_safe_id(&project_id, "project_id")?;
+    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
+    let client = build_http_client()?;
+    let url = format!("{}/v1/chat/projects/{}", gw, project_id);
+
+    let mut resp = client
+        .delete(&url)
+        .bearer_auth(&active_token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to delete chat project: {}", e))?;
+    if resp.status().as_u16() == 401 {
+        if let Some(fresh) = force_refresh_token(&gw).await {
+            active_token = fresh;
+            resp = client
+                .delete(&url)
+                .bearer_auth(&active_token)
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("Failed to delete chat project: {}", e))?;
+        }
+    }
+
+    let status = resp.status().as_u16();
+    let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if is_projects_unsupported_status(status) {
+        return Ok(ChatProjectDeleteResponse {
+            ok: false,
+            status,
+            unsupported: true,
+            deleted_id: None,
+            unassigned_conversations: None,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+    if !(200..300).contains(&status) {
+        return Ok(ChatProjectDeleteResponse {
+            ok: false,
+            status,
+            unsupported: false,
+            deleted_id: None,
+            unassigned_conversations: None,
+            error: Some(extract_chat_project_error_detail(&payload, status)),
+        });
+    }
+
+    Ok(ChatProjectDeleteResponse {
+        ok: true,
+        status,
+        unsupported: false,
+        deleted_id: first_non_empty_str(&payload, &["deleted_id"]).or(Some(project_id)),
+        unassigned_conversations: payload
+            .get("unassigned_conversations")
+            .and_then(|v| v.as_u64()),
+        error: None,
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1626,11 +2149,12 @@ pub async fn voice_transcribe_audio(
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
-static SPEAK_LIVE_404_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static SPEAK_LIVE_FALLBACK_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 const SPEAK_LIVE_404_TTL: Duration = Duration::from_secs(60);
+const SPEAK_LIVE_5XX_TTL: Duration = Duration::from_secs(20);
 
 fn is_speak_live_temporarily_disabled() -> bool {
-    let lock = SPEAK_LIVE_404_UNTIL.get_or_init(|| Mutex::new(None));
+    let lock = SPEAK_LIVE_FALLBACK_UNTIL.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         if let Some(until) = *guard {
             if Instant::now() < until {
@@ -1642,10 +2166,10 @@ fn is_speak_live_temporarily_disabled() -> bool {
     false
 }
 
-fn mark_speak_live_temporarily_disabled() {
-    let lock = SPEAK_LIVE_404_UNTIL.get_or_init(|| Mutex::new(None));
+fn mark_speak_live_temporarily_disabled(ttl: Duration) {
+    let lock = SPEAK_LIVE_FALLBACK_UNTIL.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some(Instant::now() + SPEAK_LIVE_404_TTL);
+        *guard = Some(Instant::now() + ttl);
     }
 }
 
@@ -1678,14 +2202,16 @@ pub async fn voice_speak(
         .map(str::trim)
         .filter(|m| matches!(*m, "live" | "standard"));
     let (raw_primary_url, raw_fallback_url) = resolve_voice_speak_urls(&gw, normalized_mode);
-    let (primary_url, fallback_url) = if raw_fallback_url.is_some() && is_speak_live_temporarily_disabled() {
+    let using_preemptive_fallback =
+        raw_fallback_url.is_some() && is_speak_live_temporarily_disabled();
+    let (primary_url, fallback_url) = if using_preemptive_fallback {
         (raw_fallback_url.unwrap(), None)
     } else {
         (raw_primary_url, raw_fallback_url)
     };
-    let mut body = serde_json::Map::new();
+    let mut standard_body = serde_json::Map::new();
     if let Some(mid) = message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        body.insert("message_id".to_string(), Value::String(mid.to_string()));
+        standard_body.insert("message_id".to_string(), Value::String(mid.to_string()));
     }
     if let Some(t) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let clamped: String = if normalized_mode == Some("live") {
@@ -1693,33 +2219,40 @@ pub async fn voice_speak(
         } else {
             t.to_string()
         };
-        body.insert("text".to_string(), Value::String(clamped));
+        standard_body.insert("text".to_string(), Value::String(clamped));
     }
-    if !body.contains_key("text") && !body.contains_key("message_id") {
+    if !standard_body.contains_key("text") && !standard_body.contains_key("message_id") {
         return Err("Nothing to speak: text or message_id is required".to_string());
     }
     if let Some(v) = voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let safe_voice: String = v.chars().take(40).collect();
-        body.insert("voice".to_string(), Value::String(safe_voice));
+        standard_body.insert("voice".to_string(), Value::String(safe_voice));
     }
+    let standard_payload_val = Value::Object(standard_body.clone());
+
+    let mut live_body = standard_body;
     if let Some(m) = normalized_mode {
-        body.insert("mode".to_string(), Value::String(m.to_string()));
+        live_body.insert("mode".to_string(), Value::String(m.to_string()));
     }
     if let Some(st) = stream {
-        body.insert("stream".to_string(), Value::Bool(st));
+        live_body.insert("stream".to_string(), Value::Bool(st));
     }
     if let Some(tid) = turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let safe_tid: String = tid.chars().take(128).collect();
-        body.insert("turn_id".to_string(), Value::String(safe_tid));
+        live_body.insert("turn_id".to_string(), Value::String(safe_tid));
     }
-    let payload_val = Value::Object(body);
+    let primary_payload_val = if using_preemptive_fallback {
+        standard_payload_val.clone()
+    } else {
+        Value::Object(live_body)
+    };
 
     let mut active_url = primary_url;
     let mut resp = client
         .post(&active_url)
         .bearer_auth(&active_token)
         .header("X-Imperal-Surface", runtime_chat_surface())
-        .json(&payload_val)
+        .json(&primary_payload_val)
         .send()
         .await
         .map_err(|e| format!("Voice speak request failed: {}", e))?;
@@ -1730,22 +2263,29 @@ pub async fn voice_speak(
                 .post(&active_url)
                 .bearer_auth(&active_token)
                 .header("X-Imperal-Surface", runtime_chat_surface())
-                .json(&payload_val)
+                .json(&primary_payload_val)
                 .send()
                 .await
                 .map_err(|e| format!("Voice speak request failed: {}", e))?;
         }
     }
-    // Silent fallback for older gateway before Stage 1 /v1/voice/speak/live rollout
-    if matches!(resp.status().as_u16(), 404 | 405) {
+    // Resilient fallback to standard /v1/voice/speak (WITHOUT mode=live/turn_id, so gateway does
+    // not re-enter _speak_live) on 404/405 or transient 5xx (e.g. live Redis ACL error).
+    let primary_status = resp.status().as_u16();
+    if matches!(primary_status, 404 | 405 | 500..=599) {
         if let Some(fb_url) = fallback_url {
-            mark_speak_live_temporarily_disabled();
+            let ttl = if matches!(primary_status, 404 | 405) {
+                SPEAK_LIVE_404_TTL
+            } else {
+                SPEAK_LIVE_5XX_TTL
+            };
+            mark_speak_live_temporarily_disabled(ttl);
             active_url = fb_url;
             resp = client
                 .post(&active_url)
                 .bearer_auth(&active_token)
                 .header("X-Imperal-Surface", runtime_chat_surface())
-                .json(&payload_val)
+                .json(&standard_payload_val)
                 .send()
                 .await
                 .map_err(|e| format!("Voice speak fallback request failed: {}", e))?;
@@ -1756,7 +2296,7 @@ pub async fn voice_speak(
                         .post(&active_url)
                         .bearer_auth(&active_token)
                         .header("X-Imperal-Surface", runtime_chat_surface())
-                        .json(&payload_val)
+                        .json(&standard_payload_val)
                         .send()
                         .await
                         .map_err(|e| format!("Voice speak fallback request failed: {}", e))?;
@@ -1781,6 +2321,54 @@ pub async fn voice_speak(
         "content_type": ct,
         "bytes": audio_bytes.len()
     }))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn voice_live_ticket(gateway_url: Option<String>) -> Result<Value, String> {
+    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
+    let client = build_voice_http_client()?;
+    let url = format!("{}/v1/voice/live/ticket", gw.trim_end_matches('/'));
+    let mut resp = client
+        .post(&url)
+        .bearer_auth(&active_token)
+        .header("Accept", "application/json")
+        .header("X-Imperal-Surface", runtime_chat_surface())
+        .send()
+        .await
+        .map_err(|e| format!("Voice live ticket request failed: {}", e))?;
+
+    if resp.status().as_u16() == 401 {
+        if let Some(fresh) = force_refresh_token(&gw).await {
+            active_token = fresh;
+            resp = client
+                .post(&url)
+                .bearer_auth(&active_token)
+                .header("Accept", "application/json")
+                .header("X-Imperal-Surface", runtime_chat_surface())
+                .send()
+                .await
+                .map_err(|e| format!("Voice live ticket request failed: {}", e))?;
+        }
+    }
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Gateway HTTP {} on {}: {}",
+            status, url, body
+        ));
+    }
+
+    let mut payload: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid voice live ticket JSON: {}", e))?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.entry("gateway_url".to_string())
+            .or_insert_with(|| Value::String(gw.clone()));
+    }
+    Ok(payload)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2766,6 +3354,9 @@ mod tests {
                 message_count: Some(12),
                 unread: Some(false),
                 preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
             },
             ConversationSummary {
                 id: "c2".into(),
@@ -2779,6 +3370,9 @@ mod tests {
                 message_count: Some(4),
                 unread: Some(true),
                 preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
             },
             ConversationSummary {
                 id: "c3".into(),
@@ -2792,6 +3386,9 @@ mod tests {
                 message_count: Some(2),
                 unread: Some(false),
                 preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
             },
             ConversationSummary {
                 id: "c4".into(),
@@ -2805,6 +3402,9 @@ mod tests {
                 message_count: Some(3),
                 unread: Some(false),
                 preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
             },
             ConversationSummary {
                 id: "c5".into(),
@@ -2818,6 +3418,9 @@ mod tests {
                 message_count: Some(1),
                 unread: Some(false),
                 preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
             },
         ];
         let rooms = group_conversations_into_rooms(convs);
@@ -2933,6 +3536,7 @@ mod tests {
             "Desktop Surface Live Check".to_string(),
             None,
             None,
+            None,
         )
         .await
         .expect("POST /v1/conversations failed");
@@ -3041,6 +3645,7 @@ mod tests {
         // (2b) Send a second turn in a fresh desktop conversation and poll /live with string cursor
         let live_conv = create_conversation(
             "Desktop Gateway /live Cursor Check".to_string(),
+            None,
             None,
             None,
         )
@@ -3455,6 +4060,7 @@ mod tests {
 
         let conv = create_conversation(
             "Desktop #7 File Upload Smoke Check".to_string(),
+            None,
             None,
             None,
         )

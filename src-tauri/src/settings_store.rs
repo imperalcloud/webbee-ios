@@ -97,7 +97,7 @@ impl Default for DesktopSettings {
             editor_word_wrap: false,
             editor_show_hidden: false,
             notifications_desktop: true,
-            notifications_sound: false,
+            notifications_sound: true,
             coding_remote_sync: true,
             compact_sidebar: true,
             onboarding_completed: false,

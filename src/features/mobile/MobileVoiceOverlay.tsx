@@ -1,8 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Radio, Square, Volume2, X } from 'lucide-react';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
-import { invokeCommand, isTauriEnvironment } from '../../lib/bridge';
+import { invokeCommand, isTauriEnvironment, listenEvent, type UnlistenFn } from '../../lib/bridge';
 import { api } from '../../lib/api';
+import {
+  applyParsedTurnEvent,
+  formatTurnPhaseLabel,
+  parseTurnStreamEvent,
+  type ActivityGroupEntry,
+} from '../../lib/turnActivity';
+import { GuideMessageBubble, TurnActivityBlock } from '../conversations/TurnActivityBlock';
 import {
   FullDuplexLiveMic,
   MobileVoiceRecorder,
@@ -26,9 +33,11 @@ import {
   type LiveVoiceTurnSignal,
   type SynthesizedAudioChunk,
 } from './liveVoicePipeline';
+import { LiveVoiceWsClient, type VoiceLiveTicketInfo } from './liveVoiceWs';
 
 export type MobileVoicePhase =
   | 'idle'
+  | 'connecting'
   | 'listening'
   | 'transcribing'
   | 'thinking'
@@ -48,6 +57,9 @@ export interface MobileVoiceOverlayProps {
   onSendVoiceMessage: (transcript: string, hooks?: LiveVoiceTurnHooks) => Promise<string>;
   /** Preferred voice name/id from user settings (optional). */
   voiceId?: string;
+  /** Active conversation id synced with full-duplex WS `/v1/voice/live`. */
+  conversationId?: string | null;
+  onConversationIdChange?: (conversationId: string) => void;
 }
 
 const COPY: Record<
@@ -58,6 +70,7 @@ const COPY: Record<
     pushMode: string;
     speedAria: string;
     idle: string;
+    connecting: string;
     listeningLive: string;
     listeningPush: string;
     transcribing: string;
@@ -68,9 +81,12 @@ const COPY: Record<
     tapToSpeak: string;
     endCall: string;
     you: string;
+    youLive: string;
+    guide: string;
     webbee: string;
     noSpeech: string;
     close: string;
+    wsBadge: string;
   }
 > = {
   en: {
@@ -79,6 +95,7 @@ const COPY: Record<
     pushMode: 'Tap',
     speedAria: 'Voice playback speed',
     idle: 'Tap to speak with Webbee',
+    connecting: 'Connecting to Webbee…',
     listeningLive: 'Listening… speak naturally',
     listeningPush: 'Listening… tap to send',
     transcribing: 'Recognizing speech…',
@@ -89,9 +106,12 @@ const COPY: Record<
     tapToSpeak: 'Tap orb to speak',
     endCall: 'End',
     you: 'You',
+    youLive: 'You · live',
+    guide: 'Guide',
     webbee: 'Webbee',
     noSpeech: 'Could not hear speech. Try again.',
     close: 'Close',
+    wsBadge: 'HD Live',
   },
   ru: {
     title: 'Живой разговор',
@@ -99,6 +119,7 @@ const COPY: Record<
     pushMode: 'Нажатие',
     speedAria: 'Скорость речи',
     idle: 'Нажмите, чтобы поговорить с Webbee',
+    connecting: 'Подключаюсь к серверу…',
     listeningLive: 'Слушаю… говорите естественно',
     listeningPush: 'Слушаю… нажмите, чтобы отправить',
     transcribing: 'Распознаю речь…',
@@ -109,9 +130,12 @@ const COPY: Record<
     tapToSpeak: 'Нажмите, чтобы говорить',
     endCall: 'Завершить',
     you: 'Вы',
+    youLive: 'Вы · в реальном времени',
+    guide: 'Гид',
     webbee: 'Webbee',
     noSpeech: 'Речь не распознана. Попробуйте снова.',
     close: 'Закрыть',
+    wsBadge: 'Live WS',
   },
 };
 
@@ -132,20 +156,35 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
   locale = 'en',
   onSendVoiceMessage,
   voiceId,
+  conversationId,
+  onConversationIdChange,
 }) => {
   const c = COPY[locale] ?? COPY.en;
+  const isRu = locale === 'ru';
   const [mode, setMode] = useState<MobileVoiceMode>('live');
   const [phase, setPhase] = useState<MobileVoicePhase>('idle');
   const [speed, setSpeed] = useState<VoicePlaybackSpeed>(() => loadSavedVoiceSpeed());
   const [level, setLevel] = useState(0);
   const [bands, setBands] = useState<number[]>(() => new Array(12).fill(0.08));
+  const [livePartialUserText, setLivePartialUserText] = useState('');
   const [lastUserText, setLastUserText] = useState('');
   const [lastReplyText, setLastReplyText] = useState('');
+  const [liveGuideText, setLiveGuideText] = useState('');
+  const [liveTurnPhase, setLiveTurnPhase] = useState<string | null>(null);
+  const [liveActivities, setLiveActivities] = useState<ActivityGroupEntry[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const recorderRef = useRef<MobileVoiceRecorder | null>(null);
   const fullDuplexMicRef = useRef<FullDuplexLiveMic | null>(null);
+  const wsClientRef = useRef<LiveVoiceWsClient | null>(null);
+  const wsAudioQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const wsTurnSeqRef = useRef<number>(0);
+  const wsTurnTtsStartedRef = useRef<boolean>(false);
+  const sseCleanupRef = useRef<(() => void) | null>(null);
+  const spokenGuidesRef = useRef<Set<string>>(new Set());
   const speakerRef = useRef<StreamingVoiceSpeaker | null>(null);
+  const guideSpeakerRef = useRef<StreamingVoiceSpeaker | null>(null);
   const turnSignalRef = useRef<LiveVoiceTurnSignal | null>(null);
   const turnIdRef = useRef<string | null>(null);
   const turnEpochRef = useRef(0);
@@ -155,11 +194,15 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
   const speedRef = useRef<VoicePlaybackSpeed>(speed);
   const openRef = useRef(open);
   const modeRef = useRef<MobileVoiceMode>(mode);
+  const conversationIdRef = useRef<string | null>(conversationId ?? null);
+  const onConversationIdChangeRef = useRef(onConversationIdChange);
   const processingRef = useRef(false);
 
   openRef.current = open;
   modeRef.current = mode;
   speedRef.current = speed;
+  conversationIdRef.current = conversationId ?? null;
+  onConversationIdChangeRef.current = onConversationIdChange;
 
   useEffect(() => {
     mobileAudioPlayer.setPlaybackRate(speed);
@@ -172,6 +215,18 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     }
   }, []);
 
+  const stopParallelSse = useCallback(() => {
+    const cleanup = sseCleanupRef.current;
+    sseCleanupRef.current = null;
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }, []);
+
   const endLiveActivity = useCallback(() => {
     if (!isTauriEnvironment()) return;
     void invokeCommand('end_live_activity').catch(() => {});
@@ -180,44 +235,63 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
   const stopAll = useCallback(() => {
     turnEpochRef.current += 1;
     clearResumeTimer();
+    stopParallelSse();
     processingRef.current = false;
+    wsTurnTtsStartedRef.current = false;
+    spokenGuidesRef.current.clear();
     if (turnSignalRef.current) {
       turnSignalRef.current.aborted = true;
       turnSignalRef.current = null;
     }
+    wsClientRef.current?.close();
+    wsClientRef.current = null;
+    setWsConnected(false);
     fullDuplexMicRef.current?.stop();
     fullDuplexMicRef.current = null;
     recorderRef.current?.cancel();
     recorderRef.current = null;
+    guideSpeakerRef.current?.interrupt();
+    guideSpeakerRef.current = null;
     speakerRef.current?.interrupt();
     speakerRef.current = null;
     mobileAudioPlayer.stop();
+    mobileAudioPlayer.endNativeVoiceSession();
     setLevel(0);
     setBands(new Array(12).fill(0.08));
+    setLivePartialUserText('');
+    setLiveTurnPhase(null);
     setPhase('idle');
     endLiveActivity();
-  }, [clearResumeTimer, endLiveActivity]);
+  }, [clearResumeTimer, endLiveActivity, stopParallelSse]);
 
-  // Sync Live Conversation state to iOS Dynamic Island (ActivityKit) via native Tauri bridge
+  // Sync Live Conversation state (including Guide commentary & action phase) to iOS Dynamic Island
   useEffect(() => {
     if (!open || !isTauriEnvironment()) return;
+    const activePhaseSubtitle =
+      phase === 'thinking' && liveTurnPhase
+        ? formatTurnPhaseLabel(liveTurnPhase, isRu)
+        : undefined;
     const subtitleMap: Record<MobileVoicePhase, string> = {
       idle: c.idle,
+      connecting: c.connecting,
       listening: mode === 'live' ? c.listeningLive : c.listeningPush,
       transcribing: c.transcribing,
-      thinking: c.thinking,
+      thinking: activePhaseSubtitle || c.thinking,
       speaking: c.speaking,
       error: errorMsg || c.noSpeech,
     };
+    const transcriptPreview = (livePartialUserText || lastUserText || '').slice(0, 180);
+    const replyPreview = (lastReplyText || liveGuideText || '').slice(0, 180);
     void invokeCommand('update_live_activity', {
       phase,
       mode,
       subtitle: (subtitleMap[phase] || c.title).slice(0, 120),
-      transcript: lastUserText ? lastUserText.slice(0, 180) : '',
-      reply: lastReplyText ? lastReplyText.slice(0, 180) : '',
+      transcript: transcriptPreview,
+      reply: replyPreview,
     }).catch(() => {});
   }, [
     c.idle,
+    c.connecting,
     c.listeningLive,
     c.listeningPush,
     c.noSpeech,
@@ -226,8 +300,12 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     c.title,
     c.transcribing,
     errorMsg,
+    isRu,
     lastReplyText,
     lastUserText,
+    liveGuideText,
+    livePartialUserText,
+    liveTurnPhase,
     mode,
     open,
     phase,
@@ -242,6 +320,7 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       return;
     }
     mobileAudioPlayer.setPlaybackRate(speedRef.current);
+    mobileAudioPlayer.startNativeVoiceSession();
     // Auto-start Live Conversation when overlay opens in live mode
     if (modeRef.current === 'live') {
       const timer = window.setTimeout(() => {
@@ -320,6 +399,171 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       };
     },
     [voiceId]
+  );
+
+  const fetchLiveVoiceTicket = useCallback(async (): Promise<VoiceLiveTicketInfo> => {
+    if (isTauriEnvironment()) {
+      return await invokeCommand<VoiceLiveTicketInfo>('voice_live_ticket');
+    }
+    return await api.createVoiceLiveTicket();
+  }, []);
+
+  const speakGuideLine = useCallback(
+    (guideText: string, myEpoch: number) => {
+      const clean = sanitizeSpeakText(guideText, 420);
+      if (!clean) return;
+      if (spokenGuidesRef.current.has(clean)) return;
+      spokenGuidesRef.current.add(clean);
+      // Never talk over the main assistant reply once main TTS has started
+      if (wsTurnTtsStartedRef.current || speakerRef.current?.hasSpoken) return;
+      if (!openRef.current || turnEpochRef.current !== myEpoch) return;
+
+      if (!guideSpeakerRef.current) {
+        guideSpeakerRef.current = new StreamingVoiceSpeaker(
+          {
+            synthesize: synthesizeChunk,
+            decode: (audio) =>
+              speedRef.current === 1
+                ? mobileAudioPlayer.decodeBase64(audio.base64)
+                : Promise.resolve(null),
+            play: async (audio) => {
+              if (
+                !openRef.current ||
+                turnEpochRef.current !== myEpoch ||
+                wsTurnTtsStartedRef.current ||
+                speakerRef.current?.hasSpoken
+              ) {
+                return;
+              }
+              const rate = speedRef.current;
+              mobileAudioPlayer.setPlaybackRate(rate);
+              await mobileAudioPlayer.playChunk(audio);
+            },
+            stopPlayback: () => {
+              if (!wsTurnTtsStartedRef.current && !speakerRef.current?.hasSpoken) {
+                mobileAudioPlayer.stop();
+              }
+            },
+          },
+          1
+        );
+      }
+      guideSpeakerRef.current.enqueue(clean);
+    },
+    [synthesizeChunk]
+  );
+
+  const handleLiveActivityEvent = useCallback(
+    (
+      eventName: string,
+      data: Record<string, unknown>,
+      myEpoch: number,
+      options?: { speakGuide?: boolean }
+    ) => {
+      if (!openRef.current || turnEpochRef.current !== myEpoch) return;
+      const parsed = parseTurnStreamEvent(eventName, data);
+      if (parsed.phase) {
+        setLiveTurnPhase(parsed.phase);
+      }
+      let newlyAddedGuide: string | undefined;
+      setLiveActivities((prev) => {
+        const applied = applyParsedTurnEvent(prev, parsed);
+        newlyAddedGuide = applied.newGuideText;
+        return applied.next;
+      });
+      const guideText = newlyAddedGuide || parsed.guideText;
+      if (guideText) {
+        setLiveGuideText(guideText);
+        // When full-duplex WS /v1/voice/live is active, the gateway already speaks Guide
+        // opening/going beats over WS binary TTS — never fire duplicate client /v1/voice/speak.
+        if (options?.speakGuide !== false) {
+          speakGuideLine(guideText, myEpoch);
+        }
+      }
+    },
+    [speakGuideLine]
+  );
+
+  const attachParallelTurnSse = useCallback(
+    (assistantMessageId: string, myEpoch: number) => {
+      stopParallelSse();
+      if (!assistantMessageId) return;
+
+      if (isTauriEnvironment()) {
+        let disposed = false;
+        let unlisten: UnlistenFn | null = null;
+        sseCleanupRef.current = () => {
+          disposed = true;
+          if (unlisten) {
+            unlisten();
+            unlisten = null;
+          }
+          void invokeCommand('chat_stop_turn_stream', {
+            assistant_message_id: assistantMessageId,
+          }).catch(() => {});
+        };
+
+        void (async () => {
+          try {
+            const off = await listenEvent<{
+              assistant_message_id?: string;
+              event?: string;
+              data?: Record<string, unknown>;
+            }>('chat_stream_event', (payload) => {
+              if (disposed || !payload) return;
+              if (payload.assistant_message_id && payload.assistant_message_id !== assistantMessageId) {
+                return;
+              }
+              const evName = String(payload.event || '').toLowerCase();
+              const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<
+                string,
+                unknown
+              >;
+              if (evName === 'done' || evName === 'error') {
+                stopParallelSse();
+                return;
+              }
+              // UI-only in WS mode: WS /v1/voice/live already streams Guide TTS audio.
+              handleLiveActivityEvent(evName, data, myEpoch, { speakGuide: false });
+            });
+            if (disposed) {
+              off();
+              return;
+            }
+            unlisten = off;
+            await invokeCommand('chat_start_turn_stream', {
+              assistant_message_id: assistantMessageId,
+              after: '0-0',
+            });
+          } catch {
+            // Parallel Guide SSE is additive; never disrupt primary WS voice turn
+          }
+        })();
+        return;
+      }
+
+      const controller = new AbortController();
+      sseCleanupRef.current = () => controller.abort();
+      void api
+        .streamChatTurn(assistantMessageId, {
+          after: '0-0',
+          signal: controller.signal,
+          onEvent: (evt) => {
+            if (controller.signal.aborted) return;
+            const evName = String(evt.event || '').toLowerCase();
+            if (evName === 'done' || evName === 'error') {
+              controller.abort();
+              return;
+            }
+            // UI-only in WS mode: WS /v1/voice/live already streams Guide TTS audio.
+            handleLiveActivityEvent(evName, evt.data || {}, myEpoch, { speakGuide: false });
+          },
+        })
+        .catch(() => {
+          // Best-effort parallel SSE for Guide & steps
+        });
+    },
+    [handleLiveActivityEvent, stopParallelSse]
   );
 
   const resumeLiveCapture = useCallback(
@@ -403,7 +647,15 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
         }
 
         setLastUserText(transcript);
+        setLivePartialUserText('');
         setLastReplyText('');
+        setLiveGuideText('');
+        setLiveTurnPhase('guide');
+        setLiveActivities([]);
+        spokenGuidesRef.current.clear();
+        wsTurnTtsStartedRef.current = false;
+        guideSpeakerRef.current?.interrupt();
+        guideSpeakerRef.current = null;
         setPhase('thinking');
 
         const chunker = new SentenceStreamChunker();
@@ -418,15 +670,13 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               if (isStale() || signal.aborted) return;
               const rate = speedRef.current;
               mobileAudioPlayer.setPlaybackRate(rate);
-              if (rate === 1 && audio.decoded) {
-                await mobileAudioPlayer.playDecodedBuffer(audio.decoded);
-              } else {
-                await mobileAudioPlayer.playBase64(audio.base64, audio.contentType);
-              }
+              await mobileAudioPlayer.playChunk(audio);
             },
             stopPlayback: () => mobileAudioPlayer.stop(),
             onSpeakingStart: () => {
               if (!isStale() && !signal.aborted) {
+                guideSpeakerRef.current?.interrupt();
+                guideSpeakerRef.current = null;
                 setPhase('speaking');
               }
             },
@@ -446,6 +696,31 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
           signal,
           onTurnId: (id) => {
             turnIdRef.current = id;
+          },
+          onPhase: (p) => {
+            if (!isStale() && !signal.aborted) {
+              setLiveTurnPhase(p);
+            }
+          },
+          onGuide: (guideText, guidePhase) => {
+            if (isStale() || signal.aborted) return;
+            handleLiveActivityEvent(
+              'guide',
+              { text: guideText, phase: guidePhase || 'guide' },
+              myEpoch
+            );
+          },
+          onSay: (sayText) => {
+            if (isStale() || signal.aborted) return;
+            const clean = sayText.trim();
+            if (!clean || spokenGuidesRef.current.has(clean)) return;
+            spokenGuidesRef.current.add(clean);
+            setLiveGuideText(clean);
+            speaker.enqueue(clean);
+          },
+          onActivityEvent: (evtName, data) => {
+            if (isStale() || signal.aborted) return;
+            handleLiveActivityEvent(evtName, data, myEpoch);
           },
           onDelta: (delta, accumulated) => {
             if (isStale() || signal.aborted) return;
@@ -499,11 +774,242 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     [c.noSpeech, clearResumeTimer, onSendVoiceMessage, resumeLiveCapture, synthesizeChunk, transcribeClip]
   );
 
+  const ensureLiveWsConnected = useCallback(
+    async (myEpoch: number): Promise<LiveVoiceWsClient | null> => {
+      const existing = wsClientRef.current;
+      if (existing && existing.isConnected) {
+        return existing;
+      }
+
+      const client = new LiveVoiceWsClient();
+      wsClientRef.current = client;
+      try {
+        await client.connect({
+          fetchTicket: fetchLiveVoiceTicket,
+          conversationId: conversationIdRef.current,
+          voice: voiceId,
+          surface: 'ios-phone',
+          connectTimeoutMs: 5_000,
+          callbacks: {
+            onReady: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              setWsConnected(true);
+              if (evt.conversationId) {
+                conversationIdRef.current = evt.conversationId;
+                onConversationIdChangeRef.current?.(evt.conversationId);
+              }
+            },
+            onSttPartial: (text) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              setLivePartialUserText(text);
+            },
+            onSttFinal: (text) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              setLivePartialUserText('');
+              if (text) {
+                setLastUserText(text);
+                setPhase('thinking');
+              } else {
+                processingRef.current = false;
+                if (modeRef.current === 'live') {
+                  resumeLiveCapture(220);
+                } else {
+                  setPhase('idle');
+                }
+              }
+            },
+            onTurnStart: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              const activeEpoch = turnEpochRef.current;
+              wsTurnSeqRef.current = evt.turnSeq;
+              wsTurnTtsStartedRef.current = false;
+              wsAudioQueueRef.current = Promise.resolve();
+              turnIdRef.current = evt.assistantMessageId || null;
+              spokenGuidesRef.current.clear();
+              guideSpeakerRef.current?.interrupt();
+              guideSpeakerRef.current = null;
+              setLastReplyText('');
+              setLiveGuideText('');
+              setLiveActivities([]);
+              setLiveTurnPhase(evt.phase || 'guide');
+              setPhase('thinking');
+              if (evt.conversationId) {
+                conversationIdRef.current = evt.conversationId;
+                onConversationIdChangeRef.current?.(evt.conversationId);
+              }
+              if (evt.assistantMessageId) {
+                attachParallelTurnSse(evt.assistantMessageId, activeEpoch);
+              }
+            },
+            onPhase: (p, turnSeq) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (turnSeq && wsTurnSeqRef.current && turnSeq !== wsTurnSeqRef.current) return;
+              setLiveTurnPhase(p);
+              if (p === 'speaking') {
+                setPhase('speaking');
+              }
+            },
+            onSay: (sayText, turnSeq) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (turnSeq && wsTurnSeqRef.current && turnSeq !== wsTurnSeqRef.current) return;
+              if (sayText.trim()) {
+                setLiveGuideText(sayText.trim());
+              }
+            },
+            onTextDelta: (delta, turnSeq) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (turnSeq && wsTurnSeqRef.current && turnSeq !== wsTurnSeqRef.current) return;
+              setLastReplyText((prev) => prev + delta);
+            },
+            onTtsStart: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (evt.turnSeq && wsTurnSeqRef.current && evt.turnSeq !== wsTurnSeqRef.current) return;
+              const isFirstTtsOfTurn = !wsTurnTtsStartedRef.current;
+              wsTurnTtsStartedRef.current = true;
+              if (isFirstTtsOfTurn) {
+                guideSpeakerRef.current?.interrupt();
+                guideSpeakerRef.current = null;
+                mobileAudioPlayer.stop();
+              }
+              setPhase('speaking');
+            },
+            onAudioFrame: (frame) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (frame.turnSeq && wsTurnSeqRef.current && frame.turnSeq !== wsTurnSeqRef.current) {
+                return;
+              }
+              wsTurnTtsStartedRef.current = true;
+              const payloadCopy = new Uint8Array(frame.payload.byteLength);
+              payloadCopy.set(frame.payload);
+              const codec = frame.codec.toLowerCase();
+              const sr = frame.sampleRate || 24_000;
+              const expectedTurnSeq = frame.turnSeq;
+
+              wsAudioQueueRef.current = wsAudioQueueRef.current.then(async () => {
+                if (
+                  !openRef.current ||
+                  wsClientRef.current !== client ||
+                  (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
+                ) {
+                  return;
+                }
+                mobileAudioPlayer.setPlaybackRate(speedRef.current);
+                if (codec.includes('pcm')) {
+                  await mobileAudioPlayer.playPcm16Chunk(payloadCopy, sr);
+                } else {
+                  let bin = '';
+                  const chunk = 0x8000;
+                  for (let i = 0; i < payloadCopy.length; i += chunk) {
+                    bin += String.fromCharCode(...payloadCopy.subarray(i, i + chunk));
+                  }
+                  const b64 = btoa(bin);
+                  const decoded =
+                    speedRef.current === 1 ? await mobileAudioPlayer.decodeBase64(b64) : null;
+                  if (
+                    !openRef.current ||
+                    wsClientRef.current !== client ||
+                    (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
+                  ) {
+                    return;
+                  }
+                  await mobileAudioPlayer.playChunk({
+                    base64: b64,
+                    contentType: 'audio/mpeg',
+                    decoded,
+                  });
+                }
+              });
+            },
+            onTurnDone: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (evt.turnSeq && wsTurnSeqRef.current && evt.turnSeq !== wsTurnSeqRef.current) {
+                return;
+              }
+              stopParallelSse();
+              if (evt.finalText && !evt.cancelled) {
+                setLastReplyText(evt.finalText);
+                lastSpokenReplyRef.current = evt.finalText;
+              }
+              const expectedTurnSeq = evt.turnSeq;
+              void wsAudioQueueRef.current
+                .then(() => mobileAudioPlayer.waitForScheduledIdle())
+                .then(() => {
+                  if (
+                    !openRef.current ||
+                    wsClientRef.current !== client ||
+                    (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
+                  ) {
+                    return;
+                  }
+                  wsTurnTtsStartedRef.current = false;
+                  processingRef.current = false;
+                  if (evt.cancelled) {
+                    return;
+                  }
+                  lastSpokenEndedAtRef.current = Date.now();
+                  if (evt.error) {
+                    setErrorMsg(evt.error);
+                    setPhase('error');
+                    return;
+                  }
+                  if (modeRef.current === 'live') {
+                    resumeLiveCapture(POST_SPEAK_CAPTURE_COOLDOWN_MS);
+                  } else {
+                    setPhase('idle');
+                  }
+                });
+            },
+            onError: (_code, message) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (processingRef.current) {
+                stopParallelSse();
+                processingRef.current = false;
+                setErrorMsg(message);
+                setPhase('error');
+              }
+            },
+            onClose: () => {
+              if (wsClientRef.current === client) {
+                wsClientRef.current = null;
+                setWsConnected(false);
+                if (openRef.current && modeRef.current === 'live') {
+                  stopParallelSse();
+                  if (processingRef.current) {
+                    processingRef.current = false;
+                    wsTurnTtsStartedRef.current = false;
+                  }
+                  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+                    resumeLiveCapture(320);
+                  }
+                }
+              }
+            },
+          },
+        });
+        if (!openRef.current || turnEpochRef.current !== myEpoch) {
+          client.close();
+          if (wsClientRef.current === client) wsClientRef.current = null;
+          setWsConnected(false);
+          return null;
+        }
+        return client;
+      } catch {
+        client.close();
+        if (wsClientRef.current === client) {
+          wsClientRef.current = null;
+        }
+        setWsConnected(false);
+        return null;
+      }
+    },
+    [attachParallelTurnSse, fetchLiveVoiceTicket, resumeLiveCapture, stopParallelSse, voiceId]
+  );
+
   const commitRecording = useCallback(async () => {
     if (processingRef.current) return;
     if (modeRef.current === 'live' && fullDuplexMicRef.current?.isRunning) {
       const clip = fullDuplexMicRef.current.commitNow();
-      if (!clip) {
+      if (!clip && !wsClientRef.current?.isConnected) {
         setPhase('idle');
       }
       return;
@@ -526,16 +1032,36 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     clearResumeTimer();
     // Unlock iOS AudioContext & persistent HTMLAudioElement synchronously on user tap
     mobileAudioPlayer.unlock();
+    guideSpeakerRef.current?.interrupt();
+    guideSpeakerRef.current = null;
     speakerRef.current?.interrupt();
     mobileAudioPlayer.stop();
     setErrorMsg(null);
+    setLivePartialUserText('');
 
     if (modeRef.current === 'live') {
+      const myEpoch = turnEpochRef.current;
+      mobileAudioPlayer.startNativeVoiceSession();
+      // Establish full-duplex WS `/v1/voice/live` BEFORE opening the mic so the user sees an
+      // explicit "Connecting..." phase and never speaks into an unconnected socket.
+      if (!wsClientRef.current?.isConnected) {
+        setPhase('connecting');
+        await ensureLiveWsConnected(myEpoch);
+        if (!openRef.current || turnEpochRef.current !== myEpoch || modeRef.current !== 'live') {
+          return;
+        }
+      }
+
       const existing = fullDuplexMicRef.current;
       if (existing && existing.isRunning) {
-        existing.enterCaptureMode(false);
-        setPhase('listening');
-        return;
+        const alive = await existing.resumeAudioIfSuspended();
+        if (alive) {
+          existing.enterCaptureMode(false);
+          setPhase('listening');
+          return;
+        }
+        existing.stop();
+        fullDuplexMicRef.current = null;
       }
       recorderRef.current?.cancel();
       recorderRef.current = null;
@@ -556,7 +1082,22 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
                 setBands(nextBands);
               }
             },
+            onPcm16Frame: (pcm16) => {
+              if (wsClientRef.current?.isConnected) {
+                wsClientRef.current.sendPcm16(pcm16);
+              }
+            },
+            onUtteranceEnd: () => {
+              if (wsClientRef.current?.isConnected && !processingRef.current) {
+                processingRef.current = true;
+                setPhase('transcribing');
+                wsClientRef.current.sendUtteranceEnd();
+              }
+            },
             onUtteranceReady: (clip) => {
+              // If full-duplex WS already took the utterance, skip HTTP fallback;
+              // otherwise process seamlessly via HTTP STT + SSE with zero lost words.
+              if (wsClientRef.current?.isConnected || processingRef.current) return;
               void processRecordedClip(clip);
             },
           },
@@ -570,6 +1111,9 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     }
 
     // Push-to-talk mode: single-shot MobileVoiceRecorder
+    wsClientRef.current?.close();
+    wsClientRef.current = null;
+    setWsConnected(false);
     fullDuplexMicRef.current?.stop();
     fullDuplexMicRef.current = null;
 
@@ -589,9 +1133,58 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setPhase('error');
     }
-  }, [clearResumeTimer, processRecordedClip]);
+  }, [clearResumeTimer, ensureLiveWsConnected, processRecordedClip]);
 
   startListeningRef.current = startListening;
+
+  // Seamlessly recover audio context, microphone capture and WS after returning from Dynamic Island / background
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return;
+    const handleResumeForeground = () => {
+      if (document.visibilityState === 'hidden' || !openRef.current) return;
+      mobileAudioPlayer.unlock();
+      if (modeRef.current !== 'live') return;
+
+      const myEpoch = turnEpochRef.current;
+      const wsDisconnected = !wsClientRef.current?.isConnected;
+      if (wsDisconnected && processingRef.current) {
+        // Turn dropped while suspended in background — clear stale lock so mic & WS recover cleanly
+        processingRef.current = false;
+        wsTurnTtsStartedRef.current = false;
+        stopParallelSse();
+      }
+      if (wsDisconnected) {
+        void startListeningRef.current();
+        return;
+      }
+
+      const duplex = fullDuplexMicRef.current;
+      if (duplex && duplex.isRunning) {
+        void duplex.resumeAudioIfSuspended().then((alive) => {
+          if (!openRef.current || turnEpochRef.current !== myEpoch) return;
+          if (!alive && !processingRef.current) {
+            fullDuplexMicRef.current?.stop();
+            fullDuplexMicRef.current = null;
+            void startListeningRef.current();
+          } else if (alive && !processingRef.current && duplex.currentMode !== 'capture') {
+            duplex.enterCaptureMode(false);
+            setPhase('listening');
+          }
+        });
+      } else if (!processingRef.current) {
+        void startListeningRef.current();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResumeForeground);
+    window.addEventListener('pageshow', handleResumeForeground);
+    window.addEventListener('focus', handleResumeForeground);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResumeForeground);
+      window.removeEventListener('pageshow', handleResumeForeground);
+      window.removeEventListener('focus', handleResumeForeground);
+    };
+  }, [open, stopParallelSse]);
 
   const handleCycleSpeed = useCallback(() => {
     mobileAudioPlayer.unlock();
@@ -605,14 +1198,25 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
 
   const handleOrbPress = useCallback(() => {
     mobileAudioPlayer.unlock();
-    if (phase === 'speaking' || phase === 'thinking' || phase === 'transcribing') {
-      // Instant tap barge-in: abort active SSE/TTS turn and immediately listen again
+    if (
+      phase === 'connecting' ||
+      phase === 'speaking' ||
+      phase === 'thinking' ||
+      phase === 'transcribing'
+    ) {
+      // Instant tap barge-in: abort active WS/SSE/TTS turn + Guide speech and listen immediately
       turnEpochRef.current += 1;
+      wsTurnSeqRef.current += 1;
+      wsTurnTtsStartedRef.current = false;
       clearResumeTimer();
+      stopParallelSse();
       if (turnSignalRef.current) {
         turnSignalRef.current.aborted = true;
         turnSignalRef.current = null;
       }
+      wsClientRef.current?.sendBargeIn();
+      guideSpeakerRef.current?.interrupt();
+      guideSpeakerRef.current = null;
       speakerRef.current?.interrupt();
       speakerRef.current = null;
       mobileAudioPlayer.stop();
@@ -627,22 +1231,32 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     if (phase === 'idle' || phase === 'error') {
       void startListening();
     }
-  }, [clearResumeTimer, commitRecording, phase, startListening]);
+  }, [clearResumeTimer, commitRecording, phase, startListening, stopParallelSse]);
 
   if (!open) return null;
 
-  const statusLabel =
-    phase === 'listening'
+  const activeThinkingLabel =
+    phase === 'thinking' && liveTurnPhase
+      ? formatTurnPhaseLabel(liveTurnPhase, isRu)
+      : c.thinking;
+
+    const statusLabel =
+    phase === 'connecting'
+      ? c.connecting
+      : phase === 'listening'
       ? mode === 'live'
         ? c.listeningLive
         : c.listeningPush
       : phase === 'transcribing'
       ? c.transcribing
       : phase === 'thinking'
-      ? c.thinking
+      ? activeThinkingLabel
       : phase === 'speaking'
       ? c.speaking
       : c.idle;
+
+  const displayedUserText = livePartialUserText || lastUserText;
+  const hasLiveActivity = liveActivities.length > 0 || Boolean(liveGuideText);
 
   const orbScale =
     phase === 'listening'
@@ -659,47 +1273,58 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       data-testid="mobile-voice-overlay"
       className="imp-voice-overlay"
     >
-      {/* Minimalist Top Row: Mode Switcher + Speed Pill + Close */}
+      {/* Minimalist Top Row: Mode Switcher + Live WS indicator + Speed Pill + Close */}
       <div className="imp-voice-header">
-        <div className="inline-flex items-center rounded-full border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-0.5">
-          <button
-            type="button"
-            data-testid="voice-mode-live"
-            onClick={() => {
-              mobileAudioPlayer.unlock();
-              setMode('live');
-              modeRef.current = 'live';
-              if (phase === 'idle' || phase === 'error') {
-                void startListening();
-              }
-            }}
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-              mode === 'live'
-                ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
-                : 'text-[var(--imp-color-text-muted)]'
-            }`}
-          >
-            <Radio className="h-3.5 w-3.5" />
-            <span>{c.liveMode}</span>
-          </button>
-          <button
-            type="button"
-            data-testid="voice-mode-push"
-            onClick={() => {
-              mobileAudioPlayer.unlock();
-              setMode('push');
-              modeRef.current = 'push';
-              stopAll();
-            }}
-            className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-              mode === 'push'
-                ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
-                : 'text-[var(--imp-color-text-muted)]'
-            }`}
-          >
-            <Mic className="h-3.5 w-3.5" />
-            <span>{c.pushMode}</span>
-          </button>
+        <div className="flex items-center gap-1.5">
+          <div className="inline-flex items-center rounded-full border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-0.5">
+            <button
+              type="button"
+              data-testid="voice-mode-live"
+              onClick={() => {
+                mobileAudioPlayer.unlock();
+                setMode('live');
+                modeRef.current = 'live';
+                if (phase === 'idle' || phase === 'error') {
+                  void startListening();
+                }
+              }}
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                mode === 'live'
+                  ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
+                  : 'text-[var(--imp-color-text-muted)]'
+              }`}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              <span>{c.liveMode}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="voice-mode-push"
+              onClick={() => {
+                mobileAudioPlayer.unlock();
+                setMode('push');
+                modeRef.current = 'push';
+                stopAll();
+              }}
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                mode === 'push'
+                  ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
+                  : 'text-[var(--imp-color-text-muted)]'
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              <span>{c.pushMode}</span>
+            </button>
+          </div>
+          {mode === 'live' && wsConnected && (
+            <span
+              data-testid="voice-ws-badge"
+              className="inline-flex items-center gap-1 rounded-full border border-[var(--imp-color-success)]/35 bg-[var(--imp-color-success)]/12 px-2 py-0.5 text-[10px] font-semibold text-[var(--imp-color-success)]"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--imp-color-success)] animate-pulse" />
+              {c.wsBadge}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -729,18 +1354,18 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
         </div>
       </div>
 
-      {/* Center Animated Voice Orb */}
-      <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
+      {/* Center Animated Voice Orb + Scrollable Live Transcript, Guide & Action Timeline */}
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-3 text-center">
         <button
           type="button"
           onClick={handleOrbPress}
           data-testid="voice-orb-btn"
-          className={`imp-voice-orb ${
+          className={`imp-voice-orb shrink-0 ${
             phase === 'listening'
               ? 'imp-voice-orb--listening'
               : phase === 'speaking'
               ? 'imp-voice-orb--speaking'
-              : phase === 'thinking' || phase === 'transcribing'
+              : phase === 'connecting' || phase === 'thinking' || phase === 'transcribing'
               ? 'imp-voice-orb--working'
               : ''
           }`}
@@ -769,20 +1394,23 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
             bands={bands}
             mode={phase === 'listening' ? 'recording' : 'speaking'}
             variant="overlay"
-            className="mt-6"
+            className="mt-5 shrink-0"
           />
         )}
 
         <p
+          data-testid="voice-status-label"
           className={`${
-            phase === 'listening' || phase === 'speaking' ? 'mt-4' : 'mt-8'
+            phase === 'listening' || phase === 'speaking' ? 'mt-3' : 'mt-6'
           } text-base font-medium text-[var(--imp-color-text)]`}
         >
           {statusLabel}
         </p>
 
         <p className="mt-1 text-xs text-[var(--imp-color-text-muted)]">
-          {phase === 'speaking' || phase === 'thinking' || phase === 'transcribing'
+          {phase === 'connecting'
+            ? c.connecting
+            : phase === 'speaking' || phase === 'thinking' || phase === 'transcribing'
             ? c.tapToInterrupt
             : phase === 'listening'
             ? c.tapToSend
@@ -790,28 +1418,74 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
         </p>
 
         {errorMsg && (
-          <div className="mt-4 max-w-xs rounded-xl border border-[var(--imp-color-danger)]/40 bg-[var(--imp-color-danger)]/10 px-3 py-2 text-xs text-[var(--imp-color-danger)]">
+          <div className="mt-3 max-w-xs rounded-xl border border-[var(--imp-color-danger)]/40 bg-[var(--imp-color-danger)]/10 px-3 py-2 text-xs text-[var(--imp-color-danger)]">
             {errorMsg}
           </div>
         )}
 
-        {/* Minimalist live transcript preview */}
-        {(lastUserText || lastReplyText) && (
-          <div className="mt-6 w-full max-w-sm space-y-2 text-left">
-            {lastUserText && (
-              <div className="rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)]/80 px-3.5 py-2.5 text-xs">
-                <span className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--imp-color-text-muted)]">
-                  {c.you}
+        {/* Live Transcript + Guide Commentary + Action Steps + Streaming Reply */}
+        {(displayedUserText || hasLiveActivity || lastReplyText) && (
+          <div className="mt-4 w-full max-w-sm space-y-2 text-left">
+            {displayedUserText && (
+              <div
+                data-testid="voice-user-transcript"
+                className="rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)]/80 px-3.5 py-2.5 text-xs"
+              >
+                <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--imp-color-text-muted)]">
+                  {livePartialUserText && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--imp-color-primary)] animate-pulse" />
+                  )}
+                  <span>{livePartialUserText ? c.youLive : c.you}</span>
                 </span>
-                <p className="mt-0.5 line-clamp-2 text-[var(--imp-color-text)]">{lastUserText}</p>
+                <p className="mt-0.5 line-clamp-2 text-[var(--imp-color-text)]">
+                  {displayedUserText}
+                </p>
               </div>
             )}
+
+            {hasLiveActivity && (() => {
+              const voiceGuideEntries = liveActivities.filter(
+                (e) => e.kind === 'guide' && e.text?.trim()
+              );
+              const voiceStepEntries = liveActivities.filter((e) => e.kind !== 'guide');
+              const latestVoiceGuide =
+                voiceGuideEntries[voiceGuideEntries.length - 1]?.text || liveGuideText;
+              const latestVoiceGuidePhase =
+                voiceGuideEntries[voiceGuideEntries.length - 1]?.phase ||
+                voiceGuideEntries[voiceGuideEntries.length - 1]?.guideKind ||
+                liveTurnPhase;
+              return (
+                <div data-testid="voice-live-guide-block" className="flex flex-col gap-2">
+                  {latestVoiceGuide && (
+                    <GuideMessageBubble
+                      text={latestVoiceGuide}
+                      isRu={isRu}
+                      phase={latestVoiceGuidePhase}
+                      live={phase === 'thinking'}
+                    />
+                  )}
+                  {voiceStepEntries.length > 0 && (
+                    <TurnActivityBlock
+                      entries={voiceStepEntries}
+                      isRu={isRu}
+                      live={phase === 'thinking'}
+                      phase={liveTurnPhase}
+                      defaultOpen={phase === 'thinking'}
+                    />
+                  )}
+                </div>
+              );
+            })()}
+
             {lastReplyText && (
-              <div className="rounded-2xl border border-[var(--imp-color-primary)]/25 bg-[var(--imp-color-primary)]/10 px-3.5 py-2.5 text-xs">
+              <div
+                data-testid="voice-reply-preview"
+                className="rounded-2xl border border-[var(--imp-color-primary)]/25 bg-[var(--imp-color-primary)]/10 px-3.5 py-2.5 text-xs"
+              >
                 <span className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--imp-color-primary)]">
                   {c.webbee}
                 </span>
-                <p className="mt-0.5 line-clamp-3 text-[var(--imp-color-text)]">{lastReplyText}</p>
+                <p className="mt-0.5 line-clamp-4 text-[var(--imp-color-text)]">{lastReplyText}</p>
               </div>
             )}
           </div>

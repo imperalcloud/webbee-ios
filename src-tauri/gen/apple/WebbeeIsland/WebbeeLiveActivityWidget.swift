@@ -2,7 +2,6 @@ import SwiftUI
 import WidgetKit
 #if canImport(ActivityKit)
 import ActivityKit
-#endif
 
 @available(iOS 16.2, *)
 struct WebbeeLiveActivityWidget: Widget {
@@ -145,6 +144,7 @@ private struct WebbeeCompactWave: View {
 
 private func phaseSymbol(_ phase: String) -> String {
     switch phase.lowercased() {
+    case "connecting": return "antenna.radiowaves.left.and.right"
     case "listening": return "mic.fill"
     case "transcribing": return "waveform"
     case "thinking": return "sparkles"
@@ -156,6 +156,7 @@ private func phaseSymbol(_ phase: String) -> String {
 
 private func phaseColor(_ phase: String) -> Color {
     switch phase.lowercased() {
+    case "connecting": return Color(red: 0.98, green: 0.72, blue: 0.24)
     case "listening": return Color(red: 0.98, green: 0.34, blue: 0.40)
     case "transcribing": return Color(red: 0.98, green: 0.72, blue: 0.24)
     case "thinking": return Color(red: 0.52, green: 0.65, blue: 1.0)
@@ -167,6 +168,7 @@ private func phaseColor(_ phase: String) -> Color {
 
 private func compactLabel(_ phase: String) -> String {
     switch phase.lowercased() {
+    case "connecting": return "CONN"
     case "listening": return "REC"
     case "transcribing": return "STT"
     case "thinking": return "AI"
@@ -180,6 +182,7 @@ private func displayStatus(_ state: WebbeeLiveActivityAttributes.ContentState) -
     let trimmed = state.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty { return trimmed }
     switch state.phase.lowercased() {
+    case "connecting": return "Connecting..."
     case "listening": return "Listening..."
     case "transcribing": return "Transcribing..."
     case "thinking": return "Webbee is thinking..."
@@ -200,3 +203,4 @@ private func bestDetailLine(_ state: WebbeeLiveActivityAttributes.ContentState) 
     }
     return rep
 }
+#endif

@@ -27,6 +27,11 @@ import {
 import { invokeCommand } from '../../lib/bridge';
 import { api, type AuthSessionItem } from '../../lib/api';
 import {
+  playWebbeeNotificationSound,
+  sendWebbeeOsNotification,
+  unlockWebbeeNotificationAudio,
+} from '../../lib/notifications';
+import {
   formatIsoShort,
   formatUnixRelative,
   UiBadge,
@@ -1620,33 +1625,71 @@ export function SettingsTab({
                     </h3>
                   </div>
 
-                  <label className="flex items-center justify-between gap-4 p-3 rounded-xl bg-app border border-hair cursor-pointer">
-                    <div>
+                  <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-app border border-hair">
+                    <label className="flex-1 min-w-0 cursor-pointer">
                       <div className="text-xs font-semibold text-body">
-                        {isRu ? 'Системные уведомления ОС' : 'Desktop OS notifications'}
+                        {isRu ? 'Системные уведомления ОС' : 'OS notifications'}
                       </div>
-                    </div>
+                      <div className="text-[11px] text-muted mt-0.5">
+                        {isRu
+                          ? 'Показывать системное уведомление «Waiting for your reply», когда Webbee ответила или ждёт подтверждения'
+                          : 'Show a native OS notification (e.g. "Waiting for your reply") when Webbee replies or needs approval'}
+                      </div>
+                    </label>
                     <input
                       type="checkbox"
+                      data-testid="settings-notifications-desktop-toggle"
                       checked={draft.notifications_desktop}
                       onChange={(e) => patchDraft('notifications_desktop', e.target.checked)}
-                      className="h-4 w-4 accent-[var(--imp-color-primary)]"
+                      className="h-4 w-4 accent-[var(--imp-color-primary)] shrink-0 cursor-pointer"
                     />
-                  </label>
+                  </div>
 
-                  <label className="flex items-center justify-between gap-4 p-3 rounded-xl bg-app border border-hair cursor-pointer">
-                    <div>
+                  <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-app border border-hair">
+                    <label className="flex-1 min-w-0 cursor-pointer">
                       <div className="text-xs font-semibold text-body">
-                        {isRu ? 'Звуковые сигналы' : 'Sound alerts'}
+                        {isRu ? 'Звук оповещений Webbee' : 'Webbee notification sound'}
                       </div>
+                      <div className="text-[11px] text-muted mt-0.5">
+                        {isRu
+                          ? 'Проигрывать фирменный сигнал webbee-uh-oh-playful-soft.wav, когда пишет Webbee'
+                          : 'Play the signature webbee-uh-oh-playful-soft.wav chime whenever Webbee messages you'}
+                      </div>
+                    </label>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="settings-notifications-sound-test"
+                        onClick={() => {
+                          unlockWebbeeNotificationAudio();
+                          void playWebbeeNotificationSound({ force: true });
+                          if (draft.notifications_desktop) {
+                            void sendWebbeeOsNotification(
+                              'Webbee',
+                              isRu ? 'Ждёт твоего ответа' : 'Waiting for your reply',
+                              { force: true }
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-hair bg-panel hover:border-[var(--imp-color-primary)] text-[11px] font-medium text-body transition-colors"
+                      >
+                        <Volume2 className="h-3.5 w-3.5 text-primary" />
+                        <span>{isRu ? 'Проверить' : 'Test'}</span>
+                      </button>
+                      <input
+                        type="checkbox"
+                        data-testid="settings-notifications-sound-toggle"
+                        checked={draft.notifications_sound}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            unlockWebbeeNotificationAudio();
+                          }
+                          patchDraft('notifications_sound', e.target.checked);
+                        }}
+                        className="h-4 w-4 accent-[var(--imp-color-primary)] shrink-0 cursor-pointer"
+                      />
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={draft.notifications_sound}
-                      onChange={(e) => patchDraft('notifications_sound', e.target.checked)}
-                      className="h-4 w-4 accent-[var(--imp-color-primary)]"
-                    />
-                  </label>
+                  </div>
 
                   <label className="flex items-center justify-between gap-4 p-3 rounded-xl bg-app border border-hair cursor-pointer">
                     <div>

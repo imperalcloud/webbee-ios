@@ -44,7 +44,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   editor_word_wrap: false,
   editor_show_hidden: false,
   notifications_desktop: true,
-  notifications_sound: false,
+  notifications_sound: true,
   coding_remote_sync: true,
   compact_sidebar: true,
   onboarding_completed: false,
@@ -425,11 +425,52 @@ export async function invokeCommand<T = unknown>(
 
     case 'update_live_activity':
     case 'end_live_activity':
+    case 'ios_voice_audio_start_session':
+    case 'ios_voice_audio_play_pcm16':
+    case 'ios_voice_audio_play_encoded':
+    case 'ios_voice_audio_stop':
+    case 'ios_voice_audio_end_session':
       return { ok: true } as unknown as T;
+
+    case 'share_content':
+    case 'play_notification_sound':
+    case 'send_os_notification':
+      return false as unknown as T;
+
+    case 'list_chat_projects':
+      return {
+        ok: false,
+        status: 503,
+        unsupported: false,
+        projects: [],
+        version: 0,
+        error: 'недоступно',
+      } as unknown as T;
+
+    case 'create_chat_project':
+    case 'update_chat_project':
+      return {
+        ok: false,
+        status: 503,
+        unsupported: false,
+        project: null,
+        error: 'недоступно',
+      } as unknown as T;
+
+    case 'delete_chat_project':
+      return {
+        ok: false,
+        status: 503,
+        unsupported: false,
+        deleted_id: null,
+        unassigned_conversations: 0,
+        error: 'недоступно',
+      } as unknown as T;
 
     case 'voice_transcribe_audio':
     case 'voice_speak':
     case 'rename_conversation':
+    case 'update_conversation':
     case 'delete_conversation':
     case 'activate_conversation':
       throw new Error('недоступно: действие требует подключения к шлюзу Imperal');
@@ -538,10 +579,71 @@ function headersToRecord(headers?: HeadersInit): Record<string, string> {
   return out;
 }
 
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+/**
+ * Serializes a browser FormData payload into a standards-compliant RFC 7578
+ * `multipart/form-data` binary buffer so Tauri iOS WKWebView can proxy file uploads
+ * (`/v1/files`, `/v1/voice/stt`, etc.) through Rust `gateway_http_request` without CORS failures.
+ */
+export async function serializeFormDataToMultipart(
+  form: FormData
+): Promise<{ contentType: string; bodyBase64: string; byteLength: number }> {
+  const boundary = `----WebbeeBoundary${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const escapeQuotes = (s: string) => s.replace(/["\r\n]/g, '_');
+
+  for (const [key, value] of form.entries()) {
+    const safeKey = escapeQuotes(key);
+    if (typeof value === 'string') {
+      chunks.push(
+        encoder.encode(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"\r\n\r\n${value}\r\n`
+        )
+      );
+    } else {
+      const fileObj = value as Blob & { name?: string };
+      const filename = escapeQuotes(
+        typeof fileObj.name === 'string' && fileObj.name.trim() ? fileObj.name : 'file'
+      );
+      const mime = (fileObj.type || '').trim() || 'application/octet-stream';
+      const header = encoder.encode(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${safeKey}"; filename="${filename}"\r\nContent-Type: ${mime}\r\n\r\n`
+      );
+      const fileBytes = new Uint8Array(await fileObj.arrayBuffer());
+      chunks.push(header, fileBytes, encoder.encode('\r\n'));
+    }
+  }
+  chunks.push(encoder.encode(`--${boundary}--\r\n`));
+
+  const totalLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    bodyBase64: uint8ArrayToBase64(merged),
+    byteLength: totalLen,
+  };
+}
+
 /**
  * CORS-safe fetch wrapper for Imperal Gateway calls inside Tauri v2 WebViews
  * (notably iOS WKWebView where origin is tauri://localhost).
- * Falls back to native fetch() in browsers, Vitest, SSE streams, and FormData uploads.
+ * Supports JSON/text bodies AND multipart FormData uploads via Rust `gateway_http_request`.
+ * Falls back to native fetch() in browsers, Vitest, and SSE streams.
  */
 export async function gatewayFetch(
   input: RequestInfo | URL,
@@ -552,16 +654,35 @@ export async function gatewayFetch(
   const accept = (headersObj['Accept'] || headersObj['accept'] || '').toLowerCase();
   const isSse = accept.includes('text/event-stream');
   const body = init?.body;
-  const canProxyBody = body === undefined || body === null || typeof body === 'string';
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
+  const canProxyBody =
+    body === undefined || body === null || typeof body === 'string' || isFormData;
 
   if (isTauriEnvironment() && isImperalGatewayUrl(url) && !isSse && canProxyBody) {
     try {
+      let bodyText: string | undefined = typeof body === 'string' ? body : undefined;
+      let bodyBase64: string | undefined;
+      const proxiedHeaders: Record<string, string> = { ...headersObj };
+
+      if (isFormData) {
+        for (const k of Object.keys(proxiedHeaders)) {
+          if (k.toLowerCase() === 'content-type') {
+            delete proxiedHeaders[k];
+          }
+        }
+        const serialized = await serializeFormDataToMultipart(body as FormData);
+        proxiedHeaders['Content-Type'] = serialized.contentType;
+        bodyBase64 = serialized.bodyBase64;
+        bodyText = undefined;
+      }
+
       const res = await invokeCommand<GatewayHttpProxyResponse>('gateway_http_request', {
         req: {
           url,
           method: (init?.method || 'GET').toUpperCase(),
-          headers: headersObj,
-          body: typeof body === 'string' ? body : undefined,
+          headers: proxiedHeaders,
+          body: bodyText,
+          body_base64: bodyBase64,
           response_base64: Boolean(init?.responseBase64),
         },
       });

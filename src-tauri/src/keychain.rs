@@ -524,10 +524,32 @@ pub async fn refresh_credentials_if_needed(
     let mut last_err: Option<String> = None;
 
     for rt in &candidate_rts {
+        #[cfg(target_os = "ios")]
+        let (surface, device_type, os_name, device_name) =
+            ("ios", "mobile", "iOS", "Webbee iPhone");
+        #[cfg(target_os = "android")]
+        let (surface, device_type, os_name, device_name) =
+            ("android-phone", "mobile", "Android", "Webbee Android");
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let (surface, device_type, os_name, device_name) =
+            ("desktop", "desktop", std::env::consts::OS, "Webbee Desktop");
+
+        let app_version = env!("CARGO_PKG_VERSION");
         let resp = match client
             .post(&url)
             .header("Accept", "application/json")
-            .json(&serde_json::json!({ "refresh_token": rt }))
+            .header("X-Imperal-Surface", surface)
+            .header("X-Imperal-Device-Type", device_type)
+            .header("X-Imperal-OS-Name", os_name)
+            .header("X-Imperal-Device-Name", device_name)
+            .header("X-Imperal-App-Version", app_version)
+            .json(&serde_json::json!({
+                "refresh_token": rt,
+                "device_type": device_type,
+                "os_name": os_name,
+                "device_name": device_name,
+                "app_version": app_version,
+            }))
             .send()
             .await
         {

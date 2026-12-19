@@ -103,6 +103,7 @@ targets:
         weak: true
       - sdk: AVFoundation.framework
       - sdk: CoreGraphics.framework
+      - sdk: LocalAuthentication.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: QuartzCore.framework
@@ -163,6 +164,7 @@ targets:
     type: application
     platform: watchOS
     deploymentTarget: "10.0"
+    scheme: {}
     sources:
       - path: WebbeeWatch
         excludes: ["Info.plist"]
@@ -178,6 +180,8 @@ targets:
         WKRunsIndependentlyOfCompanionApp: true
         UIBackgroundModes:
           - audio
+        WKBackgroundModes:
+          - self-care
     settings:
       base:
         PRODUCT_NAME: WebbeeWatch

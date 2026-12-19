@@ -1,5 +1,26 @@
 import CryptoKit
 import Foundation
+import WatchKit
+
+struct WatchDeviceIdentity: Equatable {
+    let deviceType: String
+    let osName: String
+    let osVersion: String
+    let deviceName: String
+    let appVersion: String
+    let deviceId: String
+
+    var bodyFields: [String: Any] {
+        [
+            "device_type": deviceType,
+            "os_name": osName,
+            "os_version": osVersion,
+            "device_name": deviceName,
+            "app_version": appVersion,
+            "device_id": deviceId,
+        ]
+    }
+}
 
 struct WatchChatReply {
     let text: String
@@ -82,10 +103,54 @@ final class WatchGatewayClient {
         return base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
+    static let deviceIdDefaultsKey = "webbee_watch_device_id_v1"
+
+    static func currentDeviceIdentity() -> WatchDeviceIdentity {
+        let dev = WKInterfaceDevice.current()
+        let osVersion = dev.systemVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceName = rawName.isEmpty ? "Apple Watch" : rawName
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.2"
+        let cleanAppVersion = appVersion.isEmpty ? "0.2.2" : appVersion
+
+        let storedId = (UserDefaults.standard.string(forKey: deviceIdDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let deviceId: String
+        if !storedId.isEmpty {
+            deviceId = storedId
+        } else {
+            let vendorId = dev.identifierForVendor?.uuidString ?? UUID().uuidString
+            let generated = "dev_watch_\(vendorId.lowercased())"
+            UserDefaults.standard.set(generated, forKey: deviceIdDefaultsKey)
+            deviceId = generated
+        }
+
+        return WatchDeviceIdentity(
+            deviceType: "watch",
+            osName: "watchOS",
+            osVersion: osVersion.isEmpty ? "10.0" : osVersion,
+            deviceName: deviceName,
+            appVersion: cleanAppVersion,
+            deviceId: deviceId
+        )
+    }
+
+    static func applyDeviceIdentityHeaders(_ request: inout URLRequest) {
+        let id = currentDeviceIdentity()
+        request.setValue(canonicalSurface, forHTTPHeaderField: "X-Imperal-Surface")
+        request.setValue(canonicalSurface, forHTTPHeaderField: "X-Client-Surface")
+        request.setValue(id.deviceType, forHTTPHeaderField: "X-Imperal-Device-Type")
+        request.setValue(id.osName, forHTTPHeaderField: "X-Imperal-OS-Name")
+        request.setValue(id.osVersion, forHTTPHeaderField: "X-Imperal-OS-Version")
+        request.setValue(id.deviceName, forHTTPHeaderField: "X-Imperal-Device-Name")
+        request.setValue(id.appVersion, forHTTPHeaderField: "X-Imperal-App-Version")
+        request.setValue(id.deviceId, forHTTPHeaderField: "X-Imperal-Device-Id")
+        request.setValue("WebbeeWatch/\(id.appVersion) (watchOS \(id.osVersion))", forHTTPHeaderField: "User-Agent")
+    }
+
     private func applySurfaceHeaders(_ request: inout URLRequest) {
-        request.setValue(Self.canonicalSurface, forHTTPHeaderField: "X-Imperal-Surface")
-        request.setValue(Self.canonicalSurface, forHTTPHeaderField: "X-Client-Surface")
-        request.setValue("WebbeeWatch/0.2.2", forHTTPHeaderField: "User-Agent")
+        Self.applyDeviceIdentityHeaders(&request)
     }
 
     // MARK: - Standalone RFC 8628 Device Flow (PKCE S256)
@@ -97,18 +162,23 @@ final class WatchGatewayClient {
         }
 
         let (verifier, challenge) = generatePkcePair()
+        let identity = Self.currentDeviceIdentity()
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         applySurfaceHeaders(&request)
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var bodyObj: [String: Any] = [
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "client_name": "Webbee Apple Watch",
+            "client_name": identity.deviceName,
             "surface": Self.canonicalSurface,
-        ])
+        ]
+        for (k, v) in identity.bodyFields {
+            bodyObj[k] = v
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
 
         let (data, resp) = try await session.data(for: request)
         guard let http = resp as? HTTPURLResponse else {
@@ -152,15 +222,21 @@ final class WatchGatewayClient {
             throw WatchGatewayError.invalidUrl
         }
 
+        let identity = Self.currentDeviceIdentity()
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         applySurfaceHeaders(&request)
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+        var bodyObj: [String: Any] = [
             "device_code": deviceCode,
             "code_verifier": codeVerifier,
-        ])
+            "surface": Self.canonicalSurface,
+        ]
+        for (k, v) in identity.bodyFields {
+            bodyObj[k] = v
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
 
         let (data, resp) = try await session.data(for: request)
         guard let http = resp as? HTTPURLResponse else {
@@ -367,6 +443,60 @@ final class WatchGatewayClient {
 
     // MARK: - Chat Send + Real-Time SSE Streaming
 
+    func createVoiceLiveTicket(
+        token: String,
+        gatewayUrl: String,
+        onRefreshToken: (@Sendable () async -> String?)? = nil
+    ) async throws -> (ticket: String, wsUrl: String?) {
+        guard !token.isEmpty else { throw WatchGatewayError.missingToken }
+        let base = normalizedBase(gatewayUrl)
+        guard let url = URL(string: "\(base)/v1/voice/live/ticket") else {
+            throw WatchGatewayError.invalidUrl
+        }
+        let (data, http) = try await sendWithAuthRetry(
+            initialToken: token,
+            onRefreshToken: onRefreshToken
+        ) { authToken in
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            self.applySurfaceHeaders(&req)
+            return req
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw WatchGatewayError.httpError(http.statusCode, extractErrorMessage(from: data))
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ticket = (json["ticket"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !ticket.isEmpty else {
+            throw WatchGatewayError.emptyReply
+        }
+        let wsUrl = (json["ws_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (ticket, wsUrl)
+    }
+
+    /// Parallel read-only SSE observer for `/v1/chat/turn/{id}/stream` used alongside `WS /v1/voice/live`
+    /// so Apple Watch immediately renders Guide commentary (`guide`) and live action steps (`tool_call`, `step_started`, etc.).
+    func observeTurnActivitySSE(
+        assistantId: String,
+        token: String,
+        gatewayUrl: String,
+        onRefreshToken: (@Sendable () async -> String?)? = nil,
+        onActivity: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil
+    ) async {
+        guard !assistantId.isEmpty, !token.isEmpty else { return }
+        let base = normalizedBase(gatewayUrl)
+        _ = try? await streamTurnSSE(
+            assistantId: assistantId,
+            base: base,
+            token: token,
+            onRefreshToken: onRefreshToken,
+            onPartial: nil,
+            onActivity: onActivity
+        )
+    }
+
     func sendAndStreamReply(
         text: String,
         conversationId: String?,
@@ -374,7 +504,8 @@ final class WatchGatewayClient {
         gatewayUrl: String,
         onRefreshToken: (@Sendable () async -> String?)? = nil,
         onTurnCreated: (@Sendable (String?, String?) -> Void)? = nil,
-        onPartialUpdate: (@Sendable (String) -> Void)? = nil
+        onPartialUpdate: (@Sendable (String) -> Void)? = nil,
+        onActivityEvent: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil
     ) async throws -> WatchChatReply {
         guard !token.isEmpty else { throw WatchGatewayError.missingToken }
         let base = normalizedBase(gatewayUrl)
@@ -385,14 +516,15 @@ final class WatchGatewayClient {
         var payload: [String: Any] = [
             "text": text,
             "surface": Self.canonicalSurface,
+            "voice_mode": "live",
         ]
         if let cid = conversationId, !cid.isEmpty {
             payload["conversation_id"] = cid
         }
-        let bodyData = try JSONSerialization.data(withJSONObject: payload)
+        var bodyData = try JSONSerialization.data(withJSONObject: payload)
 
         var activeToken = token
-        let (sendData, sendHttp) = try await sendWithAuthRetry(
+        var (sendData, sendHttp) = try await sendWithAuthRetry(
             initialToken: activeToken,
             onRefreshToken: {
                 if let refreshed = await onRefreshToken?() {
@@ -413,6 +545,36 @@ final class WatchGatewayClient {
             return req
         }
 
+        // Auto-recover if a cached/stale conversation_id was deleted or rejected (HTTP 404):
+        // retry once without conversation_id so Watch starts a fresh conversation transparently.
+        var effectiveConvId = conversationId
+        if sendHttp.statusCode == 404, effectiveConvId != nil {
+            NSLog("[WatchGatewayClient] Stale conversation_id=%@ returned 404; retrying without conversation_id", effectiveConvId ?? "")
+            effectiveConvId = nil
+            payload.removeValue(forKey: "conversation_id")
+            bodyData = try JSONSerialization.data(withJSONObject: payload)
+            (sendData, sendHttp) = try await sendWithAuthRetry(
+                initialToken: activeToken,
+                onRefreshToken: {
+                    if let refreshed = await onRefreshToken?() {
+                        activeToken = refreshed
+                        return refreshed
+                    }
+                    return nil
+                }
+            ) { authToken in
+                activeToken = authToken
+                var req = URLRequest(url: sendUrl)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                self.applySurfaceHeaders(&req)
+                req.httpBody = bodyData
+                return req
+            }
+        }
+
         guard (200...299).contains(sendHttp.statusCode) else {
             throw WatchGatewayError.httpError(sendHttp.statusCode, extractErrorMessage(from: sendData))
         }
@@ -421,13 +583,14 @@ final class WatchGatewayClient {
             throw WatchGatewayError.emptyReply
         }
 
-        let resolvedConvId = (sendJson["conversation_id"] as? String) ?? conversationId
+        let resolvedConvId = (sendJson["conversation_id"] as? String) ?? effectiveConvId
         let assistantId = (sendJson["assistant_message_id"] as? String) ?? ""
 
         if let immediate = (sendJson["reply"] as? String) ?? (sendJson["response"] as? String),
            !immediate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let trimmed = immediate.trimmingCharacters(in: .whitespacesAndNewlines)
-            onTurnCreated?(assistantId.isEmpty ? nil : assistantId, resolvedConvId)
+            // Contract: onTurnCreated(conversationId, assistantMessageId)
+            onTurnCreated?(resolvedConvId, assistantId.isEmpty ? nil : assistantId)
             onPartialUpdate?(trimmed)
             return WatchChatReply(
                 text: trimmed,
@@ -440,7 +603,8 @@ final class WatchGatewayClient {
             throw WatchGatewayError.emptyReply
         }
 
-        onTurnCreated?(assistantId, resolvedConvId)
+        // Contract: onTurnCreated(conversationId, assistantMessageId)
+        onTurnCreated?(resolvedConvId, assistantId)
 
         // Primary path: real-time SSE `/v1/chat/turn/{assistantId}/stream`
         var sseAccumulated = ""
@@ -458,7 +622,8 @@ final class WatchGatewayClient {
                 if let nextCursor, !nextCursor.isEmpty {
                     sseCursor = nextCursor
                 }
-            }
+            },
+            onActivity: onActivityEvent
         ) {
             let clean = streamed.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty {
@@ -615,27 +780,36 @@ final class WatchGatewayClient {
     ) async throws -> Data {
         guard !token.isEmpty else { throw WatchGatewayError.missingToken }
         let base = normalizedBase(gatewayUrl)
-        let candidatePaths = (mode == "live")
-            ? ["/v1/voice/speak/live", "/v1/voice/speak"]
-            : ["/v1/voice/speak"]
-
-        var payload: [String: Any] = [
+        var standardPayload: [String: Any] = [
             "text": text,
-            "mode": mode,
-            "stream": stream,
             "surface": Self.canonicalSurface,
         ]
         if let voice, !voice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            payload["voice"] = voice.trimmingCharacters(in: .whitespacesAndNewlines)
+            standardPayload["voice"] = voice.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
+        var livePayload = standardPayload
+        livePayload["mode"] = "live"
+        livePayload["stream"] = stream
         if let turnId, !turnId.isEmpty {
-            payload["turn_id"] = turnId
+            livePayload["turn_id"] = turnId
         }
-        let bodyData = try JSONSerialization.data(withJSONObject: payload)
+
+        let candidates: [(path: String, body: Data)]
+        if mode == "live" {
+            candidates = [
+                ("/v1/voice/speak/live", try JSONSerialization.data(withJSONObject: livePayload)),
+                ("/v1/voice/speak", try JSONSerialization.data(withJSONObject: standardPayload)),
+            ]
+        } else {
+            candidates = [
+                ("/v1/voice/speak", try JSONSerialization.data(withJSONObject: standardPayload)),
+            ]
+        }
 
         var lastError: Error = WatchGatewayError.invalidUrl
-        for (idx, path) in candidatePaths.enumerated() {
-            guard let url = URL(string: "\(base)\(path)") else { continue }
+        for (idx, candidate) in candidates.enumerated() {
+            guard let url = URL(string: "\(base)\(candidate.path)") else { continue }
             let (data, http) = try await sendWithAuthRetry(
                 initialToken: token,
                 onRefreshToken: onRefreshToken
@@ -646,7 +820,7 @@ final class WatchGatewayClient {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.setValue("audio/mpeg, audio/*, application/json", forHTTPHeaderField: "Accept")
                 self.applySurfaceHeaders(&req)
-                req.httpBody = bodyData
+                req.httpBody = candidate.body
                 return req
             }
 
@@ -655,17 +829,24 @@ final class WatchGatewayClient {
                 if contentType.contains("application/json"),
                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let b64 = (json["audio_base64"] as? String) ?? (json["audio"] as? String),
-                   let decoded = Data(base64Encoded: b64) {
+                   let decoded = Data(base64Encoded: b64),
+                   !decoded.isEmpty {
                     return decoded
                 }
-                return data
+                if !data.isEmpty {
+                    return data
+                }
             }
 
-            if http.statusCode == 404 && idx + 1 < candidatePaths.count {
-                lastError = WatchGatewayError.httpError(http.statusCode, extractErrorMessage(from: data))
+            let errMsg = extractErrorMessage(from: data)
+            lastError = WatchGatewayError.httpError(http.statusCode, errMsg)
+            NSLog("[WatchGatewayClient] TTS %@ failed HTTP %d: %@", candidate.path, http.statusCode, errMsg)
+            // Fall back to standard /v1/voice/speak on 404/405 or transient 5xx (e.g. live Redis ACL error)
+            let canFallback = (http.statusCode == 404 || http.statusCode == 405 || http.statusCode >= 500)
+            if canFallback && idx + 1 < candidates.count {
                 continue
             }
-            throw WatchGatewayError.httpError(http.statusCode, extractErrorMessage(from: data))
+            throw lastError
         }
         throw lastError
     }
@@ -677,7 +858,8 @@ final class WatchGatewayClient {
         base: String,
         token: String,
         onRefreshToken: (@Sendable () async -> String?)?,
-        onPartial: ((String, String?) -> Void)? = nil
+        onPartial: ((String, String?) -> Void)? = nil,
+        onActivity: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil
     ) async throws -> String? {
         var currentToken = token
         var cursor = "0-0"
@@ -738,7 +920,8 @@ final class WatchGatewayClient {
                             if let result = try parseSSEFrame(
                                 event: currentEvent,
                                 dataString: joined,
-                                accumulated: &accumulated
+                                accumulated: &accumulated,
+                                onActivity: onActivity
                             ) {
                                 onPartial?(accumulated, currentId)
                                 if result.isDone {
@@ -778,7 +961,8 @@ final class WatchGatewayClient {
                 if let result = try parseSSEFrame(
                     event: currentEvent,
                     dataString: joined,
-                    accumulated: &accumulated
+                    accumulated: &accumulated,
+                    onActivity: onActivity
                 ) {
                     onPartial?(accumulated, currentId)
                     if result.isDone {
@@ -796,7 +980,8 @@ final class WatchGatewayClient {
     private func parseSSEFrame(
         event: String,
         dataString: String,
-        accumulated: inout String
+        accumulated: inout String,
+        onActivity: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil
     ) throws -> (isDone: Bool, finalText: String)? {
         guard let data = dataString.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -807,7 +992,145 @@ final class WatchGatewayClient {
             ? ((obj["event"] as? String) ?? (obj["type"] as? String) ?? "message")
             : event
 
-        switch kind {
+        switch kind.lowercased() {
+        case "guide":
+            let rawText = (obj["text"] as? String)
+                ?? (obj["comment"] as? String)
+                ?? (obj["message"] as? String)
+                ?? (obj["summary"] as? String)
+                ?? ""
+            let cleaned = WatchTurnTextFormatter.cleanHumanCommentary(rawText)
+            let phase = (obj["phase"] as? String) ?? (obj["guide_kind"] as? String)
+            if !cleaned.isEmpty || phase != nil {
+                var evt = WatchTurnActivityEvent()
+                evt.phase = phase
+                evt.guideText = cleaned.isEmpty ? nil : cleaned
+                evt.guidePhase = phase
+                onActivity?(evt)
+            }
+            return nil
+
+        case "say":
+            let rawText = (obj["text"] as? String)
+                ?? (obj["delta"] as? String)
+                ?? (obj["content"] as? String)
+                ?? (obj["message"] as? String)
+                ?? ""
+            let cleaned = WatchTurnTextFormatter.cleanHumanCommentary(rawText)
+            if !cleaned.isEmpty {
+                var evt = WatchTurnActivityEvent()
+                evt.phase = (obj["phase"] as? String) ?? "speaking"
+                evt.sayText = cleaned
+                onActivity?(evt)
+            }
+            return nil
+
+        case "thinking", "thought", "reasoning":
+            let raw = (obj["text"] as? String)
+                ?? (obj["thought"] as? String)
+                ?? (obj["reasoning"] as? String)
+                ?? (obj["message"] as? String)
+                ?? ""
+            let cleaned = WatchTurnTextFormatter.cleanHumanCommentary(raw)
+            if !cleaned.isEmpty {
+                var evt = WatchTurnActivityEvent()
+                evt.phase = (obj["phase"] as? String) ?? "thinking"
+                evt.thinkingText = cleaned
+                onActivity?(evt)
+            }
+            return nil
+
+        case "progress":
+            let raw = (obj["message"] as? String)
+                ?? (obj["text"] as? String)
+                ?? (obj["summary"] as? String)
+                ?? (obj["label"] as? String)
+                ?? ""
+            let cleaned = WatchTurnTextFormatter.cleanHumanCommentary(raw)
+            if !cleaned.isEmpty {
+                var evt = WatchTurnActivityEvent()
+                evt.phase = obj["phase"] as? String
+                evt.stepId = (obj["step_id"] as? String) ?? (obj["id"] as? String)
+                evt.stepLabel = cleaned
+                evt.stepOk = obj["ok"] as? Bool
+                onActivity?(evt)
+            }
+            return nil
+
+        case "step_started", "step_finished", "step":
+            let labelRaw = (obj["title"] as? String)
+                ?? (obj["label"] as? String)
+                ?? (obj["step"] as? String)
+                ?? (obj["name"] as? String)
+                ?? (obj["message"] as? String)
+                ?? (obj["text"] as? String)
+                ?? ""
+            let label = WatchTurnTextFormatter.cleanHumanCommentary(labelRaw)
+            if !label.isEmpty {
+                var evt = WatchTurnActivityEvent()
+                evt.phase = obj["phase"] as? String
+                evt.stepId = (obj["step_id"] as? String) ?? (obj["id"] as? String)
+                evt.stepLabel = label
+                if let explicitOk = obj["ok"] as? Bool {
+                    evt.stepOk = explicitOk
+                } else if kind.lowercased() == "step_finished" {
+                    evt.stepOk = (obj["error"] == nil)
+                }
+                onActivity?(evt)
+            }
+            return nil
+
+        case "tool_call", "tool_result", "tool", "action":
+            let toolName = (obj["tool"] as? String)
+                ?? (obj["tool_name"] as? String)
+                ?? (obj["function"] as? String)
+                ?? (obj["name"] as? String)
+                ?? (obj["action"] as? String)
+                ?? ""
+            if !toolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                var evt = WatchTurnActivityEvent()
+                evt.phase = (obj["phase"] as? String) ?? "tools"
+                evt.toolId = (obj["call_id"] as? String)
+                    ?? (obj["tool_call_id"] as? String)
+                    ?? (obj["id"] as? String)
+                evt.toolName = toolName
+                let summaryRaw = (obj["summary"] as? String)
+                    ?? (obj["detail"] as? String)
+                    ?? (obj["message"] as? String)
+                    ?? (obj["error"] as? String)
+                    ?? ""
+                let cleanedSummary = WatchTurnTextFormatter.cleanHumanCommentary(summaryRaw)
+                evt.toolSummary = cleanedSummary.isEmpty ? nil : cleanedSummary
+                if let explicitOk = obj["ok"] as? Bool {
+                    evt.toolOk = explicitOk
+                } else if kind.lowercased() == "tool_result" {
+                    evt.toolOk = (obj["error"] == nil)
+                }
+                onActivity?(evt)
+            }
+            return nil
+
+        case "status":
+            var evt = WatchTurnActivityEvent()
+            evt.phase = (obj["phase"] as? String) ?? (obj["state"] as? String)
+            if let guideRaw = (obj["guide_text"] as? String) ?? (obj["guide_comment"] as? String) ?? (obj["guide"] as? String) {
+                let cleaned = WatchTurnTextFormatter.cleanHumanCommentary(guideRaw)
+                if !cleaned.isEmpty {
+                    evt.guideText = cleaned
+                    evt.guidePhase = evt.phase
+                }
+            }
+            if let toolName = (obj["tool"] as? String) ?? (obj["tool_name"] as? String),
+               !toolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                evt.toolName = toolName
+                evt.toolId = (obj["call_id"] as? String) ?? (obj["id"] as? String)
+                evt.toolOk = obj["ok"] as? Bool
+            }
+            if evt.phase != nil || evt.guideText != nil || evt.toolName != nil {
+                onActivity?(evt)
+            }
+            return nil
+
         case "token", "delta", "chunk":
             let piece = (obj["delta"] as? String)
                 ?? (obj["text"] as? String)

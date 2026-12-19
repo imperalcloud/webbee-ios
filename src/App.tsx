@@ -122,6 +122,7 @@ export function App() {
   const [newChatSignal, setNewChatSignal] = useState(0);
   const [mobileVoiceOpen, setMobileVoiceOpen] = useState(false);
   const [mobileThreadsSignal, setMobileThreadsSignal] = useState(0);
+  const [mobileShareSignal, setMobileShareSignal] = useState(0);
   const [mobileThreadTitle, setMobileThreadTitle] = useState<string | null>(null);
   const [apps, setApps] = useState<ExtensionApp[]>([]);
   const [byollm, setByollm] = useState<ByollmConfig>({
@@ -379,8 +380,36 @@ export function App() {
                     cursor = evt.id;
                   }
                   const data = evt.data || {};
+                  if (
+                    evt.event === 'status' ||
+                    evt.event === 'guide' ||
+                    evt.event === 'thinking' ||
+                    evt.event === 'progress' ||
+                    evt.event === 'tool_call' ||
+                    evt.event === 'tool_result' ||
+                    evt.event === 'step_started' ||
+                    evt.event === 'step_finished'
+                  ) {
+                    hooks?.onActivityEvent?.(evt.event, data);
+                  }
                   if (evt.event === 'status') {
                     hooks?.onPhase?.(String(data.phase || 'working'));
+                  } else if (evt.event === 'guide') {
+                    const guideText = String(data.text || data.message || data.summary || '').trim();
+                    const guidePhase = data.phase ? String(data.phase) : undefined;
+                    if (guidePhase) {
+                      hooks?.onPhase?.(guidePhase);
+                    }
+                    if (guideText) {
+                      hooks?.onGuide?.(guideText, guidePhase);
+                    }
+                  } else if (evt.event === 'say') {
+                    const sayText = String(
+                      data.text || data.delta || data.content || data.message || ''
+                    ).trim();
+                    if (sayText) {
+                      hooks?.onSay?.(sayText);
+                    }
                   } else if (evt.event === 'token') {
                     const delta = String(data.delta || data.text || '');
                     if (delta) {
@@ -532,9 +561,21 @@ export function App() {
           activeThreadTitle={mobileThreadTitle || undefined}
           onOpenThreads={() => setMobileThreadsSignal((s) => s + 1)}
           onNewChat={triggerNewChat}
+          onShareChat={() => setMobileShareSignal((s) => s + 1)}
+          canShareChat={Boolean(activeSessionId)}
+          notificationsSound={settings.notifications_sound}
+          onToggleNotificationSound={() => {
+            void handlePatchSettings({ notifications_sound: !settings.notifications_sound });
+          }}
           onVoiceTurn={handleMobileVoiceTurn}
           voiceOpen={mobileVoiceOpen}
           onVoiceOpenChange={setMobileVoiceOpen}
+          conversationId={activeSessionId}
+          onConversationIdChange={(cid) => {
+            if (cid && cid !== activeSessionId) {
+              setActiveSessionId(cid);
+            }
+          }}
           renderByollm={() => (
             <ByollmTab
               byollm={byollm}
@@ -589,6 +630,7 @@ export function App() {
             onOpenLiveVoice={() => setMobileVoiceOpen(true)}
             hideMobileSubBar
             openThreadsSignal={mobileThreadsSignal}
+            shareChatSignal={mobileShareSignal}
             onActiveTitleChange={setMobileThreadTitle}
           />
         </MobileUltraShell>
