@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@imperal/design-tokens':
-        specifier: github:imperalcloud/imperal-design-tokens#v0.5.1
-        version: https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/b7b1e43238c1bbd3eef3bd192e5f0827d6c552a2
+        specifier: github:imperalcloud/imperal-design-tokens#v0.10.0
+        version: https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/8b0ecdf91cffbf13fe56f0429f6b7d6467e7231a
       '@imperal/ui-kit':
-        specifier: github:imperalcloud/imperal-ui-kit#v0.4.0
-        version: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/067c483d7f89bead7c14057d77e993cfa1115e49(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: github:imperalcloud/imperal-ui-kit#v0.14.1
+        version: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/0675d5719a3a051e1faaacef14887b56c2454625(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@tauri-apps/api':
         specifier: ^2.2.0
         version: 2.13.0
@@ -381,13 +381,13 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
-  '@imperal/design-tokens@https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/b7b1e43238c1bbd3eef3bd192e5f0827d6c552a2':
-    resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/b7b1e43238c1bbd3eef3bd192e5f0827d6c552a2}
-    version: 0.5.1
+  '@imperal/design-tokens@https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/8b0ecdf91cffbf13fe56f0429f6b7d6467e7231a':
+    resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/8b0ecdf91cffbf13fe56f0429f6b7d6467e7231a}
+    version: 0.10.0
 
-  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/067c483d7f89bead7c14057d77e993cfa1115e49':
-    resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/067c483d7f89bead7c14057d77e993cfa1115e49}
-    version: 0.4.0
+  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/0675d5719a3a051e1faaacef14887b56c2454625':
+    resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/0675d5719a3a051e1faaacef14887b56c2454625}
+    version: 0.14.1
     hasBin: true
     peerDependencies:
       react: '>=19'
@@ -2286,9 +2286,9 @@ snapshots:
   '@floating-ui/utils@0.2.12':
     optional: true
 
-  '@imperal/design-tokens@https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/b7b1e43238c1bbd3eef3bd192e5f0827d6c552a2': {}
+  '@imperal/design-tokens@https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/8b0ecdf91cffbf13fe56f0429f6b7d6467e7231a': {}
 
-  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/067c483d7f89bead7c14057d77e993cfa1115e49(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/0675d5719a3a051e1faaacef14887b56c2454625(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@tiptap/extension-placeholder': 3.35.2(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))
       '@tiptap/react': 3.35.2(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)

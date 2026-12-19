@@ -13,17 +13,19 @@ import {
   resolveLocale,
   type ResolvedLocale,
 } from '../../lib/ui-helpers';
+import {
+  ApprovalsPanel,
+  DeviceVerifyCard,
+  SessionsPanel,
+  getVerificationCopy,
+  type VerificationSection,
+} from '@imperal/ui-kit/work';
+import { Button } from '@imperal/ui-kit/controls';
 import { AgentsPanel } from './components/AgentsPanel';
-import { ApprovalsPanel } from './components/ApprovalsPanel';
-import { DeviceVerifyCard } from './components/DeviceVerifyCard';
-import { SessionsPanel } from './components/SessionsPanel';
-import { getVerificationCopy } from './i18n';
 import {
   useVerificationCenter,
   type UseVerificationCenterResult,
 } from './useVerificationCenter';
-
-import type { VerificationSection } from './types';
 
 type ConcreteVerificationSection = Exclude<VerificationSection, 'all'>;
 
@@ -241,22 +243,23 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
           <div className="flex items-center gap-2">
             {!compact && Math.floor(vc.snapshot.fetchedAt / 1000) > 0 && (
               <span className="hidden text-[11px] text-[var(--imp-color-text-subtle)] sm:inline">
-                {copy.lastUpdated}: {formatUnixRelative(Math.floor(vc.snapshot.fetchedAt / 1000), locale)}
+                {copy.lastUpdated}: {formatUnixRelative(Math.floor(vc.snapshot.fetchedAt / 1000))}
               </span>
             )}
-            <button
+            <Button
               type="button"
+              variant="secondary"
               data-testid="verification-refresh-btn"
               onClick={() => void vc.refresh()}
               disabled={!isAuthenticated || vc.refreshing}
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--imp-radius-md)] border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] px-3.5 py-2 text-xs font-medium text-[var(--imp-color-text)] transition-colors hover:bg-[var(--imp-color-surface-2)] disabled:cursor-not-allowed disabled:opacity-50"
+              className="min-h-[44px]"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${vc.refreshing ? 'animate-spin' : ''}`}
                 aria-hidden="true"
               />
               <span>{vc.refreshing ? copy.refreshing : copy.refresh}</span>
-            </button>
+            </Button>
           </div>
         </header>
       )}
@@ -426,7 +429,6 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
             {showSessions && (
               <SessionsPanel
                 sessions={vc.sessions}
-                locale={locale}
                 copy={copy.sessions}
                 pendingSessionId={vc.pendingSessionId}
                 revokingOthers={vc.revokingOthers}

@@ -28,10 +28,12 @@ import { UiAlert, UiBadge, useI18n } from '../../lib/ui-helpers';
 import {
   ProviderMeta,
   normalizeCloudByollmConfig,
+  providerConsoleLabel,
+  providerDescription,
   sanitizeCandidateKey,
   validateCustomEndpointUrl,
   validateKeyFormat,
-} from './byollmMeta';
+} from '@imperal/ui-kit/work';
 
 export interface ProviderConnectPanelProps {
   meta: ProviderMeta;
@@ -62,9 +64,9 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
   const { locale } = useI18n();
   const isRu = locale === 'ru';
 
-  const isLocal = Boolean(meta.isLocal);
-  const cloudProvId = isLocal ? null : (meta.id as CloudByollmProviderId);
-  const existing = cloudProvId ? cloudConfig?.providers?.[cloudProvId] : undefined;
+  const isLocal = false;
+  const cloudProvId: CloudByollmProviderId = meta.id;
+  const existing = cloudConfig?.providers?.[cloudProvId];
 
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState(existing?.base_url || '');
@@ -307,7 +309,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     let cleanedKey = trimmedKey ? sanitizeCandidateKey(trimmedKey) : '';
 
     if (meta.requiresBaseUrl) {
-      const urlErr = validateCustomEndpointUrl(trimmedUrl, locale);
+      const urlErr = validateCustomEndpointUrl(trimmedUrl);
       if (urlErr) {
         setErrorMsg(urlErr);
         return;
@@ -315,7 +317,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     }
 
     if (trimmedKey) {
-      const formatCheck = validateKeyFormat(cloudProvId, trimmedKey, locale);
+      const formatCheck = validateKeyFormat(cloudProvId, trimmedKey);
       if (!formatCheck.ok) {
         setErrorMsg(formatCheck.message || (isRu ? 'Неверный формат ключа.' : 'Invalid key format.'));
         setErrorHint(formatCheck.hint || null);
@@ -369,7 +371,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     let cleanedKey = trimmedKey ? sanitizeCandidateKey(trimmedKey) : '';
 
     if (meta.requiresBaseUrl) {
-      const urlErr = validateCustomEndpointUrl(trimmedUrl, locale);
+      const urlErr = validateCustomEndpointUrl(trimmedUrl);
       if (urlErr) {
         setErrorMsg(urlErr);
         return;
@@ -377,7 +379,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     }
 
     if (trimmedKey) {
-      const formatCheck = validateKeyFormat(cloudProvId, trimmedKey, locale);
+      const formatCheck = validateKeyFormat(cloudProvId, trimmedKey);
       if (!formatCheck.ok) {
         setErrorMsg(formatCheck.message || (isRu ? 'Неверный формат ключа.' : 'Invalid key format.'));
         setErrorHint(formatCheck.hint || null);
@@ -550,7 +552,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
                 {isRu ? 'Локальные модели (Ollama / LM Studio)' : 'Local Models (Ollama / LM Studio)'}
               </h3>
               <p className="text-xs text-muted mt-0.5">
-                {isRu ? meta.descriptionRu : meta.descriptionEn}
+                {providerDescription(meta.id)}
               </p>
             </div>
           </div>
@@ -788,7 +790,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
               )}
             </div>
             <p className="text-xs text-muted mt-0.5">
-              {isRu ? meta.descriptionRu : meta.descriptionEn}
+              {providerDescription(meta.id)}
             </p>
           </div>
         </div>
@@ -919,7 +921,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
                   onClick={() => void openExternalBrowser(meta.consoleUrl!)}
                   className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
                 >
-                  <span>{isRu ? meta.consoleLabelRu : meta.consoleLabelEn}</span>
+                  <span>{providerConsoleLabel(meta.id)}</span>
                   <ExternalLink className="h-3 w-3" />
                 </button>
               )}
@@ -941,11 +943,11 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
               }
               className="w-full rounded-lg border border-hair bg-app px-3 py-2 text-body font-mono focus:outline-none focus:border-[var(--imp-color-primary)]"
             />
-            {meta.keyPrefixHint && (
+            {meta.keyPlaceholder && (
               <p className="text-[11px] text-muted mt-1">
                 {isRu
-                  ? `Ожидаемый формат: ${meta.keyPrefixHint}`
-                  : `Expected format: ${meta.keyPrefixHint}`}
+                  ? `Ожидаемый формат: ${meta.keyPlaceholder}`
+                  : `Expected format: ${meta.keyPlaceholder}`}
               </p>
             )}
           </div>

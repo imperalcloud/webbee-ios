@@ -2,8 +2,11 @@ import React, { useMemo } from 'react';
 import { DeclarativeRenderer, ImperalUIProvider, type UINode } from '@imperal/ui-kit';
 import { Bot, Layers } from 'lucide-react';
 import { UiBadge, UiEmpty, formatUnixRelative, type ResolvedLocale } from '../../../lib/ui-helpers';
-import type { VerificationCopy } from '../i18n';
-import type { OrchestraAgentSession, OrchestraRoomSummary } from '../types';
+import type {
+  OrchestraAgentSession,
+  OrchestraRoomSummary,
+  VerificationCopy,
+} from '@imperal/ui-kit/work';
 
 export interface AgentsPanelProps {
   agents: OrchestraAgentSession[];
@@ -159,7 +162,7 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
                             </span>
                           )}
                           {agent.updatedAt && (
-                            <span>{formatUnixRelative(agent.updatedAt, locale)}</span>
+                            <span>{formatUnixRelative(agent.updatedAt)}</span>
                           )}
                         </div>
                       </div>

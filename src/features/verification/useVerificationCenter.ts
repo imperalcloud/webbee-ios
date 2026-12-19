@@ -13,7 +13,7 @@ import type {
   OrchestraAgentSession,
   OrchestraRoomSummary,
   VerificationSnapshot,
-} from './types';
+} from '@imperal/ui-kit/work';
 
 export interface UseVerificationCenterOptions {
   /** Bearer JWT for auth.imperal.io. When absent and previewMode is false, client stays unauthenticated. */

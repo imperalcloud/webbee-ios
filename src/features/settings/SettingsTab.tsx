@@ -794,8 +794,7 @@ export function SettingsTab({
                         const lastSeenLabel =
                           typeof lastSeenVal === 'number' && Number.isFinite(lastSeenVal)
                             ? formatUnixRelative(
-                                lastSeenVal > 1e12 ? Math.floor(lastSeenVal / 1000) : lastSeenVal,
-                                locale
+                                lastSeenVal > 1e12 ? Math.floor(lastSeenVal / 1000) : lastSeenVal
                               )
                             : typeof lastSeenVal === 'string' && lastSeenVal.trim()
                               ? formatIsoShort(lastSeenVal)

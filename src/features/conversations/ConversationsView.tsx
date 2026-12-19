@@ -65,7 +65,7 @@ import {
   isValidRecordedClip,
   sanitizeSpeakText,
 } from '../mobile/mobileVoice';
-import { UnifiedPromptComposer } from '../../components/UnifiedPromptComposer';
+import { UnifiedPromptComposer } from '@imperal/ui-kit/work';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
 import { chargedLineOf } from '../../lib/turnUsage';
@@ -3502,7 +3502,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             ) : undefined
           }
           hideSendWhenEmpty={Boolean(onOpenLiveVoice)}
-          isRu={isRu}
           sendLabel={t('chat.send')}
           queueLabel={isRu ? 'Добавить в очередь (Enter)' : 'Queue follow-up (Enter)'}
           stopLabel={t('chat.stop')}

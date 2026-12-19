@@ -12,7 +12,7 @@ import {
   sanitizeCandidateKey,
   validateCustomEndpointUrl,
   validateKeyFormat,
-} from '../../features/byollm/byollmMeta';
+} from '@imperal/ui-kit/work';
 
 describe('Desktop BYOLLM v3 — API client, validation & dual-run contracts', () => {
   const originalFetch = globalThis.fetch;
@@ -39,35 +39,38 @@ describe('Desktop BYOLLM v3 — API client, validation & dual-run contracts', ()
       'openai',
       'google',
       'groq',
-      'local',
     ]);
     expect(ALL_PROVIDERS.some((p) => p.id === 'openai_compatible')).toBe(true);
   });
 
   it('validates Stage 1 API key formats and strips accidental Bearer prefix', () => {
-    expect(validateKeyFormat('openrouter', 'sk-or-v1-' + 'a'.repeat(40), false).ok).toBe(true);
-    expect(validateKeyFormat('openrouter', 'Bearer sk-or-v1-' + 'a'.repeat(40), false).ok).toBe(true);
-    expect(validateKeyFormat('openrouter', 'not-a-key', false).ok).toBe(false);
-    expect(validateKeyFormat('openrouter', 'sk-or-v1-abc def', false).ok).toBe(false);
+    // Canonical @imperal/ui-kit/work rule (owner 12-13): no hardcoded prefix regexes
+    // so new provider key formats (e.g. Google AQ.*) work; reject empty, whitespace, or <8 chars.
+    expect(validateKeyFormat('openrouter', 'sk-or-v1-' + 'a'.repeat(40)).ok).toBe(true);
+    expect(validateKeyFormat('openrouter', 'Bearer sk-or-v1-' + 'a'.repeat(40)).ok).toBe(true);
+    expect(validateKeyFormat('openrouter', '').ok).toBe(false);
+    expect(validateKeyFormat('openrouter', 'short').ok).toBe(false);
+    expect(validateKeyFormat('openrouter', 'sk-or-v1-abc def').ok).toBe(false);
 
-    expect(validateKeyFormat('anthropic', 'sk-ant-api03-' + 'x'.repeat(40), false).ok).toBe(true);
-    expect(validateKeyFormat('anthropic', 'sk-proj-wrong', false).ok).toBe(false);
+    expect(validateKeyFormat('anthropic', 'sk-ant-api03-' + 'x'.repeat(40)).ok).toBe(true);
+    expect(validateKeyFormat('anthropic', '1234567').ok).toBe(false);
 
-    expect(validateKeyFormat('groq', 'gsk_' + 'z'.repeat(40), false).ok).toBe(true);
-    expect(validateKeyFormat('groq', 'bad_prefix', false).ok).toBe(false);
+    expect(validateKeyFormat('groq', 'gsk_' + 'z'.repeat(40)).ok).toBe(true);
+    expect(validateKeyFormat('groq', 'bad key with spaces').ok).toBe(false);
 
-    expect(validateKeyFormat('google', 'AIzaSy' + 'A'.repeat(30), false).ok).toBe(true);
-    expect(validateKeyFormat('google', 'short', false).ok).toBe(false);
+    expect(validateKeyFormat('google', 'AIzaSy' + 'A'.repeat(30)).ok).toBe(true);
+    expect(validateKeyFormat('google', 'AQ.' + 'B'.repeat(30)).ok).toBe(true);
+    expect(validateKeyFormat('google', 'short').ok).toBe(false);
   });
 
   it('blocks non-HTTPS and local/private URLs for cloud custom endpoints', () => {
-    expect(validateCustomEndpointUrl('https://llm.example.com/v1', false)).toBeNull();
-    expect(validateCustomEndpointUrl('http://llm.example.com/v1', false)).not.toBeNull();
-    expect(validateCustomEndpointUrl('https://127.0.0.1/v1', false)).not.toBeNull();
-    expect(validateCustomEndpointUrl('https://localhost/v1', false)).not.toBeNull();
-    expect(validateCustomEndpointUrl('https://10.0.0.1/v1', false)).not.toBeNull();
-    expect(validateCustomEndpointUrl('https://169.254.169.254/latest', false)).not.toBeNull();
-    expect(validateCustomEndpointUrl('https://192.168.1.5/v1', false)).not.toBeNull();
+    expect(validateCustomEndpointUrl('https://llm.example.com/v1')).toBeNull();
+    expect(validateCustomEndpointUrl('http://llm.example.com/v1')).not.toBeNull();
+    expect(validateCustomEndpointUrl('https://127.0.0.1/v1')).not.toBeNull();
+    expect(validateCustomEndpointUrl('https://localhost/v1')).not.toBeNull();
+    expect(validateCustomEndpointUrl('https://10.0.0.1/v1')).not.toBeNull();
+    expect(validateCustomEndpointUrl('https://169.254.169.254/latest')).not.toBeNull();
+    expect(validateCustomEndpointUrl('https://192.168.1.5/v1')).not.toBeNull();
   });
 
   it('formats context tokens and model pricing cleanly', () => {

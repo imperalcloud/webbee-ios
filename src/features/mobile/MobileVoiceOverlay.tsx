@@ -25,7 +25,7 @@ import {
   type RecordedAudioClip,
   type VoicePlaybackSpeed,
 } from './mobileVoice';
-import { VoiceEqualizer } from './VoiceEqualizer';
+import { VoiceEqualizer } from '@imperal/ui-kit/work';
 import {
   SentenceStreamChunker,
   StreamingVoiceSpeaker,

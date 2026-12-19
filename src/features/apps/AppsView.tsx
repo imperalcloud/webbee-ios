@@ -14,7 +14,7 @@ import { invokeCommand, isTauriRuntime } from '../../lib/bridge';
 import {
   extractDeclarativeUiNode,
   reconcileInstalledExtensions,
-} from '../../lib/marketplaceFilters';
+} from '@imperal/ui-kit/shell';
 import { normalizeExtensionUiManifest } from '../../lib/extensionPanels';
 import { UiAlert, UiBadge, UiEmpty, isPreviewRuntime, useI18n } from '../../lib/ui-helpers';
 import { MarketplaceTab } from '../marketplace/MarketplaceTab';

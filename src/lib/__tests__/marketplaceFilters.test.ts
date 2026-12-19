@@ -7,7 +7,7 @@ import {
   isSystemOrHiddenMarketplaceApp,
   mergeMarketplaceCatalogApps,
   reconcileInstalledExtensions,
-} from '../marketplaceFilters';
+} from '@imperal/ui-kit/shell';
 import type { ExtensionApp, InstalledExtensionItem, MarketplaceCategoryCount } from '../../types';
 
 function makeApp(overrides: Partial<ExtensionApp>): ExtensionApp {

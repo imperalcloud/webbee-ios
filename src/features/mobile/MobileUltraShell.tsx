@@ -178,7 +178,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
   renderApps,
   renderSettings,
 }) => {
-  const c = COPY[locale] ?? COPY.en;
+  const c = locale === 'ru' ? COPY.ru : COPY.en;
   const [activeSheet, setActiveSheet] = useState<MobileSheetKind>(null);
   const [internalVoiceOpen, setInternalVoiceOpen] = useState(false);
   const voiceOpen = controlledVoiceOpen ?? internalVoiceOpen;

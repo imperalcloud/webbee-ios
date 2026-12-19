@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import { RefreshCw, Sparkles } from 'lucide-react';
+import { RefreshCw } from 'lucide-react';
 import { ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
+import { AppIcon, ImperalLogo } from '@imperal/ui-kit/shell';
+import { normalizeCloudByollmConfig } from '@imperal/ui-kit/work';
 import { LoginScreen } from './features/auth/LoginScreen';
 import { SettingsTab } from './features/settings/SettingsTab';
 import { ConversationsView } from './features/conversations/ConversationsView';
@@ -9,7 +11,6 @@ import { ExtAppView } from './features/apps/ExtAppView';
 import { MobileUltraShell } from './features/mobile/MobileUltraShell';
 import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
 import { ByollmTab } from './features/byollm/ByollmTab';
-import { normalizeCloudByollmConfig } from './features/byollm/byollmMeta';
 import { api, DEFAULT_PANEL_URL } from './lib/api';
 import { resolveBootAuthSession } from './lib/authBootstrap';
 import {
@@ -59,32 +60,11 @@ function getInitialQueryParams(): {
 }
 
 function MarketplaceAppIcon({ appId, displayName, className }: AppIconRenderProps) {
-  const [failed, setFailed] = useState(false);
-  const src = appId ? api.getMarketplaceAppIconUrl(appId) : '';
-
-  if (!src || failed) {
-    const initials =
-      (displayName || appId || '?')
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean)
-        .slice(0, 2)
-        .map((part) => part[0]?.toUpperCase() ?? '')
-        .join('') || '?';
-    return (
-      <span className="text-xs font-semibold text-primary" aria-hidden="true">
-        {initials}
-      </span>
-    );
-  }
-
   return (
-    <img
-      src={src}
-      alt={displayName || appId}
+    <AppIcon
+      appId={appId}
+      name={displayName}
       className={className || 'w-6 h-6 rounded-lg object-contain'}
-      loading="lazy"
-      onError={() => setFailed(true)}
     />
   );
 }
@@ -503,9 +483,9 @@ export function App() {
           locale={resolvedLocale}
           appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
         >
-          <div className="h-[100dvh] w-screen flex flex-col items-center justify-center gap-3 bg-app text-body">
-            <div className="h-12 w-12 rounded-2xl bg-[var(--imp-color-primary)]/15 border border-[var(--imp-color-primary)]/35 flex items-center justify-center text-primary">
-              <Sparkles className="h-6 w-6 animate-pulse" />
+          <div className="h-[100dvh] w-screen flex flex-col items-center justify-center gap-3 pane-app text-body">
+            <div className="h-12 w-12 mobile-splash-emblem flex items-center justify-center text-primary">
+              <ImperalLogo className="h-6 w-6 animate-pulse" />
             </div>
             <div className="text-sm font-semibold">Webbee Mobile</div>
             <div className="text-xs text-muted flex items-center gap-2">

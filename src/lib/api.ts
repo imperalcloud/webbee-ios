@@ -27,7 +27,7 @@ import {
 import {
   filterMarketplaceCatalogApps,
   filterMarketplaceCategories,
-} from './marketplaceFilters';
+} from '@imperal/ui-kit/shell';
 
 export const DEFAULT_GATEWAY_URL = 'https://auth.imperal.io';
 export const DEFAULT_PANEL_URL = 'https://panel.imperal.io';

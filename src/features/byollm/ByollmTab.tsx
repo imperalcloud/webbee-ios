@@ -33,7 +33,9 @@ import {
   defaultCloudByollmConfig,
   getProviderMeta,
   normalizeCloudByollmConfig,
-} from './byollmMeta';
+  providerDescription,
+  reasoningEffortLabel,
+} from '@imperal/ui-kit/work';
 import { ModelPicker } from './ModelPicker';
 import { ProviderConnectPanel } from './ProviderConnectPanel';
 
@@ -312,16 +314,12 @@ export function ByollmTab({
     );
   }, [cloudConfig.providers]);
 
-  const visiblePrimaryProviders = useMemo(
-    () => (cloudOnly ? PRIMARY_PROVIDERS.filter((p) => !p.isLocal) : PRIMARY_PROVIDERS),
-    [cloudOnly]
-  );
+  const visiblePrimaryProviders = useMemo(() => PRIMARY_PROVIDERS, []);
 
   const activeProviderMeta: ProviderMeta = useMemo(() => {
-    const resolvedId: ProviderAvatarId =
-      cloudOnly && selectedAvatar === 'local' ? 'openrouter' : selectedAvatar;
+    const resolvedId: ProviderAvatarId = selectedAvatar;
     return getProviderMeta(resolvedId) || visiblePrimaryProviders[0] || PRIMARY_PROVIDERS[0];
-  }, [cloudOnly, selectedAvatar, visiblePrimaryProviders]);
+  }, [selectedAvatar, visiblePrimaryProviders]);
 
   const findModel = useCallback(
     (slot: ByollmModelSlot, prov: string, modelId: string): CloudByollmModel | undefined =>
@@ -531,11 +529,10 @@ export function ByollmTab({
 
   const renderAvatarButton = (p: ProviderMeta) => {
     const isSelected = selectedAvatar === p.id;
-    const isLocal = Boolean(p.isLocal);
-    const cloudInfo = !isLocal ? cloudConfig.providers?.[p.id as CloudByollmProviderId] : undefined;
-    const isConnected = isLocal
-      ? Boolean(byollm.is_local && byollm.enabled)
-      : Boolean(cloudInfo?.has_key) || (p.id === 'openai_compatible' && Boolean(cloudInfo?.base_url));
+    const isLocal = false;
+    const cloudInfo = cloudConfig.providers?.[p.id as CloudByollmProviderId];
+    const isConnected =
+      Boolean(cloudInfo?.has_key) || (p.id === 'openai_compatible' && Boolean(cloudInfo?.base_url));
 
     return (
       <button
@@ -547,7 +544,7 @@ export function ByollmTab({
             ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/10'
             : 'border-hair bg-card hover:border-default'
         }`}
-        title={isRu ? p.descriptionRu : p.descriptionEn}
+        title={providerDescription(p.id)}
       >
         <div className="relative">
           <div
@@ -639,7 +636,7 @@ export function ByollmTab({
                 : 'border-hair bg-app text-muted hover:text-body'
             }`}
           >
-            {isRu ? opt.labelRu : opt.labelEn}
+            {reasoningEffortLabel(opt.value)}
           </button>
         ))}
       </div>

@@ -20,22 +20,32 @@ import { gatewayFetch } from '../../lib/bridge';
  *   - GET  /v1/agents/live-sessions       (merged active Temporal + open tab sessions; graceful 404 fallback pre-deploy)
  */
 
-import type {
-  ActiveSession,
-  CanonicalAgentState,
-  ConfirmationDecideResponse,
-  ConfirmationGate,
-  DeviceApproveResponse,
-  DeviceDenyResponse,
-  GateDecision,
-  OrchestraAgentSession,
-  OrchestraRoomSummary,
-  SessionRevokeResponse,
-  VerificationSnapshot,
-} from './types';
+import {
+  DEFAULT_PANEL_URL,
+  formatDeviceCodeInput,
+  normalizeDeviceCode,
+  normalizeDeviceUserCode,
+  type ActiveSession,
+  type CanonicalAgentState,
+  type ConfirmationDecideResponse,
+  type ConfirmationGate,
+  type DeviceApproveResponse,
+  type DeviceDenyResponse,
+  type GateDecision,
+  type OrchestraAgentSession,
+  type OrchestraRoomSummary,
+  type SessionRevokeResponse,
+  type VerificationSnapshot,
+} from '@imperal/ui-kit/work';
+
+export {
+  DEFAULT_PANEL_URL,
+  formatDeviceCodeInput,
+  normalizeDeviceCode,
+  normalizeDeviceUserCode,
+};
 
 export const DEFAULT_VERIFICATION_GATEWAY_URL = 'https://auth.imperal.io';
-export const DEFAULT_PANEL_URL = 'https://panel.imperal.io';
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -71,57 +81,6 @@ export class VerificationApiError extends Error {
       lowered.includes('resolved') ||
       lowered.includes('expired');
   }
-}
-
-/**
- * Extracts and normalizes a CLI / Device Flow verification code from raw input
- * or a full URL like `https://panel.imperal.io/device?user_code=ab12-cd34`.
- */
-export function normalizeDeviceUserCode(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-
-  // Support pasting a full verification URL (e.g. from QR or terminal)
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      const fromQuery =
-        parsed.searchParams.get('user_code') ||
-        parsed.searchParams.get('code') ||
-        '';
-      if (fromQuery) {
-        return normalizeDeviceUserCode(fromQuery);
-      }
-    } catch {
-      // Fall through to raw cleanup
-    }
-  }
-
-  // Strip whitespace/dashes/punctuation to pure uppercase alphanumerics
-  const alnum = trimmed.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-  if (!alnum) return '';
-
-  // Format standard 8-character RFC 8628 device codes as XXXX-XXXX
-  if (alnum.length === 8) {
-    return `${alnum.slice(0, 4)}-${alnum.slice(4)}`;
-  }
-
-  return alnum;
-}
-
-export const normalizeDeviceCode = normalizeDeviceUserCode;
-
-export function formatDeviceCodeInput(raw: string): string {
-  const cleaned = raw
-    .toUpperCase()
-    .replace(/[\u2010-\u2015\u2212\s_]+/g, "-")
-    .replace(/[^A-Z0-9-]/g, "")
-    .replace(/-+/g, "-")
-    .replace(/^-/, "");
-  if (!cleaned.includes("-") && cleaned.length > 4 && cleaned.length <= 8) {
-    return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
-  }
-  return cleaned.slice(0, 17);
 }
 
 export function isValidDeviceUserCode(code: string): boolean {

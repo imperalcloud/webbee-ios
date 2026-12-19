@@ -8,25 +8,17 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
+import { HiveAtmosphere } from '@imperal/ui-kit';
+import { ImperalLogo } from '@imperal/ui-kit/shell';
+import { Button, Input } from '@imperal/ui-kit/controls';
 import { api, DEFAULT_PANEL_URL, DeviceAuthResponse } from '../../lib/api';
 import { openExternalUrl } from '../../lib/bridge';
-import { ImperalLogo } from '../../components/BrandIcons';
 import { usePlatformCapabilities } from '../mobile/platform';
 import { UserAccount } from '../../types';
 
 interface LoginScreenProps {
   onSuccess: (account: UserAccount) => void;
 }
-
-const GRID_BG_SVG = encodeURIComponent(
-  `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" fill="none">
-    <path d="M0 48L48 0L96 48L48 96Z" stroke="rgba(148,163,184,0.08)" stroke-width="1"/>
-    <path d="M48 39L55.8 43.5V52.5L48 57L40.2 52.5V43.5L48 39Z" stroke="rgba(148,163,184,0.14)" stroke-width="1"/>
-    <circle cx="48" cy="48" r="3" stroke="rgba(148,163,184,0.14)" stroke-width="1"/>
-    <circle cx="0" cy="0" r="1.5" fill="rgba(79,134,247,0.22)"/>
-    <circle cx="96" cy="96" r="1.5" fill="rgba(79,134,247,0.22)"/>
-  </svg>`
-);
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
   const platformCaps = usePlatformCapabilities();
@@ -204,28 +196,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
   return (
     <div
       data-testid="login-screen"
-      className="relative flex min-h-[100dvh] w-screen flex-col items-center justify-center overflow-y-auto bg-app px-4 py-8"
-      style={{
-        backgroundImage: `radial-gradient(circle at 50% 25%, rgba(79, 134, 247, 0.08), transparent 55%), url("data:image/svg+xml,${GRID_BG_SVG}")`,
-        backgroundSize: '100% 100%, 96px 96px',
-      }}
+      className="relative flex min-h-[100dvh] w-screen flex-col items-center justify-center overflow-y-auto pane-app px-4 py-8"
     >
-      {/* Drag region for macOS frameless window on login screen */}
-      <div
-        data-tauri-drag-region
-        className="fixed inset-x-0 top-0 h-10 z-10"
-        aria-hidden="true"
-      />
+      <HiveAtmosphere density="calm" />
+      <div className="pointer-events-none fixed inset-0 z-[15] bg-app/70" aria-hidden="true" />
 
-      <div className="relative z-20 w-full max-w-[392px] overflow-hidden rounded-2xl border border-hair bg-panel shadow-[0_24px_70px_rgba(0,0,0,0.45)]">
-        {/* Signature Imperal Panel top blue accent bar */}
-        <div className="h-[3px] w-full bg-[var(--imp-color-primary,#4f86f7)]" />
+      <div
+        data-suppress-global-glow="true"
+        className="relative z-20 w-full max-w-[392px] overflow-hidden rounded-2xl border divide-hairline pane-glass shadow-2xl"
+      >
+        <div className="h-[3px] w-full fill-primary" />
 
         <div className="px-7 py-8 sm:px-8">
-          {/* Official Imperal Logo + Panel Login Heading */}
           <div className="mb-7 flex flex-col items-center text-center">
             <div className="mb-5 flex items-center justify-center text-body">
-              <ImperalLogo className="h-[84px] w-[84px]" title="Imperal Cloud" />
+              <ImperalLogo className="h-[64px] w-[64px]" title="Imperal Cloud" />
             </div>
             <h1 className="text-[16px] font-semibold tracking-tight text-body">
               Welcome to your AI Cloud OS
@@ -238,7 +223,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
           {error && (
             <div
               role="alert"
-              className="mb-5 flex items-start gap-2.5 rounded-xl border border-[var(--imp-color-danger)]/35 bg-[var(--imp-color-danger)]/10 p-3 text-xs text-[var(--imp-color-danger)]"
+              className="mb-5 flex items-start gap-2.5 notice notice-danger p-3 text-xs text-danger"
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               <p className="leading-relaxed">{error}</p>
@@ -254,15 +239,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
                 >
                   Email
                 </label>
-                <input
+                <Input
                   id="imperal-login-email"
                   type="email"
                   autoComplete="email"
                   required
+                  size="lg"
                   placeholder="your@email.com"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  className="min-h-[44px] w-full rounded-xl border border-hair bg-app px-3.5 py-2.5 text-sm text-body placeholder:text-muted/60 transition-colors focus:border-[var(--imp-color-primary,#4f86f7)] focus:outline-none focus:ring-2 focus:ring-[var(--imp-color-primary,#4f86f7)]/25"
+                  className="min-h-[44px] w-full"
                 />
               </div>
 
@@ -274,66 +260,69 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
                   >
                     Password
                   </label>
-                  <a
-                    href={forgotPasswordUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      void openExternalUrl(forgotPasswordUrl);
-                    }}
-                    className="inline-flex min-h-[28px] items-center text-xs font-medium text-[var(--imp-color-primary,#4f86f7)] hover:underline"
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    onClick={() => void openExternalUrl(forgotPasswordUrl)}
                   >
                     Forgot your password?
-                  </a>
+                  </Button>
                 </div>
-                <div className="relative">
-                  <input
-                    id="imperal-login-password"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    required
-                    placeholder="••••••••"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="min-h-[44px] w-full rounded-xl border border-hair bg-app pl-3.5 pr-11 py-2.5 text-sm text-body placeholder:text-muted/60 transition-colors focus:border-[var(--imp-color-primary,#4f86f7)] focus:outline-none focus:ring-2 focus:ring-[var(--imp-color-primary,#4f86f7)]/25"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-1 top-1/2 -translate-y-1/2 inline-flex h-10 w-10 items-center justify-center rounded-lg text-muted hover:text-body transition-colors"
-                  >
-                    {showPassword ? (
-                      <EyeOff className="h-4 w-4" />
-                    ) : (
-                      <Eye className="h-4 w-4" />
-                    )}
-                  </button>
-                </div>
+                <Input
+                  id="imperal-login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  size="lg"
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="min-h-[44px] w-full"
+                  trailing={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="h-9 w-9 p-0"
+                    >
+                      {showPassword ? (
+                        <EyeOff className="h-4 w-4" />
+                      ) : (
+                        <Eye className="h-4 w-4" />
+                      )}
+                    </Button>
+                  }
+                />
               </div>
 
-              <button
+              <Button
                 type="submit"
+                variant="primary"
+                size="lg"
                 disabled={loading}
                 data-testid="login-submit-btn"
-                className="mt-2 min-h-[44px] flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--imp-color-primary,#4f86f7)] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-95 disabled:opacity-50"
+                className="mt-2 min-h-[44px] w-full justify-center"
               >
                 {loading ? (
                   <RefreshCw className="h-4 w-4 animate-spin" />
                 ) : (
                   <span>Sign In</span>
                 )}
-              </button>
+              </Button>
             </form>
           ) : (
             <div className="space-y-4">
               {!deviceFlow ? (
-                <button
+                <Button
                   type="button"
+                  variant="primary"
+                  size="lg"
                   onClick={handleStartDeviceFlow}
                   disabled={loading}
-                  className="min-h-[44px] flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--imp-color-primary,#4f86f7)] px-4 py-2.5 text-sm font-semibold text-white hover:opacity-95 transition disabled:opacity-50"
+                  className="min-h-[44px] w-full justify-center"
                 >
                   {loading ? (
                     <RefreshCw className="h-4 w-4 animate-spin" />
@@ -343,81 +332,80 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
                       <ExternalLink className="h-3.5 w-3.5" />
                     </>
                   )}
-                </button>
+                </Button>
               ) : (
-                <div className="space-y-4 rounded-xl border border-hair bg-app p-4 text-center">
+                <div className="space-y-4 surface border p-4 text-center">
                   <p className="text-xs text-muted">Open verification page in your browser:</p>
-                  <a
-                    href={deviceFlow.verification_uri_complete || deviceFlow.verification_uri}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(e) => {
-                      e.preventDefault();
+                  <Button
+                    type="button"
+                    variant="link"
+                    onClick={() =>
                       void openExternalUrl(
                         deviceFlow.verification_uri_complete || deviceFlow.verification_uri
-                      );
-                    }}
-                    className="min-h-[44px] inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--imp-color-primary,#4f86f7)] hover:underline"
+                      )
+                    }
+                    className="min-h-[44px]"
                   >
                     <span>{deviceFlow.verification_uri}</span>
                     <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
+                  </Button>
 
                   <div className="my-2 flex flex-col items-center">
                     <span className="text-[10px] uppercase tracking-wider text-muted">
                       Confirmation Code
                     </span>
-                    <div className="mt-1 rounded-lg border border-hair bg-panel px-4 py-2 font-mono text-xl font-bold tracking-widest text-body">
+                    <div className="mt-1 surface border px-4 py-2 font-mono text-xl font-bold tracking-widest text-body">
                       {deviceFlow.user_code}
                     </div>
                   </div>
 
                   <div className="flex items-center justify-center gap-2 text-xs text-muted">
-                    <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--imp-color-primary,#4f86f7)]" />
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary" />
                     <span>Waiting for authorization in browser...</span>
                   </div>
                 </div>
               )}
 
-              <button
+              <Button
                 type="button"
+                variant="secondary"
                 onClick={() => handleModeChange('password')}
-                className="min-h-[40px] flex w-full items-center justify-center gap-1.5 rounded-xl border border-hair bg-app px-3 py-2 text-xs font-medium text-muted hover:text-body transition-colors"
+                className="min-h-[44px] w-full justify-center"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>Back to Email &amp; Password</span>
-              </button>
+              </Button>
             </div>
           )}
 
-          {/* Subtle desktop-native SSO helpers (quiet, preserves 1:1 panel card clarity) */}
           {!platformCaps.isMobile && mode === 'password' && (
-            <div className="mt-5 flex items-center justify-between gap-2 border-t border-hair pt-4 text-[11px]">
-              <button
+            <div className="mt-5 flex items-center justify-between gap-2 border-t divide-hairline pt-4 text-xs">
+              <Button
                 type="button"
+                variant="ghost"
+                size="xs"
                 onClick={() => handleModeChange('device')}
                 disabled={loading}
-                className="inline-flex min-h-[32px] items-center gap-1 text-muted hover:text-body transition-colors"
               >
                 <ExternalLink className="h-3 w-3" />
                 <span>Browser sign-in</span>
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
+                variant="ghost"
+                size="xs"
                 onClick={handleConnectLocalCli}
                 disabled={loading}
-                className="inline-flex min-h-[32px] items-center gap-1 text-muted hover:text-body transition-colors"
               >
-                <ShieldCheck className="h-3.5 w-3.5 text-[var(--imp-color-success)]" />
+                <ShieldCheck className="h-3.5 w-3.5 text-success" />
                 <span>Use CLI session</span>
-              </button>
+              </Button>
             </div>
           )}
         </div>
       </div>
 
-      {/* Exact Imperal Panel footer */}
-      <p className="relative z-20 mt-6 text-center text-[12px] text-muted">
+      <p className="relative z-20 mt-6 text-center text-xs text-muted">
         Imperal Cloud · the ICNLI AI Cloud OS · © 2026 Imperal, Inc.
       </p>
     </div>

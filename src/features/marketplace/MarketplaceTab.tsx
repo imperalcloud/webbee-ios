@@ -27,7 +27,7 @@ import {
   filterMarketplaceCatalogApps,
   filterMarketplaceCategories,
   mergeMarketplaceCatalogApps,
-} from '../../lib/marketplaceFilters';
+} from '@imperal/ui-kit/shell';
 import { UiAlert, UiBadge, UiEmpty, formatIsoShort, useI18n } from '../../lib/ui-helpers';
 import type {
   ExtensionApp,

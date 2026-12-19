@@ -6,7 +6,7 @@ import {
   formatContextTokens,
   formatModelPrice,
   getProviderMeta,
-} from './byollmMeta';
+} from '@imperal/ui-kit/work';
 
 export interface ModelPickerProps {
   models: CloudByollmModel[];

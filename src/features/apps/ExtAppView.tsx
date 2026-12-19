@@ -20,7 +20,7 @@ import {
   type ExtensionRuntimeMeta,
   type ResolvedExtensionPanels,
 } from '../../lib/extensionPanels';
-import { extractDeclarativeUiNode } from '../../lib/marketplaceFilters';
+import { extractDeclarativeUiNode } from '@imperal/ui-kit/shell';
 import { UiAlert, UiBadge, isPreviewRuntime, useI18n } from '../../lib/ui-helpers';
 import type { ExtensionApp } from '../../types';
 
