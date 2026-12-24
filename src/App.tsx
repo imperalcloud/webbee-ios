@@ -303,6 +303,15 @@ export function App() {
   }, [user, isPreviewAuthenticated]);
 
   const handleOpenNotificationTarget = useCallback((target: NotificationClickTarget) => {
+    const kind = (target.kind || '').toLowerCase();
+    if (kind === 'voice' || kind === 'live') {
+      setMobileVoiceOpen(true);
+      return;
+    }
+    if (kind === 'security' || kind === 'approval' || kind === 'approvals' || target.confirmation_id || target.request_id) {
+      setOpenSecuritySignal((s) => s + 1);
+      return;
+    }
     if (target.conversation_id) {
       setOpenConversationTarget((prev) => ({
         conversationId: target.conversation_id!,
@@ -316,6 +325,90 @@ export function App() {
       setMobileThreadsSignal((s) => s + 1);
     }
   }, []);
+
+  // Smart Dynamic Island Live Activity sync for remote agents & pending confirmations
+  // (yields immediately to MobileVoiceOverlay whenever Live Voice is active)
+  const islandAgentsActiveRef = useRef(false);
+  useEffect(() => {
+    if (!user || isPreviewAuthenticated || !isTauriEnvironment()) return;
+    if (mobileVoiceOpen) {
+      islandAgentsActiveRef.current = false;
+      return;
+    }
+
+    const isRu = resolvedLocale === 'ru';
+    const workingAgents = vc.agents.filter((a) => a.state === 'work');
+    const waitingAgents = vc.agents.filter((a) => a.state === 'wait');
+    const totalPending = vc.pendingConfirmations.length + waitingAgents.length;
+
+    if (totalPending > 0) {
+      const leadGate = vc.pendingConfirmations[0];
+      const leadWaitAgent = waitingAgents[0];
+      const subtitle = leadGate
+        ? isRu
+          ? `Подтверди: ${leadGate.action || leadGate.app_id || 'действие'}`
+          : `Approve: ${leadGate.action || leadGate.app_id || 'action'}`
+        : isRu
+          ? `${leadWaitAgent?.name || leadWaitAgent?.title || 'Агент'} ждёт ответа`
+          : `${leadWaitAgent?.name || leadWaitAgent?.title || 'Agent'} needs input`;
+      const detail = leadGate?.summary || leadWaitAgent?.need || leadWaitAgent?.summary || leadWaitAgent?.task || '';
+      const deviceLabel = leadWaitAgent?.device || leadWaitAgent?.project || '';
+      const deepLink = leadGate
+        ? 'webbee://security'
+        : leadWaitAgent
+          ? `webbee://agent/${encodeURIComponent(leadWaitAgent.id)}`
+          : 'webbee://security';
+
+      islandAgentsActiveRef.current = true;
+      void invokeCommand('update_live_activity', {
+        phase: 'attention',
+        mode: 'approval',
+        subtitle,
+        transcript: detail,
+        reply: '',
+        active_agents_count: workingAgents.length + waitingAgents.length,
+        waiting_count: totalPending,
+        progress: 0,
+        device_label: deviceLabel,
+        deep_link: deepLink,
+      }).catch(() => {});
+      return;
+    }
+
+    if (workingAgents.length > 0) {
+      const lead = workingAgents[0];
+      const leadName = lead.name || lead.title || lead.project || 'Agent';
+      const subtitle =
+        workingAgents.length > 1
+          ? isRu
+            ? `${leadName} (+${workingAgents.length - 1})`
+            : `${leadName} (+${workingAgents.length - 1})`
+          : leadName;
+      const detail = lead.task || lead.summary || (isRu ? 'Выполняет задачу…' : 'Working on task…');
+      const deviceLabel = lead.device || lead.surface || lead.project || '';
+      const progress = typeof lead.progress === 'number' && Number.isFinite(lead.progress) ? lead.progress : 0;
+
+      islandAgentsActiveRef.current = true;
+      void invokeCommand('update_live_activity', {
+        phase: 'working',
+        mode: 'agents',
+        subtitle,
+        transcript: detail,
+        reply: '',
+        active_agents_count: workingAgents.length,
+        waiting_count: 0,
+        progress,
+        device_label: deviceLabel,
+        deep_link: `webbee://agent/${encodeURIComponent(lead.id)}`,
+      }).catch(() => {});
+      return;
+    }
+
+    if (islandAgentsActiveRef.current) {
+      islandAgentsActiveRef.current = false;
+      void invokeCommand('end_live_activity').catch(() => {});
+    }
+  }, [user, isPreviewAuthenticated, mobileVoiceOpen, vc.agents, vc.pendingConfirmations, resolvedLocale]);
 
   // Load cloud BYOLLM & Marketplace apps once authenticated
   useEffect(() => {

@@ -8,7 +8,8 @@ extern "C" {
 		const char *mode,
 		const char *subtitle,
 		const char *transcript,
-		const char *reply
+		const char *reply,
+		const char *meta_json
 	);
 	void webbee_ios_end_live_activity(void);
 	void webbee_ios_send_notification(const char *title, const char *body, const char *metadata_json);
@@ -47,7 +48,7 @@ extern "C" {
 	);
 	void webbee_rust_free_string(char *ptr);
 	void webbee_register_ios_live_activity_hooks(
-		void (*update_fn)(const char *, const char *, const char *, const char *, const char *),
+		void (*update_fn)(const char *, const char *, const char *, const char *, const char *, const char *),
 		void (*end_fn)(void)
 	);
 	void webbee_register_ios_notification_hook(

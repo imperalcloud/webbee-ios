@@ -103,6 +103,7 @@ final class WatchGatewayClient {
     static let canonicalSurface = WatchConfig.canonicalSurface
 
     private let session: URLSession
+    private let streamSession: URLSession
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -110,6 +111,12 @@ final class WatchGatewayClient {
         cfg.timeoutIntervalForResource = 120
         cfg.waitsForConnectivity = true
         self.session = URLSession(configuration: cfg)
+
+        let streamCfg = URLSessionConfiguration.default
+        streamCfg.timeoutIntervalForRequest = 180
+        streamCfg.timeoutIntervalForResource = 600
+        streamCfg.waitsForConnectivity = true
+        self.streamSession = URLSession(configuration: streamCfg)
     }
 
     private func normalizedBase(_ raw: String) -> String {
@@ -492,23 +499,93 @@ final class WatchGatewayClient {
     }
 
     /// Parallel read-only SSE observer for `/v1/chat/turn/{id}/stream` used alongside `WS /v1/voice/live`
-    /// so Apple Watch immediately renders Guide commentary (`guide`) and live action steps (`tool_call`, `step_started`, etc.).
+    /// so Apple Watch immediately renders Guide commentary (`guide`) and live action steps (`tool_call`, `step_started`, etc.)
+    /// and can also recover the final reply if the WebSocket stalls mid-tool-call.
     func observeTurnActivitySSE(
         assistantId: String,
         token: String,
         gatewayUrl: String,
         onRefreshToken: (@Sendable () async -> String?)? = nil,
-        onActivity: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil
+        onActivity: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil,
+        onDoneText: (@Sendable (String) -> Void)? = nil
     ) async {
         guard !assistantId.isEmpty, !token.isEmpty else { return }
         let base = normalizedBase(gatewayUrl)
-        _ = try? await streamTurnSSE(
+        if let finalText = try? await streamTurnSSE(
             assistantId: assistantId,
             base: base,
             token: token,
             onRefreshToken: onRefreshToken,
             onPartial: nil,
             onActivity: onActivity
+        ) {
+            let clean = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                onDoneText?(clean)
+            }
+        }
+    }
+
+    /// Resumes an already-created turn (`assistantId`) over HTTPS SSE + `/live` polling + history recovery.
+    /// Used when `WS /v1/voice/live` disconnects or stalls during a long tool execution (e.g. checking mail).
+    func recoverTurnReply(
+        assistantId: String,
+        conversationId: String?,
+        token: String,
+        gatewayUrl: String,
+        onRefreshToken: (@Sendable () async -> String?)? = nil,
+        onPartialUpdate: (@Sendable (String) -> Void)? = nil,
+        onActivityEvent: (@Sendable (WatchTurnActivityEvent) -> Void)? = nil
+    ) async throws -> WatchChatReply {
+        guard !token.isEmpty else { throw WatchGatewayError.missingToken }
+        guard !assistantId.isEmpty else { throw WatchGatewayError.emptyReply }
+        let base = normalizedBase(gatewayUrl)
+        var activeToken = token
+
+        var sseAccumulated = ""
+        var sseCursor = "0-0"
+        if let streamed = try await streamTurnSSE(
+            assistantId: assistantId,
+            base: base,
+            token: activeToken,
+            onRefreshToken: {
+                if let refreshed = await onRefreshToken?() {
+                    activeToken = refreshed
+                    return refreshed
+                }
+                return nil
+            },
+            onPartial: { textSoFar, nextCursor in
+                if textSoFar.count > sseAccumulated.count {
+                    sseAccumulated = textSoFar
+                    onPartialUpdate?(sseAccumulated)
+                }
+                if let nextCursor, !nextCursor.isEmpty {
+                    sseCursor = nextCursor
+                }
+            },
+            onActivity: onActivityEvent
+        ) {
+            let clean = streamed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                return WatchChatReply(
+                    text: clean,
+                    conversationId: conversationId,
+                    assistantMessageId: assistantId
+                )
+            }
+        }
+
+        return try await pollTurnLiveAndHistory(
+            assistantId: assistantId,
+            resolvedConvId: conversationId,
+            base: base,
+            initialToken: activeToken,
+            initialAccumulated: sseAccumulated,
+            initialCursor: sseCursor,
+            onRefreshToken: onRefreshToken,
+            onPartialUpdate: onPartialUpdate,
+            onActivityEvent: onActivityEvent
         )
     }
 
@@ -646,10 +723,35 @@ final class WatchGatewayClient {
             }
         }
 
-        // Fallback path: poll `/v1/chat/turn/{assistantId}/live`
-        var accumulated = sseAccumulated
-        var cursor = sseCursor
-        let deadline = Date().addingTimeInterval(65)
+        // Fallback path: poll `/v1/chat/turn/{assistantId}/live` + persisted history recovery
+        return try await pollTurnLiveAndHistory(
+            assistantId: assistantId,
+            resolvedConvId: resolvedConvId,
+            base: base,
+            initialToken: activeToken,
+            initialAccumulated: sseAccumulated,
+            initialCursor: sseCursor,
+            onRefreshToken: onRefreshToken,
+            onPartialUpdate: onPartialUpdate,
+            onActivityEvent: onActivityEvent
+        )
+    }
+
+    private func pollTurnLiveAndHistory(
+        assistantId: String,
+        resolvedConvId: String?,
+        base: String,
+        initialToken: String,
+        initialAccumulated: String,
+        initialCursor: String,
+        onRefreshToken: (@Sendable () async -> String?)?,
+        onPartialUpdate: (@Sendable (String) -> Void)?,
+        onActivityEvent: (@Sendable (WatchTurnActivityEvent) -> Void)?
+    ) async throws -> WatchChatReply {
+        var activeToken = initialToken
+        var accumulated = initialAccumulated
+        var cursor = initialCursor
+        let deadline = Date().addingTimeInterval(150)
 
         while Date() < deadline {
             try Task.checkCancellation()
@@ -698,28 +800,25 @@ final class WatchGatewayClient {
                         }
                         let kind = (evt["event"] as? String) ?? (evt["type"] as? String) ?? ""
                         let dataObj = (evt["data"] as? [String: Any]) ?? evt
-                        if kind == "token" || kind == "delta" || kind == "chunk" {
-                            if let d = (dataObj["delta"] as? String) ?? (dataObj["text"] as? String) {
-                                accumulated += d
-                                onPartialUpdate?(accumulated)
+                        if let jsonBytes = try? JSONSerialization.data(withJSONObject: dataObj),
+                           let jsonStr = String(data: jsonBytes, encoding: .utf8),
+                           let parsed = try parseSSEFrame(
+                               event: kind,
+                               dataString: jsonStr,
+                               accumulated: &accumulated,
+                               onActivity: onActivityEvent
+                           ) {
+                            onPartialUpdate?(accumulated)
+                            if parsed.isDone {
+                                let trimmed = parsed.finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    return WatchChatReply(
+                                        text: trimmed,
+                                        conversationId: resolvedConvId,
+                                        assistantMessageId: assistantId
+                                    )
+                                }
                             }
-                        } else if kind == "done" {
-                            if let finalText = (dataObj["content"] as? String) ?? (dataObj["text"] as? String),
-                               !finalText.isEmpty {
-                                accumulated = finalText
-                                onPartialUpdate?(accumulated)
-                            }
-                            let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty {
-                                return WatchChatReply(
-                                    text: trimmed,
-                                    conversationId: resolvedConvId,
-                                    assistantMessageId: assistantId
-                                )
-                            }
-                        } else if kind == "error" {
-                            let errMsg = (dataObj["error"] as? String) ?? (dataObj["message"] as? String) ?? "Turn error"
-                            throw WatchGatewayError.httpError(500, errMsg)
                         }
                     }
                 }
@@ -744,7 +843,7 @@ final class WatchGatewayClient {
                 }
             }
 
-            try await Task.sleep(nanoseconds: 250_000_000)
+            try await Task.sleep(nanoseconds: 350_000_000)
         }
 
         // Last-resort recovery from persisted conversation messages
@@ -886,7 +985,7 @@ final class WatchGatewayClient {
 
             let (bytes, resp): (URLSession.AsyncBytes, URLResponse)
             do {
-                (bytes, resp) = try await session.bytes(for: req)
+                (bytes, resp) = try await streamSession.bytes(for: req)
             } catch {
                 if attempt == 0 {
                     try? await Task.sleep(nanoseconds: 200_000_000)

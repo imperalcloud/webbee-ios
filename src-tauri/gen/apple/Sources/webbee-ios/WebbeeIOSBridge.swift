@@ -235,7 +235,58 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
                 }
                 class_addMethod(cls, failSel, imp_implementationWithBlock(block), "v@:@@")
             }
+
+            let openUrlSel = #selector(UIApplicationDelegate.application(_:open:options:))
+            if class_getInstanceMethod(cls, openUrlSel) == nil {
+                let block: @convention(block) (AnyObject, UIApplication, NSURL, NSDictionary) -> Bool = { _, _, url, _ in
+                    return WebbeeIOSBridge.shared.handleIncomingDeepLink(url as URL)
+                }
+                class_addMethod(cls, openUrlSel, imp_implementationWithBlock(block), "B@:@@@")
+            }
         }
+    }
+
+    /// Routes `webbee://` deep links tapped from Dynamic Island or Lock Screen Live Activity
+    /// straight into the frontend navigation handler via the existing Rust notification-click channel.
+    @discardableResult
+    public func handleIncomingDeepLink(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "webbee" else { return false }
+        let host = (url.host ?? "").lowercased()
+        let pathId = url.path
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .removingPercentEncoding ?? ""
+
+        var payload: [String: Any] = ["kind": host.isEmpty ? "voice" : host]
+        switch host {
+        case "voice", "live":
+            payload["kind"] = "voice"
+        case "security", "approvals", "approval":
+            payload["kind"] = "security"
+        case "agent", "agents":
+            payload["kind"] = "agent"
+            if !pathId.isEmpty {
+                payload["agent_id"] = pathId
+                payload["session_id"] = pathId
+            }
+        case "chat", "conversation":
+            payload["kind"] = "chat"
+            if !pathId.isEmpty {
+                payload["conversation_id"] = pathId
+            }
+        default:
+            break
+        }
+
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let jsonStr = String(data: data, encoding: .utf8),
+           let handler = rustNotificationClickedFn {
+            jsonStr.withCString { cStr in
+                handler(cStr)
+            }
+            NSLog("[WebbeeIOSBridge] Routed Dynamic Island deep link: %@", url.absoluteString)
+            return true
+        }
+        return false
     }
 
     private func requestRemoteNotificationsIfAuthorized() {
@@ -365,12 +416,49 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         mode: String,
         subtitle: String,
         transcript: String,
-        reply: String
+        reply: String,
+        metaJson: String = "{}"
     ) {
         let normalizedPhase = phase.isEmpty ? "idle" : phase
         let normalizedMode = mode.isEmpty ? "live" : mode
         let wantVoiceChat = normalizedMode == "live" && normalizedPhase != "idle" && normalizedPhase != "error"
         setVoiceChatAudioMode(active: wantVoiceChat)
+
+        var activeAgentsCount = 0
+        var waitingCount = 0
+        var progress: Double = 0
+        var deviceLabel = ""
+        var deepLink = normalizedMode == "approval"
+            ? "webbee://security"
+            : (normalizedMode == "agents" ? "webbee://agent" : "webbee://voice")
+
+        if let data = metaJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let v = obj["active_agents_count"] as? Int {
+                activeAgentsCount = max(0, v)
+            } else if let v = obj["active_agents_count"] as? Double {
+                activeAgentsCount = max(0, Int(v))
+            }
+            if let v = obj["waiting_count"] as? Int {
+                waitingCount = max(0, v)
+            } else if let v = obj["waiting_count"] as? Double {
+                waitingCount = max(0, Int(v))
+            }
+            if let v = obj["progress"] as? Double, v.isFinite {
+                progress = max(0, min(1, v > 1.0 ? v / 100.0 : v))
+            } else if let v = obj["progress"] as? Int {
+                progress = max(0, min(1, Double(v) / 100.0))
+            }
+            if let v = obj["device_label"] as? String {
+                deviceLabel = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+            }
+            if let v = obj["deep_link"] as? String {
+                let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.hasPrefix("webbee://") {
+                    deepLink = String(clean.prefix(160))
+                }
+            }
+        }
 
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
@@ -380,16 +468,20 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
                     NSLog("[WebbeeIOSBridge] Live Activities are disabled for Webbee Mobile in iOS Settings")
                     return
                 }
-                let normalizedPhase = phase.isEmpty ? "idle" : phase
                 let state = WebbeeLiveActivityAttributes.ContentState(
                     phase: normalizedPhase,
-                    mode: mode.isEmpty ? "live" : mode,
+                    mode: normalizedMode,
                     subtitle: String(subtitle.prefix(120)),
                     transcript: String(transcript.prefix(180)),
                     reply: String(reply.prefix(180)),
+                    activeAgentsCount: activeAgentsCount,
+                    waitingCount: waitingCount,
+                    progress: progress,
+                    deviceLabel: deviceLabel,
+                    deepLink: deepLink,
                     updatedAt: Date()
                 )
-                let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(300))
+                let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(600))
 
                 let activeActivities = Activity<WebbeeLiveActivityAttributes>.activities.filter {
                     $0.activityState == .active
@@ -551,10 +643,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
     private func configureAudioSession(voiceChat: Bool = false) {
         let session = AVAudioSession.sharedInstance()
         do {
-            var opts: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP]
-            if !voiceChat {
-                opts.insert(.mixWithOthers)
-            }
+            // Keep .mixWithOthers even in .voiceChat mode so native AVAudioEngine TTS playback
+            // never interrupts or suspends WKWebView's getUserMedia microphone capture between Live turns.
+            var opts: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP, .mixWithOthers]
             if #available(iOS 26.0, *) {
                 opts.insert(.allowBluetoothHFP)
             } else {
@@ -571,7 +662,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             }
             try session.setActive(true, options: [])
             isVoiceChatAudioMode = voiceChat
-            NSLog("[WebbeeIOSBridge] AVAudioSession configured mode=%@", voiceChat ? "voiceChat(AEC)" : "default")
+            NSLog("[WebbeeIOSBridge] AVAudioSession configured mode=%@", voiceChat ? "voiceChat(AEC+mix)" : "default")
         } catch {
             NSLog("[WebbeeIOSBridge] AVAudioSession configuration warning: %@", error.localizedDescription)
         }
@@ -1411,19 +1502,22 @@ public func webbee_ios_update_live_activity(
     _ mode: UnsafePointer<CChar>?,
     _ subtitle: UnsafePointer<CChar>?,
     _ transcript: UnsafePointer<CChar>?,
-    _ reply: UnsafePointer<CChar>?
+    _ reply: UnsafePointer<CChar>?,
+    _ metaJson: UnsafePointer<CChar>?
 ) {
     let p = phase.map { String(cString: $0) } ?? "idle"
     let m = mode.map { String(cString: $0) } ?? "live"
     let s = subtitle.map { String(cString: $0) } ?? ""
     let t = transcript.map { String(cString: $0) } ?? ""
     let r = reply.map { String(cString: $0) } ?? ""
+    let meta = metaJson.map { String(cString: $0) } ?? "{}"
     WebbeeIOSBridge.shared.updateLiveActivity(
         phase: p,
         mode: m,
         subtitle: s,
         transcript: t,
-        reply: r
+        reply: r,
+        metaJson: meta
     )
 }
 

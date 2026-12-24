@@ -38,6 +38,7 @@ mod ios_live_activity_hooks {
         *const c_char,
         *const c_char,
         *const c_char,
+        *const c_char,
     );
     pub type EndLiveActivityFn = unsafe extern "C" fn();
     pub type SendNotificationFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char);
@@ -342,7 +343,19 @@ pub fn update_live_activity(
     subtitle: Option<String>,
     transcript: Option<String>,
     reply: Option<String>,
+    active_agents_count: Option<u32>,
+    waiting_count: Option<u32>,
+    progress: Option<f64>,
+    device_label: Option<String>,
+    deep_link: Option<String>,
 ) -> Result<bool, String> {
+    let meta = serde_json::json!({
+        "active_agents_count": active_agents_count.unwrap_or(0),
+        "waiting_count": waiting_count.unwrap_or(0),
+        "progress": progress.unwrap_or(0.0),
+        "device_label": device_label.as_deref().map(str::trim).unwrap_or(""),
+        "deep_link": deep_link.as_deref().map(str::trim).unwrap_or(""),
+    });
     #[cfg(target_os = "ios")]
     {
         use std::ffi::CString;
@@ -358,6 +371,7 @@ pub fn update_live_activity(
         let c_sub = to_c(subtitle.as_deref().unwrap_or("").trim());
         let c_tx = to_c(transcript.as_deref().unwrap_or("").trim());
         let c_rep = to_c(reply.as_deref().unwrap_or("").trim());
+        let c_meta = to_c(&meta.to_string());
         unsafe {
             (hooks.update)(
                 c_phase.as_ptr(),
@@ -365,13 +379,14 @@ pub fn update_live_activity(
                 c_sub.as_ptr(),
                 c_tx.as_ptr(),
                 c_rep.as_ptr(),
+                c_meta.as_ptr(),
             );
         }
         return Ok(true);
     }
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = (phase, mode, subtitle, transcript, reply);
+        let _ = (phase, mode, subtitle, transcript, reply, meta);
         Ok(false)
     }
 }

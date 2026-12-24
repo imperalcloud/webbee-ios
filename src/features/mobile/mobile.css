@@ -712,40 +712,46 @@
   box-sizing: border-box;
 }
 
-/* Mobile Slide-Over Workspace Sidebar Drawer (canonical Vlad v4 WorkspaceSidebar surface & safe-area) */
+/* Canonical Mobile Workspace Sidebar Drawer (1:1 Desktop Vlad v4 via @imperal/ui-kit/workspace) */
 .imp-ws-mobile-drawer {
-  display: none;
-  flex-shrink: 0;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--imp-ws-bg-sidebar, var(--imp-color-surface-1));
+  position: fixed;
+  inset: 0 auto 0 0;
+  z-index: 40;
+  width: min(88vw, 344px);
+  max-width: 100%;
+  background: var(--imp-ws-bg-sidebar, var(--imp-color-surface-card));
   border-right: 1px solid var(--imp-ws-border-panel, var(--imp-color-border-subtle));
   color: var(--imp-ws-text-primary, var(--imp-color-text));
+  padding-top: max(18px, calc(var(--imp-safe-top) + 6px));
+  padding-bottom: max(18px, calc(var(--imp-safe-bottom) + 8px));
+  padding-left: max(18px, calc(var(--imp-safe-left) + 14px));
+  padding-right: max(16px, calc(var(--imp-safe-right) + 12px));
+  box-shadow: var(--imp-ws-shadow-dialog, var(--imp-shadow-xl));
+  transform: translateX(-100%);
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   box-sizing: border-box;
 }
 
 .imp-ws-mobile-drawer.is-open {
-  position: fixed;
-  inset-block: 0;
-  left: 0;
-  z-index: 40;
-  display: flex;
-  width: min(86vw, 332px);
-  max-width: 100%;
-  padding-top: max(8px, var(--imp-safe-top));
-  padding-bottom: max(8px, var(--imp-safe-bottom));
-  padding-left: var(--imp-safe-left);
-  box-shadow: var(--imp-ws-shadow-dialog, var(--imp-shadow-xl));
+  transform: translateX(0);
 }
 
 @media (min-width: 1024px) {
   .imp-ws-mobile-drawer {
+    position: relative;
+    inset: auto;
+    z-index: auto;
+    transform: none;
     display: flex;
     width: 300px;
-    padding-top: 0;
-    padding-bottom: 0;
-    padding-left: 0;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    padding-left: 8px;
+    padding-right: 8px;
+    box-shadow: none;
   }
 }
 
@@ -761,31 +767,17 @@
 .imp-ws-mobile-drawer-head {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding-right: 8px;
+  gap: 6px;
+  padding: 4px 4px 8px;
 }
 
 .imp-ws-mobile-drawer-head .imp-ws-sidebar-top {
-  padding-right: 4px;
+  width: 100%;
+  padding-inline: 8px;
 }
 
-.imp-ws-mobile-drawer-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  flex-shrink: 0;
-  border: 0;
-  border-radius: var(--imp-ws-radius-md, 8px);
-  background: transparent;
-  color: var(--imp-ws-text-muted, var(--imp-color-text-muted));
-  cursor: pointer;
-}
-
-.imp-ws-mobile-drawer-close:hover {
-  background: var(--imp-ws-bg-hover-deep);
-  color: var(--imp-ws-text-primary);
+.imp-ws-mobile-drawer .imp-ws-sidebar-scroll {
+  padding-inline: 6px;
 }
 
 /* On touch devices (no hover), keep row settings buttons accessible */
@@ -817,13 +809,17 @@
   background: var(--imp-ws-bg-hover, var(--imp-color-surface-card));
 }
 
-/* Canonical Mobile Composer Island (WorkspaceComposerIsland mobile fit: in-flow flex sibling below feed so last message & down button never overlap composer) */
+/* Canonical Mobile Composer Island (seamless transparent dock so keyboard + focus glow never show any rectangular section contour) */
 .imp-mobile-composer-dock {
   position: relative;
+  z-index: 20;
   flex-shrink: 0;
   width: 100%;
-  background: var(--imp-ws-bg-canvas, var(--imp-color-surface-0));
-  padding-bottom: max(8px, var(--imp-safe-bottom));
+  background: transparent;
+  border-top: 0;
+  box-shadow: none;
+  overflow: visible;
+  padding-bottom: max(14px, var(--imp-safe-bottom));
 }
 
 .imp-mobile-composer-dock .imp-ws-composer-wrap {
@@ -831,12 +827,26 @@
   left: auto;
   right: auto;
   bottom: auto;
-  padding: 6px max(10px, var(--imp-safe-right)) 6px max(10px, var(--imp-safe-left));
+  background: transparent;
+  overflow: visible;
+  padding: 20px max(12px, var(--imp-safe-right)) 8px max(12px, var(--imp-safe-left));
   pointer-events: auto;
 }
 
 .imp-mobile-composer-dock .imp-ws-composer-wrap::before {
   display: none;
+}
+
+/* Soft radial focus glow with enough breathing room so no rectangular edge ever clips above keyboard */
+.imp-mobile-composer-dock .imp-ws-composer-glow {
+  inset: -3px;
+  border-radius: calc(var(--imp-ws-radius-composer, 20px) + 3px);
+  filter: blur(10px);
+}
+
+.imp-mobile-composer-dock .imp-ws-composer-shell:has(textarea:focus) .imp-ws-composer-box,
+.imp-mobile-composer-dock .imp-ws-composer-shell.is-focused .imp-ws-composer-box {
+  transform: translateY(-2px);
 }
 
 .imp-mobile-composer-dock .imp-ws-composer-bottom {
@@ -1074,4 +1084,118 @@ html[data-theme='light'] .imp-login-hive .imp-hive {
 
 html[data-theme='light'] .imp-login-scrim {
   background: color-mix(in srgb, var(--imp-color-surface-0) 55%, transparent);
+}
+
+/* ── Composer Voice Dictation Equalizer Bar (styleGuard compliant) ───────── */
+.ws-composer-voice-bar {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: color-mix(in srgb, var(--imp-color-surface-card) 85%, transparent);
+}
+
+.ws-composer-voice-eq {
+  gap: 2px;
+  min-width: 64px;
+  max-width: 140px;
+}
+
+.ws-composer-voice-eq-bar {
+  border-radius: var(--imp-radius-full, 9999px);
+  background: var(--imp-color-primary);
+  transition: height 75ms ease;
+}
+
+.ws-composer-voice-mode-btn {
+  border-radius: var(--imp-radius-md, 8px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-0);
+}
+
+/* ── Remote Agent Steering Bar (styleGuard compliant) ────────────────────── */
+.imp-remote-agent-bar {
+  border-radius: var(--imp-radius-xl, 16px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-card);
+  box-shadow: var(--imp-shadow-sm);
+}
+
+.imp-remote-agent-detail {
+  border-radius: var(--imp-radius-lg, 12px);
+  background: color-mix(in srgb, var(--imp-color-surface-0) 70%, transparent);
+}
+
+.imp-remote-agent-progress-track {
+  border-radius: var(--imp-radius-full, 9999px);
+  background: var(--imp-color-surface-0);
+}
+
+.imp-remote-agent-progress-fill {
+  border-radius: var(--imp-radius-full, 9999px);
+  background: var(--imp-color-primary);
+  transition: width 300ms ease;
+}
+
+.imp-remote-agent-gate {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-warning) 40%, transparent);
+  background: color-mix(in srgb, var(--imp-color-warning) 10%, transparent);
+}
+
+.imp-remote-agent-input {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-0);
+}
+
+.imp-remote-agent-input:focus {
+  border-color: var(--imp-color-primary);
+  outline: none;
+}
+
+/* ── Mobile Share Access Sheet (styleGuard compliant) ────────────────────── */
+.imp-share-card {
+  border-radius: var(--imp-radius-xl, 16px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-card);
+}
+
+.imp-share-input {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-0);
+}
+
+.imp-share-input:focus {
+  border-color: var(--imp-color-primary);
+  outline: none;
+}
+
+.imp-share-error {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-danger) 40%, transparent);
+  background: color-mix(in srgb, var(--imp-color-danger) 10%, transparent);
+}
+
+.imp-share-empty {
+  border-radius: var(--imp-radius-xl, 16px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: color-mix(in srgb, var(--imp-color-surface-card) 60%, transparent);
+}
+
+.imp-share-row {
+  border-radius: var(--imp-radius-xl, 16px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-card);
+}
+
+.imp-share-role-pill {
+  border-radius: var(--imp-radius-sm, 6px);
+}
+
+.imp-share-role-pill--active {
+  background: color-mix(in srgb, var(--imp-color-primary) 15%, transparent);
+}
+
+.imp-share-export-footer {
+  border-top: 1px solid var(--imp-color-border-subtle);
 }

@@ -56,6 +56,12 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
     private var wsTurnHasAudio = false
     private var wsTurnActive = false
     private var wsActiveTurnSeq: Int = 0
+    private var wsActiveAssistantId: String? = nil
+    private var wsActiveUserText: String = ""
+    private var wsLastServerEventAt: Date = Date()
+    private var wsTurnWatchdogTask: Task<Void, Never>?
+    private var wsRecoveryTask: Task<Void, Never>?
+    private var wsRecovering = false
     private var spokenGuideTexts = Set<String>()
 
     // Fallback VAD tracking for hands-free Live mode
@@ -191,9 +197,16 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 return
             }
             self.lastUserText = text
+            self.wsActiveUserText = text
+            self.wsActiveAssistantId = nil
+            self.wsTurnActive = true
+            self.wsLastServerEventAt = Date()
             self.phase = .thinking
             self.isMarathonWorking = true
             self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("thinking", isRu: self.isRu)
+            // Watchdog: if WS stalls after stt_final and never emits turn_start (common on tool turns like mail check),
+            // automatically recover via HTTPS/SSE so the Watch never freezes showing only user's words.
+            self.armWsTurnWatchdog(timeoutSeconds: 12.0)
         }
         liveWS.onTurnStart = { [weak self] evt in
             guard let self, !self.isStoppedManually else { return }
@@ -202,7 +215,9 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             self.isSteeringMicActive = false
             self.queuedSteerText = ""
             self.wsActiveTurnSeq = evt.turnSeq
+            self.wsActiveAssistantId = evt.assistantMessageId.isEmpty ? nil : evt.assistantMessageId
             self.wsTurnHasAudio = false
+            self.wsLastServerEventAt = Date()
             self.lastReplyText = ""
             self.currentGuideText = ""
             self.activityItems = []
@@ -216,18 +231,21 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             if self.settings.autoSpeak {
                 self.speaker.beginTurn(rate: self.settings.playbackSpeed)
             }
+            self.armWsTurnWatchdog(timeoutSeconds: 30.0)
             if !evt.assistantMessageId.isEmpty {
                 self.startParallelActivitySSE(assistantId: evt.assistantMessageId)
             }
         }
         liveWS.onPhase = { [weak self] phaseName, _ in
             guard let self, !self.isStoppedManually else { return }
+            self.wsLastServerEventAt = Date()
             if !self.isSteeringMicActive {
                 self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(phaseName, isRu: self.isRu)
             }
         }
         liveWS.onProgress = { [weak self] evt in
             guard let self, !self.isStoppedManually else { return }
+            self.wsLastServerEventAt = Date()
             self.beginKeepAliveSession()
             if let p = evt.phase, !p.isEmpty, !self.isSteeringMicActive {
                 self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(p, isRu: self.isRu)
@@ -255,6 +273,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         liveWS.onHeartbeat = { [weak self] evt in
             guard let self, !self.isStoppedManually else { return }
+            self.wsLastServerEventAt = Date()
             self.beginKeepAliveSession()
             if let p = evt.phase, !p.isEmpty, !self.isSteeringMicActive {
                 self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(p, isRu: self.isRu)
@@ -280,6 +299,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         liveWS.onSay = { [weak self] sayText, _ in
             guard let self, !self.isStoppedManually else { return }
+            self.wsLastServerEventAt = Date()
             self.currentGuideText = sayText
             if self.lastReplyText.isEmpty {
                 self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("speaking", isRu: self.isRu)
@@ -287,10 +307,12 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         liveWS.onTextDelta = { [weak self] delta, _ in
             guard let self, !self.isStoppedManually else { return }
+            self.wsLastServerEventAt = Date()
             self.lastReplyText += delta
         }
         liveWS.onTtsStart = { [weak self] _ in
             guard let self, !self.isStoppedManually else { return }
+            self.wsLastServerEventAt = Date()
             if self.settings.autoSpeak && !self.wsTurnHasAudio {
                 self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("speaking", isRu: self.isRu)
             }
@@ -298,6 +320,7 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         liveWS.onAudioFrame = { [weak self] frame in
             guard let self, self.settings.autoSpeak, !self.isStoppedManually else { return }
             guard self.wsActiveTurnSeq == 0 || frame.turnSeq == self.wsActiveTurnSeq else { return }
+            self.wsLastServerEventAt = Date()
             self.wsTurnHasAudio = true
             if frame.codec.lowercased().contains("pcm") {
                 self.speaker.enqueuePcm16(frame.payload, sampleRate: Double(frame.sampleRate))
@@ -307,16 +330,19 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         liveWS.onTurnDone = { [weak self] evt in
             guard let self else { return }
+            self.cancelWsTurnWatchdog()
             self.sseObserverTask?.cancel()
             self.sseObserverTask = nil
             self.wsTurnActive = false
+            self.wsActiveAssistantId = nil
+            self.wsActiveUserText = ""
             self.isMarathonWorking = false
             if self.isSteeringMicActive {
                 self.pcmMic.stop()
                 self.isSteeringMicActive = false
             }
             self.queuedSteerText = ""
-            if self.isStoppedManually || evt.cancelled {
+            if self.isStoppedManually || evt.cancelled || self.wsRecovering {
                 return
             }
             if let err = evt.error, !err.isEmpty {
@@ -347,7 +373,15 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         liveWS.onError = { [weak self] _, message in
             guard let self, !self.isStoppedManually else { return }
             NSLog("[WebbeeWatch] WS live error: %@", message)
-            if self.wsTurnActive {
+            if self.wsTurnActive && !self.wsRecovering {
+                let pendingAssist = self.wsActiveAssistantId
+                let pendingText = self.wsActiveUserText.isEmpty ? self.lastUserText : self.wsActiveUserText
+                if (pendingAssist != nil && !pendingAssist!.isEmpty) || !pendingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    NSLog("[WebbeeWatch] WS error mid-turn -> recovering reply over HTTPS/SSE")
+                    self.triggerWsTurnRecovery(assistantId: pendingAssist, fallbackUserText: pendingText)
+                    return
+                }
+                self.cancelWsTurnWatchdog()
                 self.wsTurnActive = false
                 self.isMarathonWorking = false
                 self.isSteeringMicActive = false
@@ -361,15 +395,22 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         liveWS.onDisconnect = { [weak self] closeCode, reason in
             guard let self else { return }
+            let wasTurnInFlight = self.wsTurnActive || self.phase == .thinking || self.phase == .transcribing
+            let pendingAssist = self.wsActiveAssistantId
+            let pendingText = self.wsActiveUserText.isEmpty ? self.lastUserText : self.wsActiveUserText
+
             self.isFullDuplexWS = false
-            self.isMarathonWorking = false
             self.isSteeringMicActive = false
             self.queuedSteerText = ""
             if let reason {
                 NSLog("[WebbeeWatch] WS live disconnected (code=%d): %@", closeCode ?? 0, reason)
             }
             if closeCode == 4401 || closeCode == 4403 {
+                self.cancelWsTurnWatchdog()
                 self.wsTurnActive = false
+                self.isMarathonWorking = false
+                self.wsActiveAssistantId = nil
+                self.wsActiveUserText = ""
                 self.sseObserverTask?.cancel()
                 self.sseObserverTask = nil
                 self.pcmMic.stop()
@@ -390,6 +431,24 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 }
                 return
             }
+            if wasTurnInFlight && !self.isStoppedManually && !self.wsRecovering {
+                self.pcmMic.stop()
+                if (pendingAssist != nil && !pendingAssist!.isEmpty) || !pendingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    NSLog("[WebbeeWatch] WS dropped mid-turn (phase=%@) -> seamless HTTPS/SSE recovery", String(describing: self.phase))
+                    self.triggerWsTurnRecovery(assistantId: pendingAssist, fallbackUserText: pendingText)
+                    return
+                }
+                self.cancelWsTurnWatchdog()
+                self.wsTurnActive = false
+                self.isMarathonWorking = false
+                if self.settings.mode == .live {
+                    self.beginFallbackRecording()
+                } else {
+                    self.phase = .idle
+                }
+                return
+            }
+            self.isMarathonWorking = false
             if self.phase == .listening && !self.isStoppedManually {
                 self.pcmMic.stop()
                 self.beginFallbackRecording()
@@ -466,6 +525,227 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         WKInterfaceDevice.current().play(type)
     }
 
+    private func cancelWsTurnWatchdog() {
+        wsTurnWatchdogTask?.cancel()
+        wsTurnWatchdogTask = nil
+    }
+
+    /// Watches an active WS turn; if the WebSocket goes silent during a long tool turn (e.g. checking email)
+    /// or fails to emit `turn_start` after `stt_final`, seamlessly hands over to HTTPS SSE recovery.
+    private func armWsTurnWatchdog(timeoutSeconds: TimeInterval) {
+        cancelWsTurnWatchdog()
+        wsLastServerEventAt = Date()
+        wsTurnWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard !self.isStoppedManually, self.wsTurnActive, !self.wsRecovering else { return }
+                let silentFor = Date().timeIntervalSince(self.wsLastServerEventAt)
+                if silentFor >= timeoutSeconds {
+                    let assist = self.wsActiveAssistantId
+                    let userText = self.wsActiveUserText.isEmpty ? self.lastUserText : self.wsActiveUserText
+                    NSLog("[WebbeeWatch] WS turn silent for %.1fs (assist=%@) -> triggering HTTPS/SSE recovery", silentFor, assist ?? "nil")
+                    if (assist != nil && !assist!.isEmpty) || !userText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.triggerWsTurnRecovery(assistantId: assist, fallbackUserText: userText)
+                    } else {
+                        self.wsTurnActive = false
+                        self.isMarathonWorking = false
+                        if self.settings.mode == .live {
+                            self.beginFallbackRecording()
+                        } else {
+                            self.phase = .idle
+                        }
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    /// Seamless HTTPS/SSE fallback when WS `/v1/voice/live` drops or stalls mid-turn (e.g. during mail/tool checks).
+    private func triggerWsTurnRecovery(assistantId: String?, fallbackUserText: String) {
+        guard !wsRecovering, !isStoppedManually else { return }
+        wsRecovering = true
+        cancelWsTurnWatchdog()
+        sseObserverTask?.cancel()
+        sseObserverTask = nil
+        wsRecoveryTask?.cancel()
+
+        // Disconnect stale WS so its late frames never clash with our HTTPS recovery
+        liveWS.disconnect(sendBye: false)
+        isFullDuplexWS = false
+        wsTurnActive = false
+        isMarathonWorking = true
+        phase = .thinking
+        livePhaseLabel = isRu ? "Получаю ответ…" : "Fetching reply…"
+
+        let gatewayUrl = authStore.gatewayUrl
+        let currentConvId = conversationId
+        let selectedVoice = settings.voiceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldSpeak = settings.autoSpeak
+        let rate = settings.playbackSpeed
+        let cleanText = fallbackUserText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        wsRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.wsRecovering = false
+                self.isMarathonWorking = false
+                self.wsActiveAssistantId = nil
+                self.wsActiveUserText = ""
+            }
+            do {
+                guard let initialToken = await self.authStore.ensureFreshAccessToken(force: false),
+                      !initialToken.isEmpty else {
+                    self.phase = .error(self.isRu ? "Нужен вход" : "Sign in required")
+                    self.playHaptic(.failure)
+                    return
+                }
+                let refreshCallback: @Sendable () async -> String? = { [weak self] in
+                    guard let self else { return nil }
+                    return await self.authStore.ensureFreshAccessToken(force: true)
+                }
+
+                var accumulator = WatchSentenceAccumulator()
+                var activeTurnId: String? = assistantId
+                var mainAnswerStarted = false
+                if shouldSpeak {
+                    self.speaker.beginTurn(rate: rate)
+                    self.speaker.warmUpPlaybackSession()
+                    self.lastTtsError = nil
+                }
+
+                let enqueueSentence: (String) -> Void = { [weak self] sentence in
+                    guard let self, shouldSpeak, !self.isStoppedManually else { return }
+                    let turnIdSnapshot = activeTurnId
+                    self.speaker.enqueue(text: sentence) { [weak self, gateway = self.gateway] chunkText in
+                        guard let self, let ttsToken = await self.authStore.ensureFreshAccessToken(force: false) else {
+                            return nil
+                        }
+                        do {
+                            return try await gateway.speakText(
+                                text: chunkText,
+                                token: ttsToken,
+                                gatewayUrl: gatewayUrl,
+                                voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                                mode: "live",
+                                stream: true,
+                                turnId: turnIdSnapshot,
+                                onRefreshToken: refreshCallback
+                            )
+                        } catch {
+                            await MainActor.run { [weak self] in
+                                self?.lastTtsError = error.localizedDescription
+                            }
+                            return nil
+                        }
+                    }
+                }
+
+                let onPartial: @Sendable (String) -> Void = { [weak self] partial in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isStoppedManually else { return }
+                        self.lastReplyText = partial
+                        if shouldSpeak {
+                            let readySentences = accumulator.consume(fullText: partial, isFinal: false)
+                            if !readySentences.isEmpty {
+                                if !mainAnswerStarted {
+                                    mainAnswerStarted = true
+                                    self.speaker.stopQueuedSpeechForTakeover()
+                                }
+                                for sentence in readySentences {
+                                    enqueueSentence(sentence)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let onActivity: @Sendable (WatchTurnActivityEvent) -> Void = { [weak self] actEvt in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isStoppedManually else { return }
+                        self.applyActivityEvent(actEvt)
+                        if shouldSpeak && !mainAnswerStarted,
+                           let spokenBeat = actEvt.sayText ?? actEvt.guideText,
+                           !spokenBeat.isEmpty,
+                           !self.spokenGuideTexts.contains(spokenBeat) {
+                            self.spokenGuideTexts.insert(spokenBeat)
+                            enqueueSentence(spokenBeat)
+                        }
+                    }
+                }
+
+                let reply: WatchChatReply
+                if let aid = assistantId, !aid.isEmpty {
+                    reply = try await self.gateway.recoverTurnReply(
+                        assistantId: aid,
+                        conversationId: currentConvId,
+                        token: initialToken,
+                        gatewayUrl: gatewayUrl,
+                        onRefreshToken: refreshCallback,
+                        onPartialUpdate: onPartial,
+                        onActivityEvent: onActivity
+                    )
+                } else {
+                    guard !cleanText.isEmpty else {
+                        self.finishTurnWithoutSpeech()
+                        return
+                    }
+                    reply = try await self.gateway.sendAndStreamReply(
+                        text: cleanText,
+                        conversationId: currentConvId,
+                        token: initialToken,
+                        gatewayUrl: gatewayUrl,
+                        onRefreshToken: refreshCallback,
+                        onTurnCreated: { [weak self] cid, newAssistId in
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                if let cid, !cid.isEmpty { self.conversationId = cid }
+                                activeTurnId = newAssistId
+                            }
+                        },
+                        onPartialUpdate: onPartial,
+                        onActivityEvent: onActivity
+                    )
+                }
+                try Task.checkCancellation()
+
+                if let cid = reply.conversationId, !cid.isEmpty {
+                    self.conversationId = cid
+                }
+                if let aid = reply.assistantMessageId, !aid.isEmpty {
+                    activeTurnId = aid
+                }
+                self.lastReplyText = reply.text
+                self.turnCount += 1
+                self.livePhaseLabel = ""
+
+                if shouldSpeak {
+                    let tailSentences = accumulator.consume(fullText: reply.text, isFinal: true)
+                    if !tailSentences.isEmpty && !mainAnswerStarted {
+                        mainAnswerStarted = true
+                        self.speaker.stopQueuedSpeechForTakeover()
+                    }
+                    for sentence in tailSentences {
+                        enqueueSentence(sentence)
+                    }
+                    self.speaker.markInputComplete()
+                } else {
+                    self.finishTurnWithoutSpeech()
+                }
+            } catch is CancellationError {
+                self.speaker.interrupt()
+                self.endKeepAliveSession()
+                self.phase = .idle
+            } catch {
+                self.speaker.interrupt()
+                self.endKeepAliveSession()
+                self.phase = .error(error.localizedDescription)
+                self.playHaptic(.failure)
+            }
+        }
+    }
+
     // MARK: - Parallel SSE Observer (Guide commentary + live action steps)
 
     private func startParallelActivitySSE(assistantId: String) {
@@ -481,7 +761,8 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 return await self.authStore.ensureFreshAccessToken(force: true)
             }
             // Note: WS /v1/voice/live already speaks Guide opening/going beats inside WS binary audio,
-            // so this parallel SSE observer updates Watch UI only (zero duplicate speech).
+            // so this parallel SSE observer updates Watch UI only (zero duplicate speech), and acts as
+            // a live safety net if WS fails to deliver `turn_done` after the tool finishes.
             await self.gateway.observeTurnActivitySSE(
                 assistantId: assistantId,
                 token: token,
@@ -489,7 +770,34 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 onRefreshToken: refreshCb,
                 onActivity: { [weak self] evt in
                     Task { @MainActor [weak self] in
-                        self?.applyActivityEvent(evt)
+                        guard let self else { return }
+                        self.wsLastServerEventAt = Date()
+                        self.applyActivityEvent(evt)
+                    }
+                },
+                onDoneText: { [weak self] finalText in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isStoppedManually else { return }
+                        // Give WS 2.5s to deliver its own audio + turn_done cleanly; if it doesn't, finish & speak via HTTP TTS.
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        guard !Task.isCancelled, !self.isStoppedManually, self.wsTurnActive, !self.wsRecovering,
+                              self.wsActiveAssistantId == assistantId else {
+                            return
+                        }
+                        NSLog("[WebbeeWatch] Parallel SSE saw done while WS stayed open without turn_done -> completing turn via HTTP TTS")
+                        self.cancelWsTurnWatchdog()
+                        self.wsTurnActive = false
+                        self.wsActiveAssistantId = nil
+                        self.wsActiveUserText = ""
+                        self.isMarathonWorking = false
+                        self.lastReplyText = finalText
+                        self.turnCount += 1
+                        self.livePhaseLabel = ""
+                        if self.settings.autoSpeak {
+                            self.speakReplyViaHttpFallback(text: finalText, turnId: assistantId)
+                        } else {
+                            self.finishTurnWithoutSpeech()
+                        }
                     }
                 }
             )
@@ -677,6 +985,12 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             liveWS.sendBargeIn()
         }
         wsTurnActive = false
+        wsActiveAssistantId = nil
+        wsActiveUserText = ""
+        wsRecovering = false
+        cancelWsTurnWatchdog()
+        wsRecoveryTask?.cancel()
+        wsRecoveryTask = nil
         isMarathonWorking = false
         isSteeringMicActive = false
         queuedSteerText = ""
@@ -904,12 +1218,15 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         audioLevel = 0
         wsTurnActive = true
         wsTurnHasAudio = false
+        wsActiveAssistantId = nil
+        wsActiveUserText = lastUserText
         phase = .transcribing
         livePhaseLabel = isRu ? "Распознаю…" : "Understanding…"
         if settings.autoSpeak {
             speaker.beginTurn(rate: settings.playbackSpeed)
             speaker.warmUpPlaybackSession()
         }
+        armWsTurnWatchdog(timeoutSeconds: 14.0)
         liveWS.sendUtteranceEnd()
     }
 

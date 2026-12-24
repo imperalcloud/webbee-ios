@@ -62,6 +62,8 @@ import { mobileBellSource } from '../../lib/bellSource';
 import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
 import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel } from '../../components/MobileComposerIsland';
 import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar';
+import { MobileRemoteAgentBar } from '../../components/MobileRemoteAgentBar';
+import { MobileShareAccessSheet, type MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
 import { NewProjectDialog } from '../../components/NewProjectDialog';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
@@ -462,11 +464,18 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [lastTurnChips, setLastTurnChips] = useState<NextStepChip[]>([]);
   const [turnCreditsUsed, setTurnCreditsUsed] = useState<number | null>(null);
 
-  // Cloud-first Chat Projects (Desktop 1:1 tree), Pinning & Share state
+  // Cloud-first Chat Projects (Desktop 1:1 tree), Pinning, Remote Agents & Share state
   const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [creatingProject, setCreatingProject] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
+  const [shareAccessTarget, setShareAccessTarget] = useState<MobileShareAccessTarget | null>(null);
+  const [liveDictationTranscript, setLiveDictationTranscript] = useState('');
+  const dictationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const dictationBusyRef = useRef(false);
+  const dictationBaseDraftRef = useRef('');
+  const dictationLastChunkCountRef = useRef(0);
   const [shareSheetState, setShareSheetState] = useState<{
     open: boolean;
     title: string;
@@ -1155,13 +1164,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const lastHandledShareSignalRef = useRef(shareChatSignal);
   const handleShareConversationRef = useRef(handleShareConversation);
   handleShareConversationRef.current = handleShareConversation;
+  const selectedConvRef = useRef(selectedConv);
+  selectedConvRef.current = selectedConv;
 
   useEffect(() => {
     if (shareChatSignal > 0 && shareChatSignal !== lastHandledShareSignalRef.current) {
       lastHandledShareSignalRef.current = shareChatSignal;
-      void handleShareConversationRef.current();
+      const cur = selectedConvRef.current;
+      if (cur?.id && !isPreviewRuntime()) {
+        setShareAccessTarget({
+          resourceType: 'conversation',
+          resourceId: cur.id,
+          title: cur.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat'),
+        });
+      } else {
+        void handleShareConversationRef.current();
+      }
     }
-  }, [shareChatSignal]);
+  }, [shareChatSignal, isRu]);
 
   const handleSpeakMessage = useCallback(
     async (msgId: string, text: string) => {
@@ -1684,18 +1704,64 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   }, []);
 
+  const voiceAutoSendRef = useRef(voiceAutoSend);
+  voiceAutoSendRef.current = voiceAutoSend;
+
+  const stopLiveDictationPolling = useCallback(() => {
+    if (dictationTimerRef.current) {
+      window.clearInterval(dictationTimerRef.current);
+      dictationTimerRef.current = null;
+    }
+    dictationBusyRef.current = false;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopLiveDictationPolling();
+    };
+  }, [stopLiveDictationPolling]);
+
+  const transcribeClipAudio = useCallback(
+    async (clip: { base64: string; mimeType: string; filename: string }): Promise<string> => {
+      let stt: { text?: string; transcript?: string };
+      if (isTauriEnvironment()) {
+        stt = await invokeCommand<{ text?: string; transcript?: string }>(
+          'voice_transcribe_audio',
+          {
+            audio_base64: clip.base64,
+            mime_type: clip.mimeType,
+            filename: clip.filename,
+          }
+        );
+      } else {
+        const bin = atob(clip.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const blob = new Blob([bytes], { type: clip.mimeType });
+        stt = await api.transcribeAudio(blob, clip.filename);
+      }
+      return (stt?.text || stt?.transcript || '').trim();
+    },
+    []
+  );
+
   const handleCancelVoiceRecord = useCallback(() => {
+    stopLiveDictationPolling();
     const rec = voiceRecorderRef.current;
     voiceRecorderRef.current = null;
     if (rec) {
       rec.cancel();
     }
     setRecording(false);
+    setLiveDictationTranscript('');
+    if (!voiceAutoSendRef.current) {
+      setDraftText(dictationBaseDraftRef.current);
+    }
     setVoiceBands(new Array(12).fill(0.08));
     if (isTauriEnvironment()) {
       void invokeCommand('end_live_activity').catch(() => {});
     }
-  }, []);
+  }, [stopLiveDictationPolling]);
 
   useEffect(() => {
     if (!recording) {
@@ -1713,6 +1779,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     // Unlock audio context synchronously on tap so auto-TTS replies play reliably on iOS
     mobileAudioPlayer.unlock();
     if (recording && voiceRecorderRef.current) {
+      stopLiveDictationPolling();
       const rec = voiceRecorderRef.current;
       voiceRecorderRef.current = null;
       setRecording(false);
@@ -1723,13 +1790,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           phase: 'transcribing',
           mode: 'push',
           subtitle: isRu ? 'Распознаю голос…' : 'Transcribing…',
-          transcript: '',
+          transcript: liveDictationTranscript,
           reply: '',
         }).catch(() => {});
       }
       try {
         const clip = await rec.stop();
         if (!isValidRecordedClip(clip)) {
+          if (!voiceAutoSendRef.current) {
+            setDraftText(dictationBaseDraftRef.current);
+          }
           setError(
             isRu
               ? 'Слишком короткая или пустая запись — удерживайте микрофон чуть дольше.'
@@ -1737,35 +1807,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           );
           return;
         }
-        let stt: { text?: string; transcript?: string };
-        if (isTauriEnvironment()) {
-          stt = await invokeCommand<{ text?: string; transcript?: string }>(
-            'voice_transcribe_audio',
-            {
-              audio_base64: clip.base64,
-              mime_type: clip.mimeType,
-              filename: clip.filename,
-            }
-          );
-        } else {
-          const bin = atob(clip.base64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          const blob = new Blob([bytes], { type: clip.mimeType });
-          stt = await api.transcribeAudio(blob, clip.filename);
-        }
-        const spoken = (stt?.text || stt?.transcript || '').trim();
-        if (spoken) {
+        const spoken = await transcribeClipAudio(clip);
+        const finalSpoken = spoken || liveDictationTranscript.trim();
+        if (finalSpoken) {
           if (forceAutoSend || voiceAutoSend) {
-            await handleSendText(spoken, undefined, true);
+            setDraftText(dictationBaseDraftRef.current);
+            await handleSendText(finalSpoken, undefined, true);
           } else {
-            setDraftText((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
+            const base = dictationBaseDraftRef.current.trim();
+            setDraftText(base ? `${base} ${finalSpoken}` : finalSpoken);
             window.requestAnimationFrame(() => {
               resizeComposer();
               composerTextareaRef.current?.focus();
             });
           }
         } else {
+          if (!voiceAutoSendRef.current) {
+            setDraftText(dictationBaseDraftRef.current);
+          }
           setError(
             isRu
               ? 'Не удалось распознать речь — попробуйте говорить чуть ближе к микрофону.'
@@ -1775,6 +1834,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
+        setLiveDictationTranscript('');
         setTranscribing(false);
         if (isTauriEnvironment()) {
           void invokeCommand('end_live_activity').catch(() => {});
@@ -1792,6 +1852,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       return;
     }
     try {
+      stopLiveDictationPolling();
+      dictationBaseDraftRef.current = draftText;
+      dictationLastChunkCountRef.current = 0;
+      setLiveDictationTranscript('');
       const rec = new MobileVoiceRecorder();
       voiceRecorderRef.current = rec;
       setVoiceBands(new Array(12).fill(0.12));
@@ -1802,6 +1866,43 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         },
       });
       setRecording(true);
+      // Progressive live transcription every 2.2s while speaking into the prompt field
+      dictationTimerRef.current = setInterval(() => {
+        if (dictationBusyRef.current || voiceRecorderRef.current !== rec) return;
+        const count = rec.getCapturedChunkCount();
+        if (count <= dictationLastChunkCountRef.current) return;
+        const snap = rec.snapshotWav();
+        if (!snap || !isValidRecordedClip(snap)) return;
+        dictationBusyRef.current = true;
+        dictationLastChunkCountRef.current = count;
+        void transcribeClipAudio(snap)
+          .then((partial) => {
+            if (voiceRecorderRef.current !== rec || !partial) return;
+            setLiveDictationTranscript(partial);
+            if (!voiceAutoSendRef.current) {
+              const base = dictationBaseDraftRef.current.trim();
+              setDraftText(base ? `${base} ${partial}` : partial);
+              window.requestAnimationFrame(() => {
+                resizeComposer();
+              });
+            }
+            if (isTauriEnvironment()) {
+              void invokeCommand('update_live_activity', {
+                phase: 'listening',
+                mode: 'push',
+                subtitle: isRu ? 'Диктовка голосом…' : 'Voice dictation…',
+                transcript: partial,
+                reply: '',
+              }).catch(() => {});
+            }
+          })
+          .catch(() => {
+            // Keep recording smoothly if intermediate partial STT fails
+          })
+          .finally(() => {
+            dictationBusyRef.current = false;
+          });
+      }, 2200);
       if (isTauriEnvironment()) {
         void invokeCommand('update_live_activity', {
           phase: 'listening',
@@ -1812,8 +1913,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         }).catch(() => {});
       }
     } catch (err) {
+      stopLiveDictationPolling();
       voiceRecorderRef.current = null;
       setRecording(false);
+      setLiveDictationTranscript('');
       if (isTauriEnvironment()) {
         void invokeCommand('end_live_activity').catch(() => {});
       }
@@ -2412,12 +2515,95 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [sending, lastAssistantMsg, lastTurnChips]);
 
   const handlePokeSidebarAgent = useCallback(
-    (agentId: string) => {
+    async (agentId: string, prompt?: string) => {
       if (!onPokeAgent) return;
-      void onPokeAgent(agentId);
+      const res = await onPokeAgent(agentId, prompt);
+      if (res?.ok) {
+        showShareToast(
+          prompt
+            ? isRu
+              ? 'Команда отправлена агенту'
+              : 'Instruction sent to agent'
+            : isRu
+              ? 'Сигнал агенту отправлен'
+              : 'Agent poked'
+        );
+        _onRefreshLiveAgents?.();
+      } else if (res?.error) {
+        setError(res.error);
+      }
     },
-    [onPokeAgent]
+    [onPokeAgent, showShareToast, isRu, _onRefreshLiveAgents]
   );
+
+  const handleSelectSidebarAgent = useCallback(
+    (agent: LiveAgentSession) => {
+      setSelectedAgentId(agent.id);
+      setDrawerOpen(false);
+      const targetConvId = agent.conversation_id || agent.id;
+      const existing = conversations.find(
+        (c) => c.id === targetConvId || (agent.conversation_id && c.id === agent.conversation_id)
+      );
+      if (existing) {
+        setSelectedConv(existing);
+      } else if (agent.conversation_id) {
+        const agentIso = agent.updatedAt
+          ? new Date(agent.updatedAt * 1000).toISOString()
+          : new Date().toISOString();
+        setSelectedConv({
+          id: agent.conversation_id,
+          room_id: agent.roomName || 'agent',
+          room_name: agent.roomName || agent.project || 'Agent',
+          title: agent.name || agent.title || agent.project || agent.id,
+          surface: agent.surface || 'agent',
+          updated_at: agentIso,
+          message_count: 0,
+        });
+        void loadConversations(agent.conversation_id);
+      } else {
+        const agentIso = agent.updatedAt
+          ? new Date(agent.updatedAt * 1000).toISOString()
+          : new Date().toISOString();
+        setSelectedConv({
+          id: agent.id,
+          room_id: agent.roomName || 'agent',
+          room_name: agent.roomName || agent.project || 'Agent',
+          title: agent.name || agent.title || agent.project || agent.id,
+          surface: agent.surface || 'agent',
+          updated_at: agentIso,
+          message_count: 0,
+        });
+      }
+    },
+    [conversations, loadConversations]
+  );
+
+  const observedAgent = useMemo<LiveAgentSession | null>(() => {
+    if (selectedAgentId) {
+      const explicit = liveAgents.find((a) => a.id === selectedAgentId);
+      if (explicit) return explicit;
+    }
+    if (selectedConv?.id) {
+      const matched = liveAgents.find(
+        (a) => a.conversation_id === selectedConv.id || a.id === selectedConv.id
+      );
+      if (matched) return matched;
+    }
+    return null;
+  }, [selectedAgentId, selectedConv?.id, liveAgents]);
+
+  const observedAgentGate = useMemo(() => {
+    if (!observedAgent || !pendingConfirmations.length) return null;
+    const aid = observedAgent.id;
+    const cid = observedAgent.conversation_id || '';
+    return (
+      pendingConfirmations.find((g) => {
+        const p = (g.params || {}) as Record<string, unknown>;
+        const vals = [p.session_id, p.conversation_id, p.agent_id, p.agent_session_id, p.run_id];
+        return vals.some((v) => typeof v === 'string' && (v === aid || (cid && v === cid)));
+      }) ?? null
+    );
+  }, [observedAgent, pendingConfirmations]);
 
   const hiveResidents = useMemo<Resident[]>(
     () =>
@@ -2434,7 +2620,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               : agent.state === 'work'
                 ? 'work'
                 : 'idle',
-        line: agent.summary || agent.task || agent.need || undefined,
+        line: agent.need || agent.summary || agent.task || agent.device || undefined,
         sessionId: agent.id,
         where:
           agent.category === 'mcp'
@@ -2443,21 +2629,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               ? 'local'
               : 'cloud',
         onOpen: () => {
-          if (agent.state === 'wait' && onOpenSecurityCenter) {
-            onOpenSecurityCenter();
-            return;
-          }
-          if (agent.conversation_id) {
-            const targetId = agent.conversation_id;
-            const existing = conversations.find((c) => c.id === targetId);
-            if (existing) setSelectedConv(existing);
-            else void loadConversations(targetId);
-          } else {
-            setDrawerOpen(true);
-          }
+          handleSelectSidebarAgent(agent);
         },
       })),
-    [liveAgents, conversations, loadConversations, onOpenSecurityCenter]
+    [liveAgents, handleSelectSidebarAgent]
   );
 
   return (
@@ -2503,13 +2678,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         convProjectMap={projectsState.convProjectMap}
         pinnedIds={projectsState.pinnedIds}
         liveAgents={liveAgents}
+        selectedAgentId={observedAgent?.id ?? null}
         pokingAgentId={pokingAgentId}
         focusAgentId={focusAgentId}
         onSelectConversation={(conv) => {
+          setSelectedAgentId(null);
           setSelectedConv(conv);
           setDrawerOpen(false);
         }}
         onNewChat={(projectId) => {
+          setSelectedAgentId(null);
           if (projectId) {
             setSelectedProjectId(projectId);
             void handleCreateNewChat(undefined, projectId);
@@ -2529,12 +2707,34 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         onCreateProject={() => setCreatingProject(true)}
         onRenameProject={handleRenameProjectSubmit}
         onDeleteProject={handleDeleteProject}
+        onSelectAgent={handleSelectSidebarAgent}
         onOpenAgentConversation={(conversationId) => {
           const existing = conversations.find((c) => c.id === conversationId);
           if (existing) setSelectedConv(existing);
           else void loadConversations(conversationId);
         }}
-        onPokeAgent={handlePokeSidebarAgent}
+        onPokeAgent={(aid) => void handlePokeSidebarAgent(aid)}
+        onShareConversation={(conv) =>
+          setShareAccessTarget({
+            resourceType: 'conversation',
+            resourceId: conv.id,
+            title: conv.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat'),
+          })
+        }
+        onShareProject={(proj) =>
+          setShareAccessTarget({
+            resourceType: 'project',
+            resourceId: proj.id,
+            title: proj.name,
+          })
+        }
+        onShareAgent={(ag) =>
+          setShareAccessTarget({
+            resourceType: 'agent',
+            resourceId: ag.id,
+            title: ag.name || ag.title || ag.project || ag.id,
+          })
+        }
         onOpenSecurityCenter={onOpenSecurityCenter}
       />
 
@@ -3011,6 +3211,40 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         )}
         </div>
 
+        {/* Remote Agent Inspector & Steering Bar when viewing an agent on another machine */}
+        {observedAgent && (
+          <MobileRemoteAgentBar
+            agent={observedAgent}
+            isRu={isRu}
+            pendingGate={observedAgentGate}
+            poking={pokingAgentId === observedAgent.id}
+            decidingGate={Boolean(observedAgentGate && pendingGateId === observedAgentGate.confirmation_id)}
+            onSteer={(sessionId, prompt) => handlePokeSidebarAgent(sessionId, prompt)}
+            onWake={(sessionId) => handlePokeSidebarAgent(sessionId)}
+            onRefresh={_onRefreshLiveAgents}
+            onShareAgent={(ag) =>
+              setShareAccessTarget({
+                resourceType: 'agent',
+                resourceId: ag.id,
+                title: ag.name || ag.title || ag.project || ag.id,
+              })
+            }
+            onClose={() => setSelectedAgentId(null)}
+            onDecideGate={
+              onDecideConfirmation
+                ? async (confirmationId, decision, answerText) => {
+                    await onDecideConfirmation(
+                      confirmationId,
+                      decision,
+                      answerText ? { answer: answerText } : undefined
+                    );
+                  }
+                : undefined
+            }
+            onOpenSecurityCenter={onOpenSecurityCenter}
+          />
+        )}
+
         {/* Canonical Floating Composer Island (1:1 Desktop WorkspaceComposerIsland, single bottom row) */}
         <MobileComposerIsland
           value={draftText}
@@ -3049,6 +3283,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             transcribing,
             elapsedSec: recordingElapsedSec,
             bands: voiceBands,
+            liveTranscript: liveDictationTranscript,
             autoSend: voiceAutoSend,
             onToggleRecord: () => void handleToggleVoiceRecord(false),
             onFinishAndSend: () => void handleToggleVoiceRecord(true),
@@ -3144,7 +3379,23 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         />
       </div>
 
-      {/* Full-width Share Chat Sheet */}
+      {/* Centralized Sharing & Access Sheet (view who has access, grant/update/revoke, create share link) */}
+      <MobileShareAccessSheet
+        open={Boolean(shareAccessTarget)}
+        target={shareAccessTarget}
+        isRu={isRu}
+        onClose={() => setShareAccessTarget(null)}
+        onExportTranscript={
+          shareAccessTarget?.resourceType === 'conversation'
+            ? () => {
+                setShareAccessTarget(null);
+                void handleShareConversation();
+              }
+            : undefined
+        }
+      />
+
+      {/* Full-width Share Chat Transcript Export Sheet */}
       <ShareChatSheet
         open={shareSheetState.open}
         title={shareSheetState.title}

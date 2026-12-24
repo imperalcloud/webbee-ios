@@ -1,13 +1,14 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   FolderInput,
+  Laptop,
   MessageSquare,
   Pencil,
   Pin,
   Plus,
+  Share2,
   ShieldAlert,
   Trash2,
-  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -38,6 +39,7 @@ export interface MobileWorkspaceSidebarProps {
   convProjectMap: Record<string, string>;
   pinnedIds: string[];
   liveAgents: LiveAgentSession[];
+  selectedAgentId?: string | null;
   pokingAgentId?: string | null;
   focusAgentId?: string | null;
   onSelectConversation: (conv: ConversationSummary) => void;
@@ -49,8 +51,12 @@ export interface MobileWorkspaceSidebarProps {
   onCreateProject: () => void;
   onRenameProject: (projectId: string, nextName: string) => void;
   onDeleteProject: (projectId: string) => void;
+  onSelectAgent?: (agent: LiveAgentSession) => void;
   onOpenAgentConversation?: (conversationId: string) => void;
   onPokeAgent?: (sessionId: string) => void;
+  onShareConversation?: (conv: ConversationSummary) => void;
+  onShareProject?: (project: ChatProject) => void;
+  onShareAgent?: (agent: LiveAgentSession) => void;
   onOpenSecurityCenter?: () => void;
 }
 
@@ -87,6 +93,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   convProjectMap,
   pinnedIds,
   liveAgents,
+  selectedAgentId = null,
   pokingAgentId = null,
   focusAgentId = null,
   onSelectConversation,
@@ -98,8 +105,12 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   onCreateProject,
   onRenameProject,
   onDeleteProject,
+  onSelectAgent,
   onOpenAgentConversation,
   onPokeAgent,
+  onShareConversation,
+  onShareProject,
+  onShareAgent,
   onOpenSecurityCenter,
 }) => {
   const [sectionsOpen, setSectionsOpen] = useState<Record<WorkspaceSectionId, boolean>>({
@@ -155,21 +166,44 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   }, [sortedConversations, convProjectMap, validProjectIds]);
 
   const agentsByProject = useMemo(() => {
+    const normalizeKey = (raw: string | null | undefined): string => {
+      if (!raw) return '';
+      const trimmed = raw.trim();
+      const tail = trimmed.split(/[\\/]/).filter(Boolean).pop() || trimmed;
+      return tail.toLowerCase().replace(/[\s_-]+/g, '');
+    };
+
     const map = new Map<string, LiveAgentSession[]>();
     for (const ag of liveAgents) {
-      const matchProj = projects.find(
-        (p) =>
-          (ag.project && p.name.toLowerCase() === ag.project.toLowerCase()) ||
-          (ag.roomName && p.name.toLowerCase() === ag.roomName.toLowerCase())
-      );
-      if (matchProj) {
-        const list = map.get(matchProj.id);
+      let matchedProjectId: string | null = null;
+      if (ag.conversation_id) {
+        const mapped = convProjectMap[ag.conversation_id];
+        if (mapped && validProjectIds.has(mapped)) {
+          matchedProjectId = mapped;
+        }
+      }
+      if (!matchedProjectId) {
+        const candidates = [ag.project, ag.roomName, ag.title, ag.name]
+          .map((v) => normalizeKey(v))
+          .filter(Boolean);
+        const matchProj = projects.find((p) => {
+          const pNorm = normalizeKey(p.name);
+          const idNorm = normalizeKey(p.id);
+          if (!pNorm && !idNorm) return false;
+          return candidates.some(
+            (c) => c === pNorm || c === idNorm || (pNorm.length >= 3 && c.includes(pNorm))
+          );
+        });
+        if (matchProj) matchedProjectId = matchProj.id;
+      }
+      if (matchedProjectId) {
+        const list = map.get(matchedProjectId);
         if (list) list.push(ag);
-        else map.set(matchProj.id, [ag]);
+        else map.set(matchedProjectId, [ag]);
       }
     }
     return map;
-  }, [liveAgents, projects]);
+  }, [liveAgents, projects, convProjectMap, validProjectIds]);
 
   const unassignedAgents = useMemo(() => {
     const assigned = new Set<string>();
@@ -232,6 +266,11 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   };
 
   const handleSelectAgent = (agent: LiveAgentSession) => {
+    if (onSelectAgent) {
+      onSelectAgent(agent);
+      onClose();
+      return;
+    }
     if (agent.conversation_id && onOpenAgentConversation) {
       onOpenAgentConversation(agent.conversation_id);
       onClose();
@@ -284,14 +323,20 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   };
 
   const renderAgentRow = (agent: LiveAgentSession) => {
-    const name = agentDisplayName(agent);
+    const baseName = agentDisplayName(agent);
+    const machineTag = agent.device && !baseName.toLowerCase().includes(agent.device.toLowerCase())
+      ? `${baseName} · ${agent.device}`
+      : baseName;
+    const detailTooltip = [agent.device, agent.task || agent.summary, agent.need]
+      .filter(Boolean)
+      .join(' — ');
     return (
       <WorkspaceItemRow
         key={agent.id}
         id={agent.id}
         kind="agent"
-        name={name}
-        active={focusAgentId === agent.id}
+        name={machineTag}
+        active={selectedAgentId === agent.id || focusAgentId === agent.id}
         status={agentStatus(agent)}
         working={agent.state === 'work'}
         onSelect={() => handleSelectAgent(agent)}
@@ -302,7 +347,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           setMovingChatId(null);
           setSettingsMenu({ kind: 'agent', agent });
         }}
-        typeTooltip={tx('workspace.sidebar.type_agent')}
+        typeTooltip={detailTooltip || tx('workspace.sidebar.type_agent')}
         settingsLabel={tx('workspace.sidebar.settings')}
         workingLabel={tx('workspace.sidebar.status_working')}
         unseenTooltip={agent.need || tx('workspace.sidebar.status_unseen')}
@@ -329,30 +374,17 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
       >
         <div className="imp-ws-mobile-drawer-inner">
           <div className="imp-ws-mobile-drawer-head">
-            <div className="flex-1 min-w-0">
-              <WorkspaceSidebarHeader
-                onStartNew={() => {
-                  onNewChat(null);
-                  onClose();
-                }}
-                onSearch={() => setSearchOpen(true)}
-                startLabel={tx('workspace.sidebar.start_new')}
-                searchLabel={tx('workspace.sidebar.search')}
-                searchTooltip={tx('workspace.sidebar.search')}
-                data-testid="ws-sidebar-header"
-              />
-            </div>
-            {open && (
-              <button
-                type="button"
-                onClick={onClose}
-                className="imp-ws-mobile-drawer-close lg:hidden"
-                aria-label={isRu ? 'Закрыть' : 'Close'}
-                data-testid="ws-sidebar-close-btn"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
+            <WorkspaceSidebarHeader
+              onStartNew={() => {
+                onNewChat(null);
+                onClose();
+              }}
+              onSearch={() => setSearchOpen(true)}
+              startLabel={tx('workspace.sidebar.start_new')}
+              searchLabel={tx('workspace.sidebar.search')}
+              searchTooltip={tx('workspace.sidebar.search')}
+              data-testid="ws-sidebar-header"
+            />
           </div>
 
           <WorkspaceSidebarScroll data-testid="ws-sidebar-scroll">
@@ -401,7 +433,8 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               {projects.map((proj) => {
                 const projConvs = conversationsByProject.get(proj.id) || [];
                 const projAgents = agentsByProject.get(proj.id) || [];
-                const isExpanded = expandedProjects[proj.id] ?? false;
+                const hasUrgentAgent = projAgents.some((a) => a.state === 'work' || a.state === 'wait');
+                const isExpanded = expandedProjects[proj.id] ?? hasUrgentAgent;
                 return (
                   <WorkspaceProjectRow
                     key={proj.id}
@@ -630,6 +663,21 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                     <span>{isRu ? 'В проект…' : 'Move to project…'}</span>
                   </button>
                 )}
+                {onShareConversation && (
+                  <button
+                    type="button"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const conv = settingsMenu.conv;
+                      closeMenu();
+                      onClose();
+                      onShareConversation(conv);
+                    }}
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="imp-ws-mobile-menu-item text-danger"
@@ -694,6 +742,21 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                   <Pencil className="h-3.5 w-3.5 shrink-0" />
                   <span>{tx('workspace.sidebar.rename')}</span>
                 </button>
+                {onShareProject && (
+                  <button
+                    type="button"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const proj = settingsMenu.project;
+                      closeMenu();
+                      onClose();
+                      onShareProject(proj);
+                    }}
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="imp-ws-mobile-menu-item text-danger"
@@ -712,10 +775,31 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
             <div className="px-1 text-xs font-semibold text-body truncate">
               {agentDisplayName(settingsMenu.agent)}
             </div>
-            {(settingsMenu.agent.summary || settingsMenu.agent.task || settingsMenu.agent.device) && (
-              <div className="px-1 text-2xs text-muted">
-                {settingsMenu.agent.summary || settingsMenu.agent.task || settingsMenu.agent.device}
+            {settingsMenu.agent.device && (
+              <div className="px-1 flex items-center gap-1 text-2xs text-muted">
+                <Laptop className="h-3 w-3 shrink-0" />
+                <span className="truncate">{settingsMenu.agent.device}</span>
               </div>
+            )}
+            {(settingsMenu.agent.summary || settingsMenu.agent.task || settingsMenu.agent.need) && (
+              <div className="px-1 text-2xs text-muted">
+                {settingsMenu.agent.need || settingsMenu.agent.summary || settingsMenu.agent.task}
+              </div>
+            )}
+            {onSelectAgent && (
+              <button
+                type="button"
+                className="imp-ws-mobile-menu-item"
+                onClick={() => {
+                  const ag = settingsMenu.agent;
+                  closeMenu();
+                  onClose();
+                  onSelectAgent(ag);
+                }}
+              >
+                <Laptop className="h-3.5 w-3.5 shrink-0" />
+                <span>{isRu ? 'Управлять агентом' : 'Inspect & steer'}</span>
+              </button>
             )}
             {settingsMenu.agent.conversation_id && onOpenAgentConversation && (
               <button
@@ -729,7 +813,22 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                 }}
               >
                 <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                <span>{isRu ? 'Открыть чат' : 'Open chat'}</span>
+                <span>{isRu ? 'Открыть историю' : 'Open history'}</span>
+              </button>
+            )}
+            {onShareAgent && (
+              <button
+                type="button"
+                className="imp-ws-mobile-menu-item"
+                onClick={() => {
+                  const ag = settingsMenu.agent;
+                  closeMenu();
+                  onClose();
+                  onShareAgent(ag);
+                }}
+              >
+                <Share2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
               </button>
             )}
             {settingsMenu.agent.can_poke && onPokeAgent && (

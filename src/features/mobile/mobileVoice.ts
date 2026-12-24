@@ -903,15 +903,34 @@ class MobileAudioPlayer {
     const waitNative =
       this.nativeVoiceSessionActive && remainingNativeMs > 20
         ? new Promise<void>((resolve) => {
-            window.setTimeout(resolve, Math.min(remainingNativeMs + 80, 30_000));
+            window.setTimeout(resolve, Math.min(remainingNativeMs + 80, 15_000));
           })
         : Promise.resolve();
 
     if (this.scheduledSources.size === 0) {
       return waitNative;
     }
+    const ctxRemainingMs =
+      this.ctx && this.nextStartTime > this.ctx.currentTime
+        ? Math.round((this.nextStartTime - this.ctx.currentTime) * 1000) + 600
+        : 2_500;
+    const maxWebWaitMs = Math.max(800, Math.min(ctxRemainingMs, 15_000));
     const waitWeb = new Promise<void>((resolve) => {
-      this.scheduledIdleResolvers.push(resolve);
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const timer = window.setTimeout(() => {
+        // Safety valve: if iOS suspended AudioContext mid-utterance and onended never fires,
+        // release the waiter so Live Voice never freezes waiting for a stalled audio source.
+        this.scheduledSources.clear();
+        this.activeSource = null;
+        done();
+      }, maxWebWaitMs);
+      this.scheduledIdleResolvers.push(done);
     });
     return Promise.all([waitWeb, waitNative]).then(() => undefined);
   }
@@ -1144,6 +1163,28 @@ export class MobileVoiceRecorder {
     }
   }
 
+  /**
+   * Encodes the currently captured PCM chunks as a compact 16 kHz mono WAV clip
+   * without stopping the active recording (used for progressive live dictation).
+   */
+  snapshotWav(): RecordedAudioClip | null {
+    if (this.pcmChunks.length === 0) return null;
+    const sampleRate = this.audioCtx?.sampleRate ?? 44_100;
+    const wav = encodePcmToWav(this.pcmChunks, sampleRate, 16_000);
+    if (wav.byteLength < MIN_VALID_AUDIO_BYTES) return null;
+    return {
+      base64: arrayBufferToBase64(wav),
+      mimeType: 'audio/wav',
+      filename: 'voice-live.wav',
+      durationMs: Math.max(0, Date.now() - this.startedAt),
+      byteLength: wav.byteLength,
+    };
+  }
+
+  getCapturedChunkCount(): number {
+    return this.pcmChunks.length;
+  }
+
   async stop(): Promise<RecordedAudioClip> {
     const durationMs = Math.max(0, Date.now() - this.startedAt);
 
@@ -1209,6 +1250,24 @@ export class MobileVoiceRecorder {
       filename,
       durationMs,
       byteLength: buf.byteLength,
+    };
+  }
+
+  /**
+   * Produces a non-destructive 16kHz WAV snapshot of the PCM recorded so far
+   * so iOS WKWebView can show live incremental transcription while the user is still dictating.
+   */
+  getLiveSnapshotClip(): RecordedAudioClip | null {
+    if (this.pcmChunks.length === 0) return null;
+    const sampleRate = this.audioCtx?.sampleRate ?? 44_100;
+    const wav = encodePcmToWav(this.pcmChunks, sampleRate, 16_000);
+    if (wav.byteLength < MIN_VALID_AUDIO_BYTES) return null;
+    return {
+      base64: arrayBufferToBase64(wav),
+      mimeType: 'audio/wav',
+      filename: 'live_snapshot.wav',
+      durationMs: Math.max(0, Date.now() - this.startedAt),
+      byteLength: wav.byteLength,
     };
   }
 
@@ -1387,6 +1446,8 @@ export class FullDuplexLiveMic {
 
     proc.onaudioprocess = (ev) => {
       if (!this.active) return;
+      const now = Date.now();
+      this.lastAudioProcessAt = now;
       const copy = new Float32Array(ev.inputBuffer.getChannelData(0));
       // Always maintain rolling pre-roll ring buffer
       this.preRollChunks.push(copy);
@@ -1406,6 +1467,16 @@ export class FullDuplexLiveMic {
         if (this.callbacks.onUtteranceReady || !this.callbacks.onUtteranceEnd) {
           this.utteranceChunks.push(copy);
         }
+        // Fallback VAD tick when iOS throttles requestAnimationFrame (background / Dynamic Island)
+        if (now - this.lastRafTickAt > 250) {
+          const rms = computeRms(copy);
+          this.callbacks.onLevel?.(rms);
+          const res = stepVadState(this.vadState, rms, now, this.vadConfig);
+          this.vadState = res.next;
+          if (res.shouldCommit) {
+            this.commitNow();
+          }
+        }
       }
     };
 
@@ -1420,6 +1491,7 @@ export class FullDuplexLiveMic {
     const freqBuf = new Uint8Array(analyser.frequencyBinCount);
     const tick = () => {
       if (!this.active || !this.analyser) return;
+      this.lastRafTickAt = Date.now();
       this.analyser.getFloatTimeDomainData(timeBuf);
       const rms = computeRms(timeBuf);
       this.callbacks.onLevel?.(rms);
@@ -1463,6 +1535,9 @@ export class FullDuplexLiveMic {
     this.rafId = requestAnimationFrame(tick);
   }
 
+  private lastAudioProcessAt = 0;
+  private lastRafTickAt = 0;
+
   /** Switches into active utterance capture (optionally seeding with the pre-roll buffer). */
   enterCaptureMode(withPreRoll = false): void {
     const now = Date.now();
@@ -1489,21 +1564,30 @@ export class FullDuplexLiveMic {
     this.bargeInState = createInitialBargeInState(Date.now());
   }
 
-  /** Resumes Web Audio capture context after iOS returns from background / Dynamic Island. */
+  /** Resumes Web Audio capture context after iOS TTS playback or returning from background / Dynamic Island. */
   async resumeAudioIfSuspended(): Promise<boolean> {
     if (!this.active) return false;
-    const hasLiveTrack = Boolean(
-      this.stream && this.stream.getAudioTracks().some((t) => t.readyState === 'live')
-    );
-    if (!hasLiveTrack) return false;
-    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+    const tracks = this.stream ? this.stream.getAudioTracks() : [];
+    const hasLiveUnmutedTrack = tracks.some((t) => t.readyState === 'live' && !t.muted);
+    if (!hasLiveUnmutedTrack) return false;
+    if (!this.audioCtx || this.audioCtx.state === 'closed') return false;
+    if (this.audioCtx.state === 'suspended' || (this.audioCtx.state as string) === 'interrupted') {
       try {
         await this.audioCtx.resume();
       } catch {
         return false;
       }
     }
-    return Boolean(this.audioCtx && this.audioCtx.state === 'running');
+    if (this.audioCtx.state !== 'running') return false;
+    // Verify the ScriptProcessor audio render callback is actually ticking (iOS AVAudioSession can silently stall it).
+    const beforeTick = this.lastAudioProcessAt;
+    if (Date.now() - beforeTick > 1_200) {
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 260));
+      if (!this.active || this.lastAudioProcessAt === beforeTick) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** Keeps mic hardware warm while suppressing VAD & speakerphone echo barge-in. */

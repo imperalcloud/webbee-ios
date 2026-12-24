@@ -376,6 +376,24 @@ final class WatchStreamingSpeaker: NSObject, AVAudioPlayerDelegate {
         inputFinished = true
         if !isDraining && queue.isEmpty && activePlayer == nil && pendingPcmBuffers == 0 {
             onAllFinished?(hasSpokenAny)
+            return
+        }
+        // Safety net on watchOS: if AVAudioPlayerNode completion callback stalls after route change,
+        // still transition back to listening cleanly instead of freezing in `.speaking`.
+        if pendingPcmBuffers > 0 {
+            let gen = generation
+            let pendingSnapshot = pendingPcmBuffers
+            let guardSeconds = min(20.0, max(3.0, Double(pendingSnapshot) * 0.65))
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(guardSeconds * 1_000_000_000))
+                guard let self, self.generation == gen, self.inputFinished, self.pendingPcmBuffers > 0 else { return }
+                NSLog("[WatchStreamingSpeaker] PCM completion guard fired (%d buffers stuck) -> finishing turn", self.pendingPcmBuffers)
+                self.pendingPcmBuffers = 0
+                self.onAudioLevel?(0)
+                if !self.isDraining && self.queue.isEmpty && self.activePlayer == nil {
+                    self.onAllFinished?(self.hasSpokenAny)
+                }
+            }
         }
     }
 

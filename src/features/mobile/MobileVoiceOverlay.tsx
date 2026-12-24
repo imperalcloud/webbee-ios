@@ -617,10 +617,35 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       const resume = () => {
         resumeTimerRef.current = null;
         if (!openRef.current || modeRef.current !== 'live' || processingRef.current) return;
+        const myEpoch = turnEpochRef.current;
+
+        // If the WS dropped during TTS playback, reconnect cleanly instead of freezing in 'listening'.
+        if (!wsClientRef.current?.isConnected) {
+          void startListeningRef.current();
+          return;
+        }
+
         const duplex = fullDuplexMicRef.current;
         if (duplex && duplex.isRunning) {
-          duplex.enterCaptureMode(false);
-          setPhase('listening');
+          void duplex.resumeAudioIfSuspended().then((alive) => {
+            if (
+              !openRef.current ||
+              modeRef.current !== 'live' ||
+              processingRef.current ||
+              turnEpochRef.current !== myEpoch
+            ) {
+              return;
+            }
+            if (alive) {
+              duplex.enterCaptureMode(false);
+              setPhase('listening');
+            } else {
+              // iOS AVAudioSession interrupted/muted WKWebView mic during TTS — re-acquire stream cleanly
+              fullDuplexMicRef.current?.stop();
+              fullDuplexMicRef.current = null;
+              void startListeningRef.current();
+            }
+          });
         } else {
           void startListeningRef.current();
         }
@@ -973,26 +998,9 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               const sr = frame.sampleRate || 24_000;
               const expectedTurnSeq = frame.turnSeq;
 
-              wsAudioQueueRef.current = wsAudioQueueRef.current.then(async () => {
-                if (
-                  !openRef.current ||
-                  wsClientRef.current !== client ||
-                  (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
-                ) {
-                  return;
-                }
-                mobileAudioPlayer.setPlaybackRate(speedRef.current);
-                if (codec.includes('pcm')) {
-                  await mobileAudioPlayer.playPcm16Chunk(payloadCopy, sr);
-                } else {
-                  let bin = '';
-                  const chunk = 0x8000;
-                  for (let i = 0; i < payloadCopy.length; i += chunk) {
-                    bin += String.fromCharCode(...payloadCopy.subarray(i, i + chunk));
-                  }
-                  const b64 = btoa(bin);
-                  const decoded =
-                    speedRef.current === 1 ? await mobileAudioPlayer.decodeBase64(b64) : null;
+              wsAudioQueueRef.current = wsAudioQueueRef.current
+                .catch(() => {})
+                .then(async () => {
                   if (
                     !openRef.current ||
                     wsClientRef.current !== client ||
@@ -1000,13 +1008,33 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
                   ) {
                     return;
                   }
-                  await mobileAudioPlayer.playChunk({
-                    base64: b64,
-                    contentType: 'audio/mpeg',
-                    decoded,
-                  });
-                }
-              });
+                  mobileAudioPlayer.setPlaybackRate(speedRef.current);
+                  if (codec.includes('pcm')) {
+                    await mobileAudioPlayer.playPcm16Chunk(payloadCopy, sr);
+                  } else {
+                    let bin = '';
+                    const chunk = 0x8000;
+                    for (let i = 0; i < payloadCopy.length; i += chunk) {
+                      bin += String.fromCharCode(...payloadCopy.subarray(i, i + chunk));
+                    }
+                    const b64 = btoa(bin);
+                    const decoded =
+                      speedRef.current === 1 ? await mobileAudioPlayer.decodeBase64(b64) : null;
+                    if (
+                      !openRef.current ||
+                      wsClientRef.current !== client ||
+                      (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
+                    ) {
+                      return;
+                    }
+                    await mobileAudioPlayer.playChunk({
+                      base64: b64,
+                      contentType: 'audio/mpeg',
+                      decoded,
+                    });
+                  }
+                })
+                .catch(() => {});
             },
             onTurnDone: (evt) => {
               if (!openRef.current || wsClientRef.current !== client) return;
@@ -1019,38 +1047,42 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
                 lastSpokenReplyRef.current = evt.finalText;
               }
               const expectedTurnSeq = evt.turnSeq;
+              const finishTurnAndResume = () => {
+                wsAudioQueueRef.current = Promise.resolve();
+                if (
+                  !openRef.current ||
+                  wsClientRef.current !== client ||
+                  (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
+                ) {
+                  return;
+                }
+                wsTurnTtsStartedRef.current = false;
+                processingRef.current = false;
+                isMarathonWorkingRef.current = false;
+                setIsMarathonWorking(false);
+                isSteeringVoiceRef.current = false;
+                setIsSteeringVoice(false);
+                setQueuedSteerText('');
+                if (evt.cancelled) {
+                  return;
+                }
+                lastSpokenEndedAtRef.current = Date.now();
+                if (evt.error) {
+                  setErrorMsg(evt.error);
+                  setPhase('error');
+                  return;
+                }
+                if (modeRef.current === 'live') {
+                  resumeLiveCapture(POST_SPEAK_CAPTURE_COOLDOWN_MS);
+                } else {
+                  setPhase('idle');
+                }
+              };
               void wsAudioQueueRef.current
+                .catch(() => {})
                 .then(() => mobileAudioPlayer.waitForScheduledIdle())
-                .then(() => {
-                  if (
-                    !openRef.current ||
-                    wsClientRef.current !== client ||
-                    (expectedTurnSeq && wsTurnSeqRef.current !== expectedTurnSeq)
-                  ) {
-                    return;
-                  }
-                  wsTurnTtsStartedRef.current = false;
-                  processingRef.current = false;
-                  isMarathonWorkingRef.current = false;
-                  setIsMarathonWorking(false);
-                  isSteeringVoiceRef.current = false;
-                  setIsSteeringVoice(false);
-                  setQueuedSteerText('');
-                  if (evt.cancelled) {
-                    return;
-                  }
-                  lastSpokenEndedAtRef.current = Date.now();
-                  if (evt.error) {
-                    setErrorMsg(evt.error);
-                    setPhase('error');
-                    return;
-                  }
-                  if (modeRef.current === 'live') {
-                    resumeLiveCapture(POST_SPEAK_CAPTURE_COOLDOWN_MS);
-                  } else {
-                    setPhase('idle');
-                  }
-                });
+                .catch(() => {})
+                .finally(finishTurnAndResume);
             },
             onError: (_code, message) => {
               if (!openRef.current || wsClientRef.current !== client) return;

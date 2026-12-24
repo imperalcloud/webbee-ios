@@ -49,6 +49,7 @@ export interface MobileComposerVoiceControls {
   transcribing: boolean;
   elapsedSec: number;
   bands?: number[];
+  liveTranscript?: string;
   autoSend: boolean;
   onToggleRecord: () => void;
   onFinishAndSend: () => void;
@@ -362,30 +363,87 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
         )}
 
         {(voice?.recording || voice?.transcribing) && (
-          <div className="ws-composer-voice-bar flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              {voice.transcribing ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                  <span className="truncate">
-                    {voice.transcribingTitle || tx('chat.voice_transcribing')}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="status-dot status-dot-fail shrink-0" />
-                  <span className="font-mono text-xs">{formatDuration(voice.elapsedSec)}</span>
-                </>
+          <div
+            data-testid="composer-voice-bar"
+            className="ws-composer-voice-bar flex flex-col gap-1.5 px-2.5 py-2 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                {voice.transcribing ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-primary" />
+                    <span className="truncate text-body">
+                      {voice.transcribingTitle || tx('chat.voice_transcribing')}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="status-dot status-dot-fail shrink-0" />
+                    <span className="font-mono text-xs text-body shrink-0">
+                      {formatDuration(voice.elapsedSec)}
+                    </span>
+                    <div
+                      data-testid="composer-voice-equalizer"
+                      aria-hidden="true"
+                      className="ws-composer-voice-eq flex items-end h-5 flex-1"
+                    >
+                      {(voice.bands && voice.bands.length > 0
+                        ? voice.bands
+                        : [0.18, 0.34, 0.52, 0.4, 0.65, 0.48, 0.3, 0.55, 0.42, 0.28, 0.36, 0.22]
+                      ).map((level, idx) => {
+                        const pct = Math.max(18, Math.min(100, Math.round(level * 100)));
+                        return (
+                          <span
+                            key={idx}
+                            className="ws-composer-voice-eq-bar flex-1"
+                            style={{ height: `${pct}%` }}
+                          />
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+              {voice.recording && !voice.transcribing && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="composer-voice-mode-toggle"
+                    onClick={voice.onToggleAutoSend}
+                    className="ws-composer-voice-mode-btn px-2 py-1 text-2xs font-medium text-muted hover:text-body whitespace-nowrap"
+                    title={
+                      voice.autoSend
+                        ? tx('chat.voice_autosend_on') || 'Auto-send'
+                        : tx('chat.voice_autosend_off') || 'Insert text'
+                    }
+                  >
+                    {voice.autoSend ? '→ Send' : '→ Text'}
+                  </button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    data-testid="composer-voice-cancel-btn"
+                    onClick={voice.onCancelRecord}
+                  >
+                    <X className="h-3 w-3" />
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    data-testid="composer-voice-send-btn"
+                    onClick={voice.onFinishAndSend}
+                  >
+                    <SendIcon className="h-3 w-3" />
+                  </Button>
+                </div>
               )}
             </div>
-            {voice.recording && !voice.transcribing && (
-              <div className="flex items-center gap-1 shrink-0">
-                <Button size="xs" variant="ghost" onClick={voice.onCancelRecord}>
-                  <X className="h-3 w-3" />
-                </Button>
-                <Button size="xs" variant="primary" onClick={voice.onFinishAndSend}>
-                  <SendIcon className="h-3 w-3" />
-                </Button>
+            {voice.recording && voice.liveTranscript && voice.liveTranscript.trim() && (
+              <div
+                data-testid="composer-voice-live-transcript"
+                className="truncate text-2xs text-muted italic px-0.5"
+              >
+                “{voice.liveTranscript.trim()}”
               </div>
             )}
           </div>
@@ -510,6 +568,32 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
                     </Button>
                   </div>
                 </div>
+
+                {voice && (
+                  <div className="flex items-center justify-between gap-2 px-1 text-xs">
+                    <span className="text-muted">Mic</span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        size="xs"
+                        variant={!voice.autoSend ? 'primary' : 'ghost'}
+                        onClick={() => {
+                          if (voice.autoSend) voice.onToggleAutoSend();
+                        }}
+                      >
+                        Text
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant={voice.autoSend ? 'primary' : 'ghost'}
+                        onClick={() => {
+                          if (!voice.autoSend) voice.onToggleAutoSend();
+                        }}
+                      >
+                        Send
+                      </Button>
+                    </div>
+                  </div>
+                )}
 
                 {preferences.onChangeTtsMode && (
                   <div className="flex items-center justify-between gap-2 px-1 text-xs">

@@ -318,7 +318,7 @@ final class WatchLiveVoiceWS {
 
         let cleanTicket = (ticket ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var req = URLRequest(url: wsUrl)
-        req.timeoutInterval = 20
+        req.timeoutInterval = 120
         if !cleanTicket.isEmpty {
             // Canonical imperal-auth-v2 Live Voice WS auth: ticket in Sec-WebSocket-Protocol (NEVER in query string).
             let subprotocolHeader = "\(WatchConfig.voiceWsSubprotocolVersion), \(WatchConfig.voiceWsTicketSubprotocolPrefix)\(cleanTicket)"
@@ -331,8 +331,11 @@ final class WatchLiveVoiceWS {
 
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 600
         let urlSession = URLSession(configuration: cfg)
         let wsTask = urlSession.webSocketTask(with: req)
+        wsTask.maximumMessageSize = 8 * 1024 * 1024
         self.session = urlSession
         self.task = wsTask
         wsTask.resume()
@@ -488,8 +491,13 @@ final class WatchLiveVoiceWS {
         pingTask?.cancel()
         pingTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
-                guard !Task.isCancelled, let self, self.isConnected else { break }
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard !Task.isCancelled, let self, self.isConnected, let wsTask = self.task else { break }
+                wsTask.sendPing { error in
+                    if let error {
+                        NSLog("[WebbeeWatch] WS native ping warning: %@", error.localizedDescription)
+                    }
+                }
                 self.sendJson(["type": "ping"])
             }
         }
@@ -588,6 +596,39 @@ final class WatchLiveVoiceWS {
                 turnSeq: turnSeq,
                 phase: phase?.isEmpty == false ? phase : nil,
                 elapsedMs: elapsedMs
+            ))
+
+        case "tool_call", "tool_result", "step_started", "step_finished", "status", "thinking":
+            let phase = ((msg["phase"] as? String) ?? (msg["state"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let tool = ((msg["tool"] as? String) ?? (msg["tool_name"] as? String) ?? (msg["name"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let step = ((msg["step"] as? String) ?? (msg["title"] as? String) ?? (msg["label"] as? String))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = (msg["text"] as? String)
+                ?? (msg["summary"] as? String)
+                ?? (msg["message"] as? String)
+                ?? (msg["detail"] as? String)
+                ?? ""
+            let cleanText = WatchTurnTextFormatter.cleanHumanCommentary(rawText)
+            let status: String?
+            if let explicit = msg["status"] as? String, !explicit.isEmpty {
+                status = explicit
+            } else if type == "tool_result" || type == "step_finished" {
+                status = (msg["error"] == nil) ? "done" : "error"
+            } else {
+                status = nil
+            }
+            if let phase, !phase.isEmpty {
+                onPhase?(phase, turnSeq)
+            }
+            onProgress?(WatchLiveVoiceProgressEvent(
+                turnSeq: turnSeq,
+                phase: phase?.isEmpty == false ? phase : (type == "thinking" ? "thinking" : "tools"),
+                step: step?.isEmpty == false ? step : nil,
+                text: cleanText.isEmpty ? nil : cleanText,
+                tool: tool?.isEmpty == false ? tool : nil,
+                status: status
             ))
 
         case "guide", "say":
