@@ -9,19 +9,33 @@ import {
 } from 'lucide-react';
 import {
   WorkspaceComposerIsland,
+  WorkspaceVoiceEqualizer,
+  type WorkspaceComposerSettingsPreferences,
   type WorkspaceModeOption,
   type WorkspaceModelOption,
 } from '@imperal/ui-kit/workspace';
 import { Button } from '@imperal/ui-kit/controls';
 import {
+  VOICE_SPEED_OPTIONS,
   normalizeVoiceSpeed,
   type FileAttachmentStatus,
   type UnifiedSendShortcut,
   type UnifiedTtsReplyMode,
   type VoicePlaybackSpeed,
 } from '@imperal/ui-kit/work';
-import { PortalPopover } from './PortalPopover';
 import { tx } from '../lib/i18n';
+import { useI18n } from '../lib/ui-helpers';
+import { isTauriEnvironment } from '../lib/bridge';
+
+function isLoopbackComposerSettingsPreview(): boolean {
+  if (typeof window === 'undefined' || isTauriEnvironment()) return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
+    return false;
+  }
+  const params = new URLSearchParams(window.location.search);
+  return Boolean(params.get('preview') && params.get('composerSettings') === '1');
+}
 
 export type MobileComposerMode = 'default' | 'plan' | 'autopilot' | 'no_asking';
 export type MobileComposerModel = 'auto' | 'smart' | 'super' | 'ultra';
@@ -104,6 +118,7 @@ export interface MobileComposerIslandProps {
   /** Settings popover */
   preferences?: MobileComposerPreferences;
   settingsExtraSlot?: React.ReactNode;
+  defaultSettingsOpen?: boolean;
   aboveSlot?: React.ReactNode;
   /** Labels & test ids */
   sendLabel?: string;
@@ -118,11 +133,9 @@ function formatDuration(sec: number): string {
   return `${mm}:${ss < 10 ? '0' : ''}${ss}`;
 }
 
-const SPEED_OPTIONS: VoicePlaybackSpeed[] = [1, 1.2, 1.5, 2, 2.5];
-
 /**
  * Canonical Mobile Prompt Composer Island (1:1 parity with Webbee Desktop's DesktopComposerIsland
- * on top of @imperal/ui-kit/workspace WorkspaceComposerIsland).
+ * on top of @imperal/ui-kit/workspace WorkspaceComposerIsland v0.17.0).
  *
  * Keeps mode, model, Live Voice, and settings strictly on one single non-wrapping bottom row
  * on iPhone viewports so the Live Voice button never drops below the composer bar.
@@ -157,14 +170,18 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
   liveVoiceLabel,
   preferences,
   settingsExtraSlot,
+  defaultSettingsOpen = false,
   aboveSlot,
   sendLabel,
   stopLabel,
   testId = 'ws-composer-island',
 }) => {
+  const { locale } = useI18n();
+  const isRu = locale === 'ru';
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const settingsAnchorRef = useRef<HTMLElement | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(
+    () => defaultSettingsOpen || isLoopbackComposerSettingsPreview()
+  );
 
   const modes = useMemo<WorkspaceModeOption[] | undefined>(() => {
     if (!onComposerModeChange) return undefined;
@@ -272,6 +289,48 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
 
   const hasSettings = Boolean(settingsExtraSlot || preferences);
   const currentSpeed = normalizeVoiceSpeed(preferences?.ttsSpeed);
+
+  const canonicalSettingsPreferences = useMemo<WorkspaceComposerSettingsPreferences | undefined>(() => {
+    if (!preferences && !voice) return undefined;
+    return {
+      sendShortcut: preferences?.sendShortcut,
+      onChangeSendShortcut: preferences?.onChangeSendShortcut,
+      voiceAutoSend: voice?.autoSend,
+      onChangeVoiceAutoSend: voice
+        ? (nextAutoSend: boolean) => {
+            if (nextAutoSend !== voice.autoSend) voice.onToggleAutoSend();
+          }
+        : undefined,
+      ttsMode: preferences?.ttsMode,
+      onChangeTtsMode: preferences?.onChangeTtsMode
+        ? (nextMode) => {
+            const normalized: UnifiedTtsReplyMode =
+              nextMode === 'auto' ? 'when_spoken' : nextMode;
+            preferences.onChangeTtsMode?.(normalized);
+          }
+        : undefined,
+      ttsSpeed: currentSpeed,
+      onChangeTtsSpeed: preferences?.onChangeTtsSpeed
+        ? (speed) => preferences.onChangeTtsSpeed?.(normalizeVoiceSpeed(speed))
+        : undefined,
+      speedOptions: VOICE_SPEED_OPTIONS,
+      labels: {
+        title: tx('workspace.composer.settings'),
+        close: isRu ? 'Закрыть настройки' : 'Close settings',
+        sendShortcut: isRu ? 'Отправка' : 'Send shortcut',
+        enterSub: isRu ? 'Shift+↵ перенос' : 'Shift+↵ newline',
+        modEnterSub: isRu ? '↵ перенос' : '↵ newline',
+        voiceDictation: isRu ? 'Голосовой ввод' : 'Voice dictation',
+        insertToDraft: isRu ? 'В черновик' : 'Insert to draft',
+        sendImmediately: isRu ? 'Отправлять сразу' : 'Send immediately',
+        voiceReplies: isRu ? 'Голосовые ответы' : 'Voice replies',
+        ttsOff: isRu ? 'Выкл' : 'Off',
+        ttsOnVoice: isRu ? 'На голос' : 'On voice',
+        ttsAlways: isRu ? 'Всегда' : 'Always',
+        voiceSpeed: isRu ? 'Скорость голоса' : 'Voice speed',
+      },
+    };
+  }, [preferences, voice, currentSpeed, isRu]);
 
   const topSlot =
     aboveSlot ||
@@ -382,24 +441,14 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
                     <span className="font-mono text-xs text-body shrink-0">
                       {formatDuration(voice.elapsedSec)}
                     </span>
-                    <div
-                      data-testid="composer-voice-equalizer"
-                      aria-hidden="true"
-                      className="ws-composer-voice-eq flex items-end h-5 flex-1"
-                    >
-                      {(voice.bands && voice.bands.length > 0
-                        ? voice.bands
-                        : [0.18, 0.34, 0.52, 0.4, 0.65, 0.48, 0.3, 0.55, 0.42, 0.28, 0.36, 0.22]
-                      ).map((level, idx) => {
-                        const pct = Math.max(18, Math.min(100, Math.round(level * 100)));
-                        return (
-                          <span
-                            key={idx}
-                            className="ws-composer-voice-eq-bar flex-1"
-                            style={{ height: `${pct}%` }}
-                          />
-                        );
-                      })}
+                    <div className="h-6 flex-1 min-w-0">
+                      <WorkspaceVoiceEqualizer
+                        bands={voice.bands}
+                        barCount={24}
+                        mode="recording"
+                        ariaLabel={voice.recordTitle || tx('chat.voice_record')}
+                        data-testid="composer-voice-equalizer"
+                      />
                     </div>
                   </>
                 )}
@@ -498,15 +547,10 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
             : undefined
         }
         modelPrefix={tx('workspace.composer.model_prefix')}
-        onOpenSettings={
-          hasSettings
-            ? (e) => {
-                settingsAnchorRef.current = e.currentTarget;
-                setSettingsOpen((v) => !v);
-              }
-            : undefined
-        }
-        settingsOpen={settingsOpen}
+        settingsOpen={hasSettings ? settingsOpen : undefined}
+        onSettingsOpenChange={hasSettings ? setSettingsOpen : undefined}
+        settingsPreferences={hasSettings ? canonicalSettingsPreferences : undefined}
+        settingsExtraSlot={hasSettings ? settingsExtraSlot : undefined}
         rightExtras={
           onOpenLiveVoice ? (
             <button
@@ -532,109 +576,6 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
         settingsLabel={tx('workspace.composer.settings')}
         data-testid={testId}
       />
-
-      {hasSettings && (
-        <PortalPopover
-          open={settingsOpen}
-          onOpenChange={setSettingsOpen}
-          anchorRef={settingsAnchorRef}
-          side="top"
-          align="end"
-          widthClass="w-64"
-          label={tx('workspace.composer.settings')}
-          testId="ws-composer-settings-popover"
-        >
-          <div className="p-2 flex flex-col gap-2">
-            {settingsExtraSlot}
-
-            {preferences && (
-              <div className="flex flex-col gap-1.5 pt-1.5 border-t divide-hairline">
-                <div className="flex items-center justify-between gap-2 px-1 text-xs">
-                  <span className="text-muted">Enter</span>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      size="xs"
-                      variant={preferences.sendShortcut === 'enter' ? 'primary' : 'ghost'}
-                      onClick={() => preferences.onChangeSendShortcut('enter')}
-                    >
-                      Enter
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant={preferences.sendShortcut === 'mod_enter' ? 'primary' : 'ghost'}
-                      onClick={() => preferences.onChangeSendShortcut('mod_enter')}
-                    >
-                      ⌘↵
-                    </Button>
-                  </div>
-                </div>
-
-                {voice && (
-                  <div className="flex items-center justify-between gap-2 px-1 text-xs">
-                    <span className="text-muted">Mic</span>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        size="xs"
-                        variant={!voice.autoSend ? 'primary' : 'ghost'}
-                        onClick={() => {
-                          if (voice.autoSend) voice.onToggleAutoSend();
-                        }}
-                      >
-                        Text
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant={voice.autoSend ? 'primary' : 'ghost'}
-                        onClick={() => {
-                          if (!voice.autoSend) voice.onToggleAutoSend();
-                        }}
-                      >
-                        Send
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {preferences.onChangeTtsMode && (
-                  <div className="flex items-center justify-between gap-2 px-1 text-xs">
-                    <span className="text-muted">TTS</span>
-                    <div className="flex items-center gap-1">
-                      {(['off', 'auto', 'always'] as UnifiedTtsReplyMode[]).map((modeOpt) => (
-                        <Button
-                          key={modeOpt}
-                          size="xs"
-                          variant={preferences.ttsMode === modeOpt ? 'primary' : 'ghost'}
-                          onClick={() => preferences.onChangeTtsMode?.(modeOpt)}
-                        >
-                          {modeOpt}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {preferences.onChangeTtsSpeed && (
-                  <div className="flex items-center justify-between gap-2 px-1 text-xs">
-                    <span className="text-muted">Speed</span>
-                    <div className="flex items-center gap-1">
-                      {SPEED_OPTIONS.map((sp) => (
-                        <Button
-                          key={sp}
-                          size="xs"
-                          variant={currentSpeed === sp ? 'primary' : 'ghost'}
-                          onClick={() => preferences.onChangeTtsSpeed?.(sp)}
-                        >
-                          {sp}x
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </PortalPopover>
-      )}
     </div>
   );
 };

@@ -1,14 +1,17 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { AlertCircle, Copy, Eye, EyeOff, RefreshCw, ShieldCheck } from 'lucide-react';
-import { HiveAtmosphere } from '@imperal/ui-kit';
-import { ImperalLogo } from '@imperal/ui-kit/shell';
+import {
+  PortalCard,
+  PortalDots,
+  PortalEmblem,
+  PortalStage,
+} from '@imperal/ui-kit/shell';
 import { Button, IconButton, Input } from '@imperal/ui-kit/controls';
 import { api, DeviceAuthResponse, LoginApprovalChallenge } from '../../lib/api';
 import { isAuthRejectionError } from '../../lib/authBootstrap';
 import { DEFAULT_PANEL_URL } from '../../lib/imperalConfig';
 import { openExternalUrl } from '../../lib/bridge';
 import { DevicePairingCard } from '../../components/DevicePairingCard';
-import { PortalDots } from '../../components/PortalLoader';
 import { tx } from '../../lib/i18n';
 import { useI18n } from '../../lib/ui-helpers';
 import { lastAccount, rememberLastAccount } from '../../lib/lastAccount';
@@ -389,26 +392,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
   const quietLink = 'text-xs text-muted hover:text-body transition-colors cursor-pointer';
 
   return (
-    <div
+    <PortalStage
+      variant="auth"
+      density="rich"
       data-testid="login-screen"
-      data-theme="dark"
-      className="imp-portal-stage relative flex h-full w-full flex-col items-center overflow-y-auto px-4"
+      className="imp-portal-stage--mobile"
     >
-      <HiveAtmosphere density="rich" />
-      <div className="pointer-events-none fixed inset-0 z-10 imp-portal-veil" aria-hidden="true" />
-
-      <div className="relative z-20 my-auto flex w-full shrink-0 justify-center py-6">
-        <div
-          data-suppress-global-glow="true"
-          className="imp-portal-card w-full max-w-sm overflow-hidden"
-        >
-        <div className="imp-portal-card-rim" />
-
+      <PortalCard className="w-full max-w-sm">
         <div className="px-7 py-8 sm:px-8">
           <div className="mb-6 flex flex-col items-center text-center">
-            <div className="imp-portal-emblem mb-4">
-              <ImperalLogo className="relative h-14 w-14" title="Imperal Cloud" />
-            </div>
+            <PortalEmblem className="mb-4" title="Imperal Cloud" />
             <h1 className="text-base font-semibold tracking-tight text-body">
               {tx('loginScreen.welcome')}
             </h1>
@@ -665,12 +658,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
             )}
           </div>
         </div>
-        </div>
-      </div>
-
-      <p className="imp-portal-footnote relative z-20 shrink-0 mt-4 pt-2 pb-2 text-center text-2xs">
-        © Imperal, Inc.
-      </p>
-    </div>
+      </PortalCard>
+    </PortalStage>
   );
 };

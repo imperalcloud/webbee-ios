@@ -1,8 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { HiveAtmosphere, ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
-import { AppIcon } from '@imperal/ui-kit/shell';
+import { ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
+import { AppIcon, PortalLoader, PortalStage, PortalStatus } from '@imperal/ui-kit/shell';
 import { normalizeCloudByollmConfig } from '@imperal/ui-kit/work';
-import { PortalDots, PortalLoader } from './components/PortalLoader';
 import { LoginScreen } from './features/auth/LoginScreen';
 import { SettingsTab } from './features/settings/SettingsTab';
 import { ConversationsView } from './features/conversations/ConversationsView';
@@ -704,27 +703,21 @@ export function App() {
           locale={resolvedLocale}
           appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
         >
-          <div
+          <PortalStage
+            variant="splash"
+            density="rich"
             data-testid="app-loading-splash"
-            data-theme="dark"
-            className="imp-portal-stage imp-portal-stage--mobile relative flex flex-col overflow-hidden"
+            className="imp-portal-stage--mobile"
           >
-            <HiveAtmosphere density="rich" />
-            <div className="relative z-10 flex-1 flex flex-col items-center justify-center gap-5 px-4 text-center">
+            <div className="flex flex-col items-center justify-center gap-5 px-4 text-center">
               <PortalLoader />
-              <div className="imp-portal-status text-xs flex items-center gap-2.5">
-                <span>
-                  {resolvedLocale === 'ru'
-                    ? 'Подключение к Imperal Cloud OS'
-                    : 'Connecting to Imperal Cloud OS'}
-                </span>
-                <PortalDots />
-              </div>
+              <PortalStatus dots>
+                {resolvedLocale === 'ru'
+                  ? 'Подключение к Imperal Cloud OS'
+                  : 'Connecting to Imperal Cloud OS'}
+              </PortalStatus>
             </div>
-            <p className="imp-portal-footnote relative z-20 pb-3 text-center text-2xs">
-              © Imperal, Inc.
-            </p>
-          </div>
+          </PortalStage>
         </ImperalUIProvider>
       </I18nProvider>
     );

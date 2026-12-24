@@ -12,8 +12,8 @@ importers:
         specifier: github:imperalcloud/imperal-design-tokens#v0.11.1
         version: https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/cca73f8d3bf95edffbd77ccd6c6abfcc4ef3edf6
       '@imperal/ui-kit':
-        specifier: github:imperalcloud/imperal-ui-kit#v0.15.0
-        version: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/d92d9e7626a7d3f734513fdb9c963fc08418d833(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: github:imperalcloud/imperal-ui-kit#v0.17.0
+        version: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/a5ba20270db7eaf1dacec7c14c4bc0088c6f2011(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@tauri-apps/api':
         specifier: ^2.2.0
         version: 2.13.0
@@ -385,9 +385,9 @@ packages:
     resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/cca73f8d3bf95edffbd77ccd6c6abfcc4ef3edf6}
     version: 0.11.1
 
-  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/d92d9e7626a7d3f734513fdb9c963fc08418d833':
-    resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/d92d9e7626a7d3f734513fdb9c963fc08418d833}
-    version: 0.15.0
+  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/a5ba20270db7eaf1dacec7c14c4bc0088c6f2011':
+    resolution: {tarball: https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/a5ba20270db7eaf1dacec7c14c4bc0088c6f2011}
+    version: 0.17.0
     hasBin: true
     peerDependencies:
       react: '>=19'
@@ -1161,8 +1161,8 @@ packages:
   dom-helpers@5.2.1:
     resolution: {integrity: sha512-nRCa7CK3VTrM2NmGkIy4cbK7IZlgBE/PYMn55rrXefr5xXDP0LdtfPnblFDoVdcAfslJ7or6iqAUnx0CCGIWQA==}
 
-  dompurify@3.4.13:
-    resolution: {integrity: sha512-2vmYIoqjze2d+kakP8S/nS5shfsl587kzwEjcGlTdiksUVgFHnFCsLYDVj/JNqJVOQZGSYBTmuycv0PodwmnMQ==}
+  dompurify@3.5.2:
+    resolution: {integrity: sha512-RvrJuC66vrhoj+qX7KJCM8b4831WYkav0NakRZhnAT283CIBYTfl87wAkqO6r9OPKJDoaNcMexNQRIDW94azOg==}
 
   electron-to-chromium@1.5.505:
     resolution: {integrity: sha512-kxiBs+FZMQyYMRjM1JMxwC374KRfarCiFnNSlCkFPEUqFOn2oDc8l3Nq2fEEkCuZ/L67GLJiPlVJkcGQcmnCEQ==}
@@ -2288,14 +2288,14 @@ snapshots:
 
   '@imperal/design-tokens@https://codeload.github.com/imperalcloud/imperal-design-tokens/tar.gz/cca73f8d3bf95edffbd77ccd6c6abfcc4ef3edf6': {}
 
-  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/d92d9e7626a7d3f734513fdb9c963fc08418d833(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@imperal/ui-kit@https://codeload.github.com/imperalcloud/imperal-ui-kit/tar.gz/a5ba20270db7eaf1dacec7c14c4bc0088c6f2011(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@tiptap/extension-placeholder': 3.35.2(@tiptap/extensions@3.35.2(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2))
       '@tiptap/react': 3.35.2(@floating-ui/dom@1.8.0)(@tiptap/core@3.35.2(@tiptap/pm@3.35.2))(@tiptap/pm@3.35.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@tiptap/starter-kit': 3.35.2
       cytoscape: 3.35.1
       cytoscape-cose-bilkent: 4.1.0(cytoscape@3.35.1)
-      dompurify: 3.4.13
+      dompurify: 3.5.2
       isomorphic-dompurify: 2.36.0
       lucide-react: 0.468.0(react@19.3.1)
       react: 19.3.1
@@ -3012,7 +3012,7 @@ snapshots:
       '@babel/runtime': 7.29.17
       csstype: 3.2.4
 
-  dompurify@3.4.13:
+  dompurify@3.5.2:
     optionalDependencies:
       '@types/trusted-types': 2.0.7
 
@@ -3174,7 +3174,7 @@ snapshots:
 
   isomorphic-dompurify@2.36.0:
     dependencies:
-      dompurify: 3.4.13
+      dompurify: 3.5.2
       jsdom: 28.1.0
     transitivePeerDependencies:
       - '@noble/hashes'

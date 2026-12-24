@@ -1146,23 +1146,11 @@ html[data-theme='light'] .imp-login-scrim {
   background: color-mix(in srgb, var(--imp-color-surface-0) 55%, transparent);
 }
 
-/* ── Composer Voice Dictation Equalizer Bar (styleGuard compliant) ───────── */
+/* ── Composer Voice Dictation Bar (uses canonical WorkspaceVoiceEqualizer from @imperal/ui-kit v0.17.0) ── */
 .ws-composer-voice-bar {
   border-radius: var(--imp-radius-lg, 12px);
   border: 1px solid var(--imp-color-border-subtle);
   background: color-mix(in srgb, var(--imp-color-surface-card) 85%, transparent);
-}
-
-.ws-composer-voice-eq {
-  gap: 2px;
-  min-width: 64px;
-  max-width: 140px;
-}
-
-.ws-composer-voice-eq-bar {
-  border-radius: var(--imp-radius-full, 9999px);
-  background: var(--imp-color-primary);
-  transition: height 75ms ease;
 }
 
 .ws-composer-voice-mode-btn {
