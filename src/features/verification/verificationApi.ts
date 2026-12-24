@@ -1416,9 +1416,9 @@ export class VerificationApiClient {
   }
 
   /**
-   * Canonical wake / poke / reply for a live agent session (gateway aab2116 / Desktop AgentReplyBox):
+   * Canonical wake / poke / reply for a live agent session (live gateway `auth.imperal.io` / Desktop AgentReplyBox):
    * `POST /v1/agents/{session_id}/poke` with `{ reason: "user_poke", iid, text? }`.
-   * Falls back to `/v1/agent/sessions/{session_id}/inject` (when text is given) or `/wake` on 404/405.
+   * Falls back to `POST /v1/agent/sessions/{session_id}/inject` (when text is given) on 404/405.
    */
   async pokeAgentSession(sessionId: string, prompt?: string): Promise<AgentPokeResponse> {
     const id = sessionId.trim();
@@ -1444,32 +1444,11 @@ export class VerificationApiClient {
         body: JSON.stringify(payload),
       });
     } catch (err) {
-      if (err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
-        if (trimmed) {
-          try {
-            raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/inject`, {
-              method: 'POST',
-              body: JSON.stringify({ text: trimmed, steer_iid: iid }),
-            });
-          } catch (injectErr) {
-            if (
-              injectErr instanceof VerificationApiError &&
-              (injectErr.status === 404 || injectErr.status === 405)
-            ) {
-              raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/wake`, {
-                method: 'POST',
-                body: JSON.stringify({ reason: 'wake', text: trimmed, iid }),
-              });
-            } else {
-              throw injectErr;
-            }
-          }
-        } else {
-          raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/wake`, {
-            method: 'POST',
-            body: JSON.stringify({ reason: 'wake', iid }),
-          });
-        }
+      if (trimmed && err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
+        raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/inject`, {
+          method: 'POST',
+          body: JSON.stringify({ text: trimmed, steer_iid: iid }),
+        });
       } else {
         throw err;
       }

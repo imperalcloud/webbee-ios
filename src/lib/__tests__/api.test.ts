@@ -783,29 +783,35 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
         method: opts?.method,
         body: opts?.body ? JSON.parse(String(opts.body)) : undefined,
       });
-      if (String(url).endsWith('/v1/settings') && opts?.method === 'GET') {
+      if (String(url).endsWith('/v1/me/settings') && opts?.method === 'GET') {
         return new Response(
           JSON.stringify({
-            security: {
-              require_approval_on_new_login: true,
-              revoke_all_clears_api_keys: false,
-              revoke_all_clears_oauth_tokens: true,
-              revoke_all_clears_connectors: true,
-              revoke_all_clears_device_keys: false,
+            user_id: 'imp_u_test',
+            settings: {
+              security: {
+                require_approval_on_new_login: true,
+                revoke_all_clears_api_keys: false,
+                revoke_all_clears_oauth_tokens: true,
+                revoke_all_clears_connectors: true,
+                revoke_all_clears_device_keys: false,
+              },
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      if (String(url).endsWith('/v1/settings') && opts?.method === 'PATCH') {
+      if (String(url).endsWith('/v1/me/settings') && opts?.method === 'PATCH') {
         return new Response(
           JSON.stringify({
-            security: {
-              require_approval_on_new_login: false,
-              revoke_all_clears_api_keys: false,
-              revoke_all_clears_oauth_tokens: true,
-              revoke_all_clears_connectors: true,
-              revoke_all_clears_device_keys: false,
+            user_id: 'imp_u_test',
+            settings: {
+              security: {
+                require_approval_on_new_login: false,
+                revoke_all_clears_api_keys: false,
+                revoke_all_clears_oauth_tokens: true,
+                revoke_all_clears_connectors: true,
+                revoke_all_clears_device_keys: false,
+              },
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -840,7 +846,7 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
     const patched = await api.updateSecuritySettings({ require_approval_on_new_login: false });
     expect(patched.require_approval_on_new_login).toBe(false);
     expect(calls[1]).toEqual({
-      url: `${DEFAULT_GATEWAY_URL}/v1/settings`,
+      url: `${DEFAULT_GATEWAY_URL}/v1/me/settings`,
       method: 'PATCH',
       body: { security: { require_approval_on_new_login: false } },
     });

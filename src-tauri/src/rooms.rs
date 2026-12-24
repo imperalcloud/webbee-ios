@@ -1722,20 +1722,23 @@ pub async fn voice_get_reply_pref(gateway_url: Option<String>) -> Result<Value, 
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
+pub(crate) fn build_voice_reply_pref_body(reply_mode: &str) -> Value {
+    // Live gateway `_ReplyPrefReq` accepts `{ mode: "on" | "off" }`.
+    let gateway_mode = if reply_mode.trim().eq_ignore_ascii_case("off") {
+        "off"
+    } else {
+        "on"
+    };
+    json!({ "mode": gateway_mode })
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn voice_set_reply_pref(
     reply_mode: String,
-    voice: Option<String>,
+    _voice: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let mut body = json!({ "reply_mode": reply_mode });
-    if let (Some(obj), Some(v)) = (body.as_object_mut(), voice) {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            let safe_voice: String = trimmed.chars().take(40).collect();
-            obj.insert("voice".to_string(), Value::String(safe_voice));
-        }
-    }
+    let body = build_voice_reply_pref_body(&reply_mode);
     let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
         let client = http_client()?;
         let url = format!("{}/v1/voice/reply-pref", gw);
@@ -3702,5 +3705,23 @@ mod tests {
             done_content
         );
         assert!(matches!(delete_res, Ok(true)), "cleanup delete_conversation failed");
+    }
+
+    #[test]
+    fn voice_reply_pref_body_uses_canonical_gateway_mode_contract() {
+        let on_body = build_voice_reply_pref_body("always");
+        assert_eq!(on_body["mode"], json!("on"));
+        assert!(on_body.get("reply_mode").is_none(), "legacy reply_mode key must not be sent");
+        assert!(on_body.get("voice").is_none(), "PUT /v1/voice/reply-pref only accepts {{ mode }}");
+
+        let when_spoken_body = build_voice_reply_pref_body("when_spoken");
+        assert_eq!(when_spoken_body["mode"], json!("on"));
+
+        let off_body = build_voice_reply_pref_body("  OFF ");
+        assert_eq!(off_body["mode"], json!("off"));
+        assert!(off_body.get("reply_mode").is_none());
+
+        let on_explicit = build_voice_reply_pref_body("on");
+        assert_eq!(on_explicit["mode"], json!("on"));
     }
 }

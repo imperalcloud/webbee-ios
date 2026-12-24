@@ -159,7 +159,7 @@ export function SettingsTab({
     message: string;
   } | null>(null);
 
-  // Zero-Trust Security Policy (GET/PATCH /v1/settings -> security.*)
+  // Zero-Trust Security Policy (GET/PATCH /v1/me/settings -> security.*)
   const [securitySettings, setSecuritySettings] = useState<SecuritySettings>(
     DEFAULT_SECURITY_SETTINGS
   );
@@ -951,7 +951,7 @@ export function SettingsTab({
                   </div>
                 </section>
 
-                {/* Zero-Trust Security Policy (GET/PATCH /v1/settings -> security.*) */}
+                {/* Zero-Trust Security Policy (GET/PATCH /v1/me/settings -> security.*) */}
                 <section
                   data-testid="zero-trust-security-panel"
                   aria-label={locale === 'ru' ? 'Политика Zero-Trust' : 'Zero-Trust Security'}

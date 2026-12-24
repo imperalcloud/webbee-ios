@@ -576,53 +576,6 @@ class ApiClient {
     });
   }
 
-  /**
-   * Registers the native iOS/device public key (EC P-256) for Decision v1 assertions
-   * (`POST /v1/auth/sessions/device-key`). Gracefully reports `unsupported: true` pre-deploy.
-   */
-  async registerDeviceKey(payload: {
-    device_id: string;
-    public_key_b64: string;
-    algorithm?: string;
-    device_type?: string;
-    os_name?: string;
-    os_version?: string;
-    device_name?: string;
-    app_version?: string;
-  }): Promise<{ ok: boolean; status: number; unsupported?: boolean; error?: string }> {
-    const identity = getDeviceIdentitySync();
-    try {
-      await this.request('/v1/auth/sessions/device-key', {
-        method: 'POST',
-        body: JSON.stringify({
-          device_id: payload.device_id,
-          public_key_b64: payload.public_key_b64,
-          algorithm: payload.algorithm || 'ES256',
-          device_type: payload.device_type || identity.device_type,
-          os_name: payload.os_name || identity.os_name,
-          os_version: payload.os_version || identity.os_version,
-          device_name: payload.device_name || identity.device_name,
-          app_version: payload.app_version || identity.app_version,
-        }),
-      });
-      return { ok: true, status: 200 };
-    } catch (err) {
-      if (err instanceof ApiRequestError) {
-        return {
-          ok: false,
-          status: err.status,
-          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
-          error: err.detail,
-        };
-      }
-      return {
-        ok: false,
-        status: 0,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
-
   async getMe(): Promise<UserAccount> {
     const me = await this.request<{
       id?: string;
@@ -694,42 +647,6 @@ class ApiClient {
       }
       throw err;
     }
-  }
-
-  async getActiveSessions(): Promise<Array<{ id: string; slot_id: string; repo_key: string; title: string; kind?: string; status?: 'active' | 'idle' | 'stopped' | 'running' | 'completed' | 'paused'; started?: string; terminal_online?: boolean }>> {
-    const raw = await this.request<unknown>('/v1/agent/sessions/active');
-    const items: Array<Record<string, unknown>> = Array.isArray(raw)
-      ? (raw as Array<Record<string, unknown>>)
-      : raw && typeof raw === 'object' && Array.isArray((raw as { sessions?: unknown }).sessions)
-        ? ((raw as { sessions: Array<Record<string, unknown>> }).sessions)
-        : [];
-    const allowedStatuses = new Set(['active', 'idle', 'stopped', 'running', 'completed', 'paused']);
-    return items
-      .map((item) => {
-        const id = String(item.session_id ?? item.id ?? '').trim();
-        if (!id) return null;
-        const slotId = String(item.slot ?? item.slot_id ?? '').trim();
-        const kind = typeof item.kind === 'string' ? item.kind : undefined;
-        const repoKey = String(item.repo_key ?? item.workspace ?? item.project ?? kind ?? '').trim();
-        const rawTitle = String(item.title ?? item.name ?? '').trim();
-        const title = rawTitle || (slotId ? `${kind || 'session'} · ${slotId}` : id);
-        const rawStatus = typeof item.status === 'string' ? item.status.toLowerCase() : undefined;
-        const status =
-          rawStatus && allowedStatuses.has(rawStatus)
-            ? (rawStatus as 'active' | 'idle' | 'stopped' | 'running' | 'completed' | 'paused')
-            : undefined;
-        return {
-          id,
-          slot_id: slotId,
-          repo_key: repoKey,
-          title,
-          kind,
-          status,
-          started: typeof item.started === 'string' ? item.started : undefined,
-          terminal_online: typeof item.terminal_online === 'boolean' ? item.terminal_online : undefined,
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
   }
 
   async listSharedConversations(limit = 100): Promise<import('../types').ConversationSummary[]> {
@@ -1291,116 +1208,6 @@ class ApiClient {
     }
   }
 
-  async streamSessionMessage(
-    sessionId: string,
-    message: string,
-    options: {
-      signal?: AbortSignal;
-      onChunk?: (chunk: string) => void;
-      onError?: (err: Error) => void;
-      onDone?: () => void;
-    } = {}
-  ): Promise<string> {
-    const { signal, onChunk, onError, onDone } = options;
-    const url = `${this.baseUrl}/v1/agent/sessions/${encodeURIComponent(sessionId)}/message`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream, application/json',
-    };
-    applyBrowserAuthHeader(headers, this.token);
-
-    try {
-      let response = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ message, stream: true }),
-        signal,
-      });
-
-      if (response.status === 401) {
-        const fresh = await this.refreshTokenOnUnauthorized();
-        if (fresh) {
-          applyBrowserAuthHeader(headers, fresh, { overwrite: true });
-          response = await fetch(url, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ message, stream: true }),
-            signal,
-          });
-        }
-      }
-
-      if (!response.ok) {
-        throw new Error(`Session message failed with HTTP ${response.status}`);
-      }
-
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let fullText = '';
-        let buffer = '';
-
-        const abortHandler = () => {
-          reader.cancel().catch(() => {});
-        };
-        signal?.addEventListener('abort', abortHandler, { once: true });
-
-        try {
-          while (true) {
-            if (signal?.aborted) {
-              await reader.cancel().catch(() => {});
-              break;
-            }
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (trimmed.startsWith('data:')) {
-                const dataStr = trimmed.slice(5).trim();
-                if (dataStr === '[DONE]') continue;
-                try {
-                  const parsed = JSON.parse(dataStr);
-                  const delta = parsed.delta || parsed.text || parsed.content || '';
-                  if (delta) {
-                    fullText += delta;
-                    onChunk?.(delta);
-                  }
-                } catch {
-                  if (dataStr) {
-                    fullText += dataStr;
-                    onChunk?.(dataStr);
-                  }
-                }
-              }
-            }
-          }
-        } finally {
-          signal?.removeEventListener('abort', abortHandler);
-          reader.releaseLock();
-        }
-        onDone?.();
-        return fullText;
-      } else {
-        const json = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-        const reply = (json.reply || json.text || json.message || '') as string;
-        onChunk?.(reply);
-        onDone?.();
-        return reply;
-      }
-    } catch (err: unknown) {
-      if (signal?.aborted) {
-        throw err;
-      }
-      const errorObj = err instanceof Error ? err : new Error(String(err));
-      onError?.(errorObj);
-      throw errorObj;
-    }
-  }
-
   private sanitizeHttpUrl(raw: unknown): string | undefined {
     if (typeof raw !== 'string') return undefined;
     const trimmed = raw.trim();
@@ -1704,9 +1511,9 @@ class ApiClient {
     });
   }
 
-  /** Reads canonical Zero-Trust security settings (`GET /v1/settings` -> `security.*`). */
+  /** Reads canonical Zero-Trust security settings (`GET /v1/me/settings` -> `settings.security.*`). */
   async getSecuritySettings(): Promise<SecuritySettings> {
-    const raw = await this.request<Record<string, unknown>>('/v1/settings', { method: 'GET' });
+    const raw = await this.request<Record<string, unknown>>('/v1/me/settings', { method: 'GET' });
     const root = raw && typeof raw === 'object' ? raw : {};
     const nested =
       root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
@@ -1726,9 +1533,9 @@ class ApiClient {
     };
   }
 
-  /** Updates canonical Zero-Trust security settings (`PATCH /v1/settings` with `{ security: patch }`). */
+  /** Updates canonical Zero-Trust security settings (`PATCH /v1/me/settings` with `{ security: patch }`). */
   async updateSecuritySettings(patch: Partial<SecuritySettings>): Promise<SecuritySettings> {
-    const raw = await this.request<Record<string, unknown>>('/v1/settings', {
+    const raw = await this.request<Record<string, unknown>>('/v1/me/settings', {
       method: 'PATCH',
       body: JSON.stringify({ security: patch }),
     });
@@ -1818,12 +1625,12 @@ class ApiClient {
     return this.request('/v1/voice/reply-pref');
   }
 
-  async setVoiceReplyPref(replyMode: string, voice?: string): Promise<{ reply_mode: string; voice?: string }> {
-    const body: Record<string, unknown> = { reply_mode: replyMode };
-    if (voice && voice.trim()) body.voice = voice.trim();
+  async setVoiceReplyPref(replyMode: string, _voice?: string): Promise<{ reply_mode: string; voice?: string }> {
+    // Live gateway `_ReplyPrefReq` requires `{ mode: "on" | "off" }` (any other key returns 422).
+    const gatewayMode = replyMode.trim().toLowerCase() === 'off' ? 'off' : 'on';
     return this.request('/v1/voice/reply-pref', {
       method: 'PUT',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ mode: gatewayMode }),
     });
   }
 

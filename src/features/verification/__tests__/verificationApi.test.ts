@@ -476,9 +476,9 @@ describe('VerificationApiClient', () => {
       if (url.endsWith('/v1/agents/term-1/poke')) {
         return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
       }
-      if (url.endsWith('/v1/agent/sessions/term-1/wake')) {
+      if (url.endsWith('/v1/agent/sessions/term-1/inject')) {
         return new Response(
-          JSON.stringify({ ok: true, session_id: 'term-1', status: 'woken' }),
+          JSON.stringify({ ok: true, session_id: 'term-1', status: 'injected' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
@@ -499,11 +499,11 @@ describe('VerificationApiClient', () => {
     const poked = await client.pokeAgentSession('mcp-1');
     expect(poked).toMatchObject({ ok: true, session_id: 'mcp-1', attach_hint: 'ssh mac' });
 
-    const woken = await client.pokeAgentSession('term-1', 'check status');
-    expect(woken).toMatchObject({ ok: true, session_id: 'term-1', status: 'woken' });
+    const injected = await client.pokeAgentSession('term-1', 'check status');
+    expect(injected).toMatchObject({ ok: true, session_id: 'term-1', status: 'injected' });
     expect(calls).toContain('POST https://auth.imperal.io/v1/agents/mcp-1/poke');
     expect(calls).toContain('POST https://auth.imperal.io/v1/agents/term-1/poke');
-    expect(calls).toContain('POST https://auth.imperal.io/v1/agent/sessions/term-1/wake');
+    expect(calls).toContain('POST https://auth.imperal.io/v1/agent/sessions/term-1/inject');
   });
 
   it('does not leak raw key:value object dumps in device metadata when fields are empty', async () => {

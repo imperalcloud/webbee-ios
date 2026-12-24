@@ -14,9 +14,13 @@ export interface AccountVoice {
   voice?: string;
 }
 
-/** PURE. The account's voice fields, when the gateway has them. */
+/** PURE. The account's voice fields, unwrapping `{ user_id, settings }` from `GET /v1/me/settings`. */
 export function readAccountVoice(settings: Record<string, unknown> | null | undefined): AccountVoice {
-  const s = settings ?? {};
+  const root = settings ?? {};
+  const s =
+    root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
+      ? (root.settings as Record<string, unknown>)
+      : root;
   const out: AccountVoice = {};
   const mode = String(s.voice_reply_mode ?? '').toLowerCase();
   if (mode === 'off' || mode === 'always' || mode === 'when_spoken') out.reply_mode = mode;
