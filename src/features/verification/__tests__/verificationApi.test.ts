@@ -503,4 +503,37 @@ describe('VerificationApiClient', () => {
     expect(calls).toContain('POST https://auth.imperal.io/v1/agents/term-1/poke');
     expect(calls).toContain('POST https://auth.imperal.io/v1/agent/sessions/term-1/wake');
   });
+
+  it('does not leak raw key:value object dumps in device metadata when fields are empty', async () => {
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          sessions: [
+            {
+              session_id: 'panel-1',
+              title: 'Webbee',
+              surface: 'web-panel',
+              device: { id: '', name: '', kind: 'web-panel' },
+              status: 'work',
+            },
+            {
+              session_id: 'mcp-2',
+              title: 'Code Agent',
+              surface: 'mcp',
+              device: { id: '', name: '' },
+              status: 'idle',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    ) as typeof fetch;
+
+    const client = new VerificationApiClient('https://auth.imperal.io', 'jwt-token-123');
+    const live = await client.listLiveAgentSessions();
+    expect(live[0].device).toBe('web-panel');
+    expect(live[0].device).not.toContain('id:');
+    expect(live[0].device).not.toContain('kind:');
+    expect(live[1].device).toBeUndefined();
+  });
 });

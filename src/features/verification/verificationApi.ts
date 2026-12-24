@@ -508,13 +508,9 @@ function summarizeMetaField(v: unknown): string | undefined {
       asString(obj.path) ??
       asString(obj.mode) ??
       asString(obj.scope) ??
-      asString(obj.platform);
+      asString(obj.platform) ??
+      asString(obj.kind);
     if (named) return named;
-    const parts = Object.entries(obj)
-      .filter(([, val]) => typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean')
-      .slice(0, 3)
-      .map(([k, val]) => `${k}: ${String(val)}`);
-    return parts.length > 0 ? parts.join(' · ') : undefined;
   }
   return undefined;
 }

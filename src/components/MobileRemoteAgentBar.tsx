@@ -1,11 +1,10 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   Laptop,
   Loader2,
   RefreshCw,
-  Send,
   Share2,
   ShieldAlert,
   Sparkles,
@@ -13,7 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Button, IconButton } from '@imperal/ui-kit/controls';
-import type { ConfirmationGate, GateDecision } from '@imperal/ui-kit/work';
+import { agentDisplayName, type ConfirmationGate, type GateDecision } from '@imperal/ui-kit/work';
 import type { LiveAgentSession } from '../features/verification/verificationApi';
 
 export interface MobileRemoteAgentBarProps {
@@ -22,8 +21,7 @@ export interface MobileRemoteAgentBarProps {
   pendingGate?: ConfirmationGate | null;
   poking?: boolean;
   decidingGate?: boolean;
-  onSteer: (sessionId: string, prompt: string) => Promise<void> | void;
-  onWake: (sessionId: string) => Promise<void> | void;
+  onWake?: (sessionId: string) => Promise<void> | void;
   onRefresh?: () => void;
   onShareAgent?: (agent: LiveAgentSession) => void;
   onClose?: () => void;
@@ -91,7 +89,6 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   pendingGate = null,
   poking = false,
   decidingGate = false,
-  onSteer,
   onWake,
   onRefresh,
   onShareAgent,
@@ -99,10 +96,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   onDecideGate,
   onOpenSecurityCenter,
 }) => {
-  const [instruction, setInstruction] = useState('');
-  const [sending, setSending] = useState(false);
-
-  const title = agent.name || agent.title || agent.project || agent.id;
+  const title = agentDisplayName(agent);
   const machineLabel = getAgentMachineLabel(agent);
   const statusText = getAgentStateLabel(agent.state, isRu);
   const activeDetail = agent.need || agent.error || agent.summary || agent.task || '';
@@ -130,19 +124,6 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
           ? 'status-dot status-dot-work'
           : 'status-dot status-dot-ok';
 
-  const handleSteerSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = instruction.trim();
-    if (!text || sending) return;
-    setSending(true);
-    try {
-      await onSteer(agent.id, text);
-      setInstruction('');
-    } finally {
-      setSending(false);
-    }
-  };
-
   return (
     <section
       data-testid="mobile-remote-agent-bar"
@@ -167,6 +148,22 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
+          {onWake && agent.can_poke && (
+            <IconButton
+              size="sm"
+              label={isRu ? 'Разбудить агента' : 'Wake agent'}
+              data-testid="remote-agent-wake-btn"
+              disabled={poking}
+              onClick={() => void onWake(agent.id)}
+              icon={
+                poking ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Zap className="h-3.5 w-3.5" />
+                )
+              }
+            />
+          )}
           {onRefresh && (
             <IconButton
               size="sm"
@@ -278,55 +275,6 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
           </div>
         </div>
       )}
-
-      <form onSubmit={(e) => void handleSteerSubmit(e)} className="mt-2 flex items-center gap-1.5">
-        <input
-          type="text"
-          value={instruction}
-          onChange={(e) => setInstruction(e.target.value)}
-          placeholder={
-            isRu ? 'Направить агента на этой машине…' : 'Send instruction to this agent…'
-          }
-          data-testid="remote-agent-steer-input"
-          className="imp-remote-agent-input h-9 min-w-0 flex-1 px-3 text-xs text-body placeholder:text-muted"
-        />
-        {instruction.trim() ? (
-          <Button
-            type="submit"
-            size="sm"
-            variant="primary"
-            disabled={sending}
-            data-testid="remote-agent-steer-send"
-            leading={
-              sending ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Send className="h-3.5 w-3.5" />
-              )
-            }
-          >
-            {isRu ? 'Указать' : 'Steer'}
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            disabled={poking}
-            data-testid="remote-agent-wake-btn"
-            onClick={() => void onWake(agent.id)}
-            leading={
-              poking ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Zap className="h-3.5 w-3.5" />
-              )
-            }
-          >
-            {isRu ? 'Разбудить' : 'Wake'}
-          </Button>
-        )}
-      </form>
     </section>
   );
 };

@@ -44,6 +44,8 @@ import {
 import {
   DEFAULT_VOICE_SPEED,
   HiveHome,
+  agentDisplayName,
+  isPersonChat,
   normalizeVoiceSpeed,
   type FileAttachmentStatus,
   type Resident,
@@ -58,7 +60,6 @@ import {
   revokeAttachmentPreviewUrl,
   uploadFile,
 } from '../../lib/files';
-import { mobileBellSource } from '../../lib/bellSource';
 import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
 import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel } from '../../components/MobileComposerIsland';
 import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar';
@@ -468,6 +469,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const skipNextLoadForConvIdRef = useRef<string | null>(null);
+  const didInitialAutoSelectRef = useRef(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
   const [shareAccessTarget, setShareAccessTarget] = useState<MobileShareAccessTarget | null>(null);
@@ -676,11 +679,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         .catch(() => {});
       setSelectedConv((prev) => {
         if (selectId) {
+          didInitialAutoSelectRef.current = true;
           return sorted.find((c) => c.id === selectId) || prev;
         }
         if (prev) {
-          return sorted.find((c) => c.id === prev.id) || sorted[0] || null;
+          if (prev.room_id === 'agent' && prev.surface === 'agent') {
+            return prev;
+          }
+          return sorted.find((c) => c.id === prev.id) || prev;
         }
+        if (didInitialAutoSelectRef.current || initialEmptyChat) {
+          return null;
+        }
+        didInitialAutoSelectRef.current = true;
         const preferredKind = clientSurface === 'ios' ? 'ios' : clientSurface === 'android-phone' ? 'mobile' : 'desktop';
         return sorted.find((c) => classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).kind === preferredKind) || sorted[0] || null;
       });
@@ -689,7 +700,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     } finally {
       setLoadingList(false);
     }
-  }, [isRu]);
+  }, [clientSurface, initialEmptyChat, isRu, updateProjectsState]);
 
   const loadMessages = useCallback(async (convId: string) => {
     setLoadingMessages(true);
@@ -701,8 +712,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       });
       setMessages(Array.isArray(list) ? list : []);
     } catch (err) {
-      setMessages([]);
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/\b404\b|not\s*found/i.test(msg)) {
+        setMessages([]);
+        setError(null);
+      } else {
+        setMessages([]);
+        setError(msg);
+      }
     } finally {
       setLoadingMessages(false);
     }
@@ -760,14 +777,26 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     pendingInitialScrollRef.current = true;
     setShowScrollToBottom(false);
     if (selectedConv?.id) {
-      loadMessages(selectedConv.id);
+      if (skipNextLoadForConvIdRef.current === selectedConv.id) {
+        skipNextLoadForConvIdRef.current = null;
+        return;
+      }
+      if (selectedConv.room_id === 'agent' && selectedConv.surface === 'agent') {
+        setMessages([]);
+        setError(null);
+        return;
+      }
+      void loadMessages(selectedConv.id);
     } else {
       setMessages([]);
+      setError(null);
     }
-  }, [selectedConv?.id, loadMessages]);
+  }, [selectedConv?.id, selectedConv?.room_id, selectedConv?.surface, loadMessages]);
 
   useEffect(() => {
     if (newChatSignal > 0) {
+      didInitialAutoSelectRef.current = true;
+      setSelectedAgentId(null);
       setSelectedConv(null);
       setMessages([]);
       setStreamingText('');
@@ -888,7 +917,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [loadConversations]);
 
   const handleCreateNewChat = useCallback(
-    async (initialTitle?: string, projectIdOverride?: string | null): Promise<ConversationSummary | null> => {
+    async (
+      initialTitle?: string,
+      projectIdOverride?: string | null,
+      skipInitialMessagesLoad = false
+    ): Promise<ConversationSummary | null> => {
       const brandTitle = isMobileSurface ? 'Webbee Mobile' : 'Webbee Desktop';
       const title = (initialTitle || '').trim() || `${brandTitle} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
       const activeProjectId =
@@ -900,6 +933,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         });
         if (activeProjectId && created.id) {
           updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
+        }
+        if (skipInitialMessagesLoad && created.id) {
+          skipNextLoadForConvIdRef.current = created.id;
         }
         await loadConversations(created.id);
         setSelectedConv(created);
@@ -919,6 +955,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       if (!created.id) throw new Error('Server did not return conversation id');
       if (activeProjectId) {
         updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
+      }
+      if (skipInitialMessagesLoad) {
+        skipNextLoadForConvIdRef.current = created.id;
       }
       await loadConversations(created.id);
       setSelectedConv(created);
@@ -1306,7 +1345,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       try {
         let conv = selectedConv;
         if (!conv) {
-          conv = await handleCreateNewChat(text.slice(0, 48) || fallbackAttachNames.slice(0, 48) || (isMobileSurface ? 'Webbee Mobile Chat' : 'Webbee Desktop Chat'));
+          conv = await handleCreateNewChat(
+            text.slice(0, 48) || fallbackAttachNames.slice(0, 48) || (isMobileSurface ? 'Webbee Mobile Chat' : 'Webbee Desktop Chat'),
+            undefined,
+            true
+          );
         }
         if (!conv?.id) {
           throw new Error('Could not resolve active conversation');
@@ -2578,19 +2621,21 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     [conversations, loadConversations]
   );
 
+  const realLiveAgents = useMemo<LiveAgentSession[]>(
+    () => liveAgents.filter((a) => !isPersonChat(a) || Boolean(a.tandem) || Boolean(a.access)),
+    [liveAgents]
+  );
+
   const observedAgent = useMemo<LiveAgentSession | null>(() => {
     if (selectedAgentId) {
-      const explicit = liveAgents.find((a) => a.id === selectedAgentId);
+      const explicit = realLiveAgents.find((a) => a.id === selectedAgentId);
       if (explicit) return explicit;
     }
-    if (selectedConv?.id) {
-      const matched = liveAgents.find(
-        (a) => a.conversation_id === selectedConv.id || a.id === selectedConv.id
-      );
-      if (matched) return matched;
+    if (selectedConv?.id && selectedConv.room_id === 'agent' && selectedConv.surface === 'agent') {
+      return realLiveAgents.find((a) => a.id === selectedConv.id) ?? null;
     }
     return null;
-  }, [selectedAgentId, selectedConv?.id, liveAgents]);
+  }, [selectedAgentId, selectedConv?.id, selectedConv?.room_id, selectedConv?.surface, realLiveAgents]);
 
   const observedAgentGate = useMemo(() => {
     if (!observedAgent || !pendingConfirmations.length) return null;
@@ -2607,32 +2652,32 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   const hiveResidents = useMemo<Resident[]>(
     () =>
-      liveAgents.map((agent) => ({
-        id: agent.id,
-        name: agent.name || agent.title || agent.project || agent.id,
-        fullName: agent.title || agent.name || agent.id,
-        kind: 'agent',
-        state:
-          agent.state === 'fail'
-            ? 'fail'
-            : agent.state === 'wait'
-              ? 'wait'
-              : agent.state === 'work'
-                ? 'work'
-                : 'idle',
-        line: agent.need || agent.summary || agent.task || agent.device || undefined,
-        sessionId: agent.id,
-        where:
-          agent.category === 'mcp'
-            ? 'mcp'
-            : agent.category === 'desktop' || agent.category === 'terminal'
-              ? 'local'
-              : 'cloud',
-        onOpen: () => {
-          handleSelectSidebarAgent(agent);
-        },
-      })),
-    [liveAgents, handleSelectSidebarAgent]
+      realLiveAgents
+        .filter((agent) => agent.state === 'work' || agent.state === 'wait' || agent.state === 'fail')
+        .map((agent) => ({
+          id: agent.id,
+          name: agentDisplayName(agent),
+          fullName: agent.title || agent.name || agentDisplayName(agent),
+          kind: 'agent',
+          state:
+            agent.state === 'fail'
+              ? 'fail'
+              : agent.state === 'wait'
+                ? 'wait'
+                : 'work',
+          line: agent.need || agent.summary || agent.task || agent.device || undefined,
+          sessionId: agent.id,
+          where:
+            agent.category === 'mcp'
+              ? 'mcp'
+              : agent.category === 'desktop' || agent.category === 'terminal'
+                ? 'local'
+                : 'cloud',
+          onOpen: () => {
+            handleSelectSidebarAgent(agent);
+          },
+        })),
+    [realLiveAgents, handleSelectSidebarAgent]
   );
 
   return (
@@ -2677,7 +2722,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         projects={projectsState.projects}
         convProjectMap={projectsState.convProjectMap}
         pinnedIds={projectsState.pinnedIds}
-        liveAgents={liveAgents}
+        liveAgents={realLiveAgents}
         selectedAgentId={observedAgent?.id ?? null}
         pokingAgentId={pokingAgentId}
         focusAgentId={focusAgentId}
@@ -2829,9 +2874,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             data-testid="hub-message-feed"
             className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 pt-4 pb-6"
           >
-            <div ref={feedContentRef} className="mx-auto max-w-3xl flex flex-col gap-1.5">
+            <div ref={feedContentRef} className="mx-auto max-w-3xl min-h-full flex flex-col gap-1.5">
             {messages.length === 0 && !sending && !loadingMessages ? (
-              <div data-testid="hub-chat-welcome" className="w-full py-2 sm:py-6">
+              <div data-testid="hub-chat-welcome" className="w-full flex-1 flex flex-col justify-center py-4 sm:py-8">
                 <HiveHome
                   canReleaseHere={canReleaseOnThisDevice()}
                   userName={userName}
@@ -2840,12 +2885,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                   gates={pendingConfirmations}
                   busyGateId={pendingGateId}
                   onDecide={onDecideConfirmation}
-                  feed={mobileBellSource}
-                  onOpenTarget={(target) => {
-                    if (target.url) {
-                      void openExternalUrl(target.url);
-                    }
-                  }}
                 />
               </div>
             ) : (
@@ -3211,7 +3250,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         )}
         </div>
 
-        {/* Remote Agent Inspector & Steering Bar when viewing an agent on another machine */}
+        {/* Compact Remote Agent Status Banner (only when explicitly inspecting an agent — never duplicates the prompt input) */}
         {observedAgent && (
           <MobileRemoteAgentBar
             agent={observedAgent}
@@ -3219,14 +3258,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             pendingGate={observedAgentGate}
             poking={pokingAgentId === observedAgent.id}
             decidingGate={Boolean(observedAgentGate && pendingGateId === observedAgentGate.confirmation_id)}
-            onSteer={(sessionId, prompt) => handlePokeSidebarAgent(sessionId, prompt)}
             onWake={(sessionId) => handlePokeSidebarAgent(sessionId)}
             onRefresh={_onRefreshLiveAgents}
             onShareAgent={(ag) =>
               setShareAccessTarget({
                 resourceType: 'agent',
                 resourceId: ag.id,
-                title: ag.name || ag.title || ag.project || ag.id,
+                title: agentDisplayName(ag),
               })
             }
             onClose={() => setSelectedAgentId(null)}
@@ -3249,10 +3287,41 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         <MobileComposerIsland
           value={draftText}
           onChange={setDraftText}
-          onSubmit={() => void submitDraft()}
+          onSubmit={() => {
+            if (observedAgent && !observedAgent.conversation_id) {
+              const trimmed = draftText.trim();
+              if (!trimmed) return;
+              setDraftText('');
+              if (composerTextareaRef.current) {
+                composerTextareaRef.current.value = '';
+                composerTextareaRef.current.style.height = 'auto';
+              }
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `local_steer_${Date.now()}`,
+                  role: 'user',
+                  content: trimmed,
+                  created_at: new Date().toISOString(),
+                  surface: clientSurface,
+                },
+              ]);
+              void handlePokeSidebarAgent(observedAgent.id, trimmed);
+              return;
+            }
+            void submitDraft();
+          }}
           onStop={() => void handleStopTurn()}
           running={sending}
-          placeholder={isRu ? 'Спроси о чём угодно...' : 'Ask anything...'}
+          placeholder={
+            observedAgent && !observedAgent.conversation_id
+              ? isRu
+                ? `Направить ${agentDisplayName(observedAgent)}…`
+                : `Send instruction to ${agentDisplayName(observedAgent)}…`
+              : isRu
+                ? 'Спроси о чём угодно...'
+                : 'Ask anything...'
+          }
           textareaRef={composerTextareaRef}
           composerMode={composerMode}
           onComposerModeChange={setComposerMode}

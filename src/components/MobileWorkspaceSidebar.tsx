@@ -24,6 +24,7 @@ import {
   type WorkspaceSectionId,
 } from '@imperal/ui-kit/workspace';
 import { Button } from '@imperal/ui-kit/controls';
+import { agentDisplayName as canonicalAgentDisplayName } from '@imperal/ui-kit/work';
 import { PortalPopover } from './PortalPopover';
 import { tx } from '../lib/i18n';
 import type { ChatProject, ConversationSummary } from '../types';
@@ -74,7 +75,7 @@ function agentStatus(agent: LiveAgentSession): WorkspaceItemStatus {
 }
 
 function agentDisplayName(agent: LiveAgentSession): string {
-  return agent.name || agent.title || agent.project || agent.id;
+  return canonicalAgentDisplayName(agent);
 }
 
 /**
