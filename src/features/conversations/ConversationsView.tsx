@@ -4,64 +4,29 @@ import {
   DBadge,
   type UIAction,
 } from '@imperal/ui-kit';
-import { Button, CountBadge, IconButton, Input } from '@imperal/ui-kit/controls';
 import {
-  CloudSyncBadge,
-  ProjectRow,
-  SidebarSectionHeader,
-  SidebarTop,
-  sidebarEmptyClass,
-  sidebarIconButtonClass,
-  sidebarRowClass,
-  sidebarSectionClass,
-  useSectionOpen,
-} from '@imperal/ui-kit/shell';
-import {
-  RefreshCw,
-  Search,
-  MessageSquare,
-  Terminal,
-  Globe,
   Send as SendIcon,
-  FolderGit2,
   Volume2,
   VolumeX,
-  Trash2,
-  Pencil,
   Check,
   X,
   Sparkles,
-  Wrench,
   Coins,
   PanelLeftOpen,
   AlertCircle,
   Paperclip,
-  Hash,
+  Copy,
+  ArrowDown,
+  Share2,
   Zap,
   ChevronRight,
-  Radio,
-  Copy,
-  Bot,
-  Smartphone,
-  Clock,
-  ArrowDown,
-  Pin,
-  FolderPlus,
-  Folder,
-  FolderInput,
-  Share2,
-  Plus,
-  ListFilter,
+  Wrench,
 } from 'lucide-react';
 import { invokeCommand, listenEvent, isTauriEnvironment, openExternalUrl } from '../../lib/bridge';
 import { api } from '../../lib/api';
 import { notifyWebbeeAttention, unlockWebbeeNotificationAudio } from '../../lib/notifications';
 import { useI18n, formatIsoShort, isPreviewRuntime, UiMarkdown } from '../../lib/ui-helpers';
-import {
-  buildChannelGroups,
-  classifyConversationChannel,
-  formatSurfaceLabel,
-} from '../../lib/channelGroups';
+import { classifyConversationChannel } from '../../lib/channelGroups';
 
 function getChannelLabel(
   conv: Partial<ConversationSummary> & Record<string, unknown>,
@@ -78,10 +43,10 @@ import {
 } from '../mobile/mobileVoice';
 import {
   DEFAULT_VOICE_SPEED,
-  EmptyActions,
-  UnifiedPromptComposer,
+  HiveHome,
   normalizeVoiceSpeed,
   type FileAttachmentStatus,
+  type Resident,
   type UnifiedSendShortcut,
   type UnifiedTtsReplyMode,
   type VoicePlaybackSpeed,
@@ -93,6 +58,10 @@ import {
   revokeAttachmentPreviewUrl,
   uploadFile,
 } from '../../lib/files';
+import { mobileBellSource } from '../../lib/bellSource';
+import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
+import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel } from '../../components/MobileComposerIsland';
+import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar';
 import { NewProjectDialog } from '../../components/NewProjectDialog';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
@@ -124,7 +93,7 @@ import {
 } from './chatProjectsStore';
 import { formatConversationForShare, shareTextContent, type ShareResult } from '../../lib/shareChat';
 import { ShareChatSheet } from './ShareChatSheet';
-import type { LiveAgentCategory, LiveAgentSession } from '../verification/verificationApi';
+import type { LiveAgentSession } from '../verification/verificationApi';
 import type {
   ChatAttachmentRef,
   ChatFileUploadResult,
@@ -140,6 +109,7 @@ import type {
 } from '../../types';
 
 export interface ConversationsViewProps {
+  userName?: string;
   userBalance?: number;
   settings?: DesktopSettings;
   resolvedTheme?: 'dark' | 'light';
@@ -173,6 +143,13 @@ export interface ConversationsViewProps {
   ) => Promise<{ ok: boolean; status?: string; attachHint?: string; error?: string }>;
   /** Opens Security Center when tapping an agent waiting on user confirmation. */
   onOpenSecurityCenter?: () => void;
+  /** Pending confirmation gates shown in canonical HiveHome. */
+  pendingConfirmations?: React.ComponentProps<typeof HiveHome>['gates'];
+  pendingGateId?: string | null;
+  onDecideConfirmation?: React.ComponentProps<typeof HiveHome>['onDecide'];
+  /** Preview overrides for loopback visual verification. */
+  initialSidebarOpen?: boolean;
+  initialEmptyChat?: boolean;
   /** Deep-link target from OS/push notification tap to select a specific conversation. */
   openConversationTarget?: { conversationId: string; seq: number } | null;
   /** Deep-link target agent id to highlight and expand in the left sidebar. */
@@ -338,20 +315,6 @@ const WebbeeAvatar: React.FC<{ size?: 'sm' | 'lg'; pulsing?: boolean }> = ({
   );
 };
 
-const SURFACE_ICON: Record<string, React.ReactNode> = {
-  agents: <Bot className="h-3.5 w-3.5 text-primary shrink-0" />,
-  terminal: <Terminal className="h-3.5 w-3.5 text-primary shrink-0" />,
-  panel: <Globe className="h-3.5 w-3.5 text-primary shrink-0" />,
-  telegram: <SendIcon className="h-3.5 w-3.5 text-primary shrink-0" />,
-  desktop: <FolderGit2 className="h-3.5 w-3.5 text-primary shrink-0" />,
-  ios: <Smartphone className="h-3.5 w-3.5 text-primary shrink-0" />,
-  android: <Smartphone className="h-3.5 w-3.5 text-primary shrink-0" />,
-  mobile: <Smartphone className="h-3.5 w-3.5 text-primary shrink-0" />,
-  automation: <Clock className="h-3.5 w-3.5 text-primary shrink-0" />,
-  room: <Hash className="h-3.5 w-3.5 text-primary shrink-0" />,
-  general: <MessageSquare className="h-3.5 w-3.5 text-muted shrink-0" />,
-};
-
 function buildPreviewConversations(isRu: boolean): ConversationSummary[] {
   const now = Date.now();
   return [
@@ -428,6 +391,7 @@ function blobToBase64(blob: Blob): Promise<string> {
 }
 
 export const ConversationsView: React.FC<ConversationsViewProps> = ({
+  userName = '',
   userBalance,
   settings: propSettings,
   resolvedTheme: _propResolvedTheme,
@@ -436,7 +400,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   onUpdateSettings: _propOnUpdateSettings,
   onStatusChange,
   onActiveSessionChange,
-  onNavigate,
+  onNavigate: _onNavigate,
   newChatSignal = 0,
   enableLocalCoding: _enableLocalCoding = false,
   onOpenLiveVoice,
@@ -445,14 +409,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   shareChatSignal = 0,
   onActiveTitleChange,
   liveAgents = [],
-  liveAgentsRefreshing = false,
+  liveAgentsRefreshing: _liveAgentsRefreshing = false,
   pokingAgentId = null,
-  onRefreshLiveAgents,
+  onRefreshLiveAgents: _onRefreshLiveAgents,
   onPokeAgent,
   onOpenSecurityCenter,
+  pendingConfirmations = [],
+  pendingGateId = null,
+  onDecideConfirmation,
+  initialSidebarOpen = false,
+  initialEmptyChat = false,
   openConversationTarget = null,
   focusAgentId = null,
-  onClearFocusAgent,
+  onClearFocusAgent: _onClearFocusAgent,
 }) => {
   const { t, locale } = useI18n();
   const isRu = locale === 'ru';
@@ -467,15 +436,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     language: propSettings?.language ?? (isRu ? 'ru' : 'en'),
   };
 
-  const [rooms, setRooms] = useState<RoomGroup[]>([]);
-  const [selectedRoomId, setSelectedRoomId] = useState<string>('all');
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedConv, setSelectedConv] = useState<ConversationSummary | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
-  const [search, setSearch] = useState('');
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(initialSidebarOpen);
+  const [composerMode, setComposerMode] = useState<MobileComposerMode>('default');
+  const [composerModel, setComposerModel] = useState<MobileComposerModel>('auto');
 
-  const [loadingList, setLoadingList] = useState(true);
+  const [_loadingList, setLoadingList] = useState(true);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -494,22 +462,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [lastTurnChips, setLastTurnChips] = useState<NextStepChip[]>([]);
   const [turnCreditsUsed, setTurnCreditsUsed] = useState<number | null>(null);
 
-  // Rename / edit / delete state
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editTitle, setEditTitle] = useState('');
-  const [deletingConvId, setDeletingConvId] = useState<string | null>(null);
-
   // Cloud-first Chat Projects (Desktop 1:1 tree), Pinning & Share state
   const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
-  const [projectsOpen, toggleProjects] = useSectionOpen('mobile_chat_projects');
-  const [chatsOpen, toggleChats] = useSectionOpen('mobile_chat_threads');
-  const [channelFilterOpen, setChannelFilterOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
-  const [movingConvId, setMovingConvId] = useState<string | null>(null);
-  const [draggingConvId, setDraggingConvId] = useState<string | null>(null);
-  const [dragTargetProjectId, setDragTargetProjectId] = useState<string | null>(null);
   const [shareToast, setShareToast] = useState<string | null>(null);
   const [shareSheetState, setShareSheetState] = useState<{
     open: boolean;
@@ -626,9 +582,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [telegramBusy, setTelegramBusy] = useState(false);
   const [telegramError, setTelegramError] = useState<string | null>(null);
   const [telegramCopied, setTelegramCopied] = useState(false);
-  const [agentsOpen, toggleAgents] = useSectionOpen('mobile_sidebar_live_agents');
-  const [expandedAgentId, setExpandedAgentId] = useState<string | null>(null);
-  const [pokeFeedback, setPokeFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [activityExpanded, setActivityExpanded] = useState(false);
 
@@ -678,9 +631,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const loadConversations = useCallback(async (selectId?: string) => {
     if (isPreviewRuntime()) {
       const previewList = buildPreviewConversations(isRu);
-      setRooms([]);
       setConversations(previewList);
-      setSelectedConv((prev) => prev || previewList[0] || null);
+      setSelectedConv((prev) => {
+        if (initialEmptyChat && !selectId) return null;
+        return prev || previewList[0] || null;
+      });
       setError(null);
       setLoadingList(false);
       return;
@@ -689,8 +644,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     setError(null);
     try {
       const raw = await invokeCommand<RoomGroup[] | RoomsSnapshot>('list_rooms_and_conversations');
-      const roomList = Array.isArray(raw) ? raw : raw?.rooms || [];
-      setRooms(roomList);
       const list = Array.isArray(raw)
         ? raw.flatMap((r) => r.conversations || [])
         : raw?.conversations || [];
@@ -775,15 +728,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   }, [openConversationTarget, conversations, loadConversations]);
 
-  // Deep-link from OS/push notification tap -> open left sidebar & expand target agent
+  // Deep-link from OS/push notification tap -> open left sidebar for target agent
   useEffect(() => {
     if (!focusAgentId) return;
-    setExpandedAgentId(focusAgentId);
     setDrawerOpen(true);
-    if (!agentsOpen) {
-      toggleAgents();
-    }
-  }, [focusAgentId, agentsOpen, toggleAgents]);
+  }, [focusAgentId]);
 
   useEffect(() => {
     if (!recording) {
@@ -969,12 +918,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     [clientSurface, isMobileSurface, loadConversations, selectedProjectId, updateProjectsState]
   );
 
-  const handleRenameConversation = async (convId: string) => {
-    const nextTitle = editTitle.trim();
-    if (!nextTitle) {
-      setEditingId(null);
-      return;
-    }
+  const handleRenameConversation = async (convId: string, nextTitleInput: string) => {
+    const nextTitle = nextTitleInput.trim();
+    if (!nextTitle) return;
     try {
       await invokeCommand('rename_conversation', {
         conversation_id: convId,
@@ -988,8 +934,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setEditingId(null);
     }
   };
 
@@ -997,7 +941,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     if (!skipConfirm && typeof window !== 'undefined' && !window.confirm(t('chat.delete_confirm'))) {
       return;
     }
-    setDeletingConvId(null);
     try {
       await invokeCommand('delete_conversation', { conversation_id: convId });
       setConversations((prev) => prev.filter((c) => c.id !== convId));
@@ -1050,31 +993,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setCreatingProject(false);
       if (!trimmed) return;
       if (isPreviewRuntime()) {
-        updateProjectsState((prev) => {
-          const res = createProject(prev, trimmed);
-          if (res.project?.id) {
-            setExpandedProjects((exp) => ({ ...exp, [res.project!.id]: true }));
-          }
-          return res.state;
-        });
+        updateProjectsState((prev) => createProject(prev, trimmed).state);
         return;
       }
       void createCloudChatProject(projectsStateRef.current, trimmed)
         .then((res) => {
           projectsStateRef.current = res.state;
           setProjectsState(res.state);
-          if (res.project?.id) {
-            setExpandedProjects((exp) => ({ ...exp, [res.project!.id]: true }));
-          }
         })
         .catch(() => {
-          updateProjectsState((prev) => {
-            const res = createProject(prev, trimmed);
-            if (res.project?.id) {
-              setExpandedProjects((exp) => ({ ...exp, [res.project!.id]: true }));
-            }
-            return res.state;
-          });
+          updateProjectsState((prev) => createProject(prev, trimmed).state);
         });
     },
     [updateProjectsState]
@@ -1126,7 +1054,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   const handleAssignConversationProject = useCallback(
     (convId: string, projectId: string | null) => {
-      setMovingConvId(null);
       setConversations((prev) =>
         prev.map((c) => (c.id === convId ? { ...c, project_id: projectId } : c))
       );
@@ -1894,300 +1821,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   };
 
-  const effectiveRooms = useMemo<RoomGroup[]>(() => {
-    return buildChannelGroups(conversations, rooms, isRu);
-  }, [rooms, conversations, isRu]);
-
-  const filteredConversations = useMemo(() => {
-    const channelList =
-      selectedRoomId === 'all'
-        ? conversations
-        : effectiveRooms.find((r) => r.id === selectedRoomId)?.conversations ||
-          conversations.filter(
-            (c) =>
-              classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).id ===
-              selectedRoomId
-          );
-    const q = search.trim().toLowerCase();
-    const matched = !q
-      ? channelList
-      : channelList.filter(
-          (c) =>
-            (c.title || '').toLowerCase().includes(q) ||
-            (c.last_message_preview || '').toLowerCase().includes(q) ||
-            getChannelLabel(c as Partial<ConversationSummary> & Record<string, unknown>, isRu)
-              .toLowerCase()
-              .includes(q) ||
-            (c.room_name || '').toLowerCase().includes(q)
-        );
-    const pinnedSet = new Set(projectsState.pinnedIds);
-    return [...matched].sort((a, b) => {
-      const aPinned = Boolean(a.pinned) || pinnedSet.has(a.id) ? 1 : 0;
-      const bPinned = Boolean(b.pinned) || pinnedSet.has(b.id) ? 1 : 0;
-      if (aPinned !== bPinned) return bPinned - aPinned;
-      return (b.updated_at || '').localeCompare(a.updated_at || '');
-    });
-  }, [
-    conversations,
-    effectiveRooms,
-    selectedRoomId,
-    projectsState.pinnedIds,
-    search,
-    isRu,
-  ]);
-
-  const conversationsByProject = useMemo(() => {
-    const map = new Map<string, ConversationSummary[]>();
-    const validIds = new Set(projectsState.projects.map((p) => p.id));
-    for (const conv of filteredConversations) {
-      const pid = projectsState.convProjectMap[conv.id];
-      if (pid && validIds.has(pid)) {
-        const list = map.get(pid);
-        if (list) list.push(conv);
-        else map.set(pid, [conv]);
-      }
-    }
-    return map;
-  }, [filteredConversations, projectsState.convProjectMap, projectsState.projects]);
-
-  const unassignedConversations = useMemo(() => {
-    const validIds = new Set(projectsState.projects.map((p) => p.id));
-    return filteredConversations.filter((c) => {
-      const pid = projectsState.convProjectMap[c.id];
-      return !pid || !validIds.has(pid);
-    });
-  }, [filteredConversations, projectsState.convProjectMap, projectsState.projects]);
-
-  const projectsSyncMode =
-    projectsState.cloudStatus === 'synced'
-      ? 'cloud'
-      : projectsState.cloudStatus === 'unsupported'
-        ? 'fallback'
-        : null;
-
-  const renderConversationRow = (conv: ConversationSummary, nestedProjectId: string | null) => {
-    const active = selectedConv?.id === conv.id;
-    const isEditing = editingId === conv.id;
-    const isDeleting = deletingConvId === conv.id;
-    const isPinned = Boolean(conv.pinned) || projectsState.pinnedIds.includes(conv.id);
-    const assignedProjectId = nestedProjectId ?? projectsState.convProjectMap[conv.id] ?? null;
-    const assignedProject = assignedProjectId
-      ? projectsState.projects.find((p) => p.id === assignedProjectId)
-      : undefined;
-    const isMoving = movingConvId === conv.id;
-    const chInfo = classifyConversationChannel(
-      conv as Partial<ConversationSummary> & Record<string, unknown>
-    );
-
-    return (
-      <div
-        key={conv.id}
-        data-testid={`conv-row-${conv.id}`}
-        draggable={!isEditing && !isDeleting}
-        onDragStart={(e) => {
-          setDraggingConvId(conv.id);
-          e.dataTransfer.setData('text/plain', conv.id);
-          e.dataTransfer.effectAllowed = 'move';
-        }}
-        onDragEnd={() => {
-          setDraggingConvId(null);
-          setDragTargetProjectId(null);
-        }}
-        className={`group flex flex-col gap-1 transition-colors ${sidebarRowClass(active)} ${
-          draggingConvId === conv.id ? 'opacity-60' : ''
-        }`}
-      >
-        {isEditing ? (
-          <div className="flex items-center gap-1 py-0.5">
-            <Input
-              size="sm"
-              bare
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleRenameConversation(conv.id);
-                if (e.key === 'Escape') setEditingId(null);
-              }}
-              autoFocus
-              aria-label={t('chat.rename')}
-              className="flex-1 min-w-0 text-xs"
-            />
-            <IconButton
-              size="xs"
-              variant="ghost"
-              label={isRu ? 'Сохранить' : 'Save'}
-              icon={<Check className="h-3.5 w-3.5 text-primary" />}
-              onClick={() => void handleRenameConversation(conv.id)}
-            />
-            <IconButton
-              size="xs"
-              variant="ghost"
-              label={isRu ? 'Отмена' : 'Cancel'}
-              icon={<X className="h-3.5 w-3.5" />}
-              onClick={() => setEditingId(null)}
-            />
-          </div>
-        ) : isDeleting ? (
-          <div className="flex items-center justify-between gap-1.5 py-0.5">
-            <span className="text-[11px] font-medium text-danger truncate">
-              {isRu ? 'Удалить чат?' : 'Delete chat?'}
-            </span>
-            <div className="flex items-center gap-1 shrink-0">
-              <Button
-                size="xs"
-                variant="danger"
-                onClick={() => void handleDeleteConversation(conv.id, true)}
-              >
-                {isRu ? 'Да' : 'Delete'}
-              </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => setDeletingConvId(null)}
-              >
-                {isRu ? 'Нет' : 'Cancel'}
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="flex flex-col gap-0.5 min-w-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedConv(conv);
-                  setDrawerOpen(false);
-                }}
-                className="w-full min-w-0 text-left py-0.5"
-              >
-                <div className="flex items-center gap-1.5 min-w-0">
-                  {isPinned && (
-                    <Pin className="h-3 w-3 text-primary shrink-0 fill-current" />
-                  )}
-                  {SURFACE_ICON[chInfo.kind] || (
-                    <MessageSquare className="h-3.5 w-3.5 text-muted shrink-0" />
-                  )}
-                  <span className="text-xs font-medium text-body truncate">
-                    {conv.title}
-                  </span>
-                </div>
-                <div className="text-[10px] text-muted mt-0.5 flex flex-wrap items-center gap-1.5">
-                  <span>{isRu ? chInfo.nameRu : chInfo.nameEn}</span>
-                  {conv.updated_at && <span>· {formatIsoShort(conv.updated_at)}</span>}
-                </div>
-              </button>
-              <div
-                className={`${
-                  active || isMoving ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'
-                } imp-conv-row-actions`}
-              >
-                <IconButton
-                  size="xs"
-                  variant="ghost"
-                  pressed={isPinned}
-                  label={
-                    isPinned
-                      ? isRu
-                        ? 'Открепить'
-                        : 'Unpin'
-                      : isRu
-                        ? 'Закрепить'
-                        : 'Pin'
-                  }
-                  icon={<Pin className={`h-3 w-3 ${isPinned ? 'text-primary' : ''}`} />}
-                  onClick={() => void handleTogglePinConversation(conv)}
-                />
-                <IconButton
-                  size="xs"
-                  variant="ghost"
-                  pressed={isMoving}
-                  data-testid={`conv-move-btn-${conv.id}`}
-                  label={isRu ? 'Переместить в проект' : 'Move to project'}
-                  icon={<FolderInput className={`h-3 w-3 ${isMoving ? 'text-primary' : ''}`} />}
-                  onClick={() => setMovingConvId(isMoving ? null : conv.id)}
-                />
-                <IconButton
-                  size="xs"
-                  variant="ghost"
-                  label={isRu ? 'Поделиться чатом' : 'Share chat'}
-                  icon={<Share2 className="h-3 w-3" />}
-                  onClick={() => void handleShareConversation(conv)}
-                />
-                <IconButton
-                  size="xs"
-                  variant="ghost"
-                  label={t('chat.rename')}
-                  icon={<Pencil className="h-3 w-3" />}
-                  onClick={() => {
-                    setEditingId(conv.id);
-                    setEditTitle(conv.title);
-                  }}
-                />
-                <IconButton
-                  size="xs"
-                  variant="ghost-danger"
-                  label={t('chat.delete')}
-                  icon={<Trash2 className="h-3 w-3" />}
-                  onClick={() => setDeletingConvId(conv.id)}
-                />
-              </div>
-            </div>
-
-            {isMoving && (
-              <div
-                data-testid={`conv-move-picker-${conv.id}`}
-                className="mt-1 pt-1.5 border-t border-hair/70 flex flex-wrap gap-1"
-              >
-                {assignedProject && (
-                  <button
-                    type="button"
-                    onClick={() => handleAssignConversationProject(conv.id, null)}
-                    className="px-2 py-0.5 rounded-md border border-hair bg-app text-[10px] text-muted hover:text-body"
-                  >
-                    {isRu ? 'Убрать из проекта' : 'Remove from project'}
-                  </button>
-                )}
-                {projectsState.projects.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => {
-                      handleAssignConversationProject(conv.id, p.id);
-                      setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
-                    }}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] transition-colors ${
-                      assignedProjectId === p.id
-                        ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/15 text-body font-semibold'
-                        : 'border-hair bg-app text-muted hover:text-body'
-                    }`}
-                  >
-                    <span
-                      className="h-1.5 w-1.5 rounded-full"
-                      style={{ backgroundColor: p.color || 'var(--imp-color-primary)' }}
-                    />
-                    <span>{p.name}</span>
-                  </button>
-                ))}
-                {projectsState.projects.length === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMovingConvId(null);
-                      setCreatingProject(true);
-                    }}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--imp-color-primary)]/40 bg-[var(--imp-color-primary)]/10 text-[10px] text-primary"
-                  >
-                    <FolderPlus className="h-3 w-3" />
-                    <span>{isRu ? 'Создать первый проект' : 'Create first project'}</span>
-                  </button>
-                )}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    );
-  };
 
   useEffect(() => {
     return () => {
@@ -2764,56 +2397,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     });
   }, [sending, chatQueue, handleSendText]);
 
-  const quickPrompts = useMemo(
-    () => [
-      t('chat.quick_1'),
-      isRu ? 'Покажи статус активных агентов и задач' : 'Show my active agents and tasks',
-      t('chat.quick_3'),
-      t('chat.quick_4'),
-    ],
-    [isRu, t]
-  );
-
-  const welcomeSteps = useMemo(
-    () =>
-      isRu
-        ? [
-            {
-              icon: '🗣',
-              title: 'Говори, а не кликай',
-              body: 'Пиши или говори голосом — я управляю твоим облаком, задачами и агентами.',
-            },
-            {
-              icon: '🧩',
-              title: 'Подключай приложения',
-              body: 'Устанавливай расширения из Marketplace - почта, задачи, заметки и коннекторы.',
-            },
-            {
-              icon: '✨',
-              title: 'Быстрый старт',
-              body: 'Напиши запрос внизу или выбери одну из подсказок ниже.',
-            },
-          ]
-        : [
-            {
-              icon: '🗣',
-              title: 'Talk, not click',
-              body: 'Type or speak naturally — I act across your cloud, apps, and live agents.',
-            },
-            {
-              icon: '🧩',
-              title: 'Add apps',
-              body: 'Install apps from the Marketplace to give me new powers - mail, tasks, notes, and more.',
-            },
-            {
-              icon: '✨',
-              title: 'Get started',
-              body: 'Ask me anything below, or tap a suggestion.',
-            },
-          ],
-    [isRu]
-  );
-
   const voiceModeLabel =
     voicePref.reply_mode === 'always'
       ? t('chat.voice_always')
@@ -2828,48 +2411,53 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return getMessageChips(lastAssistantMsg, lastTurnChips);
   }, [sending, lastAssistantMsg, lastTurnChips]);
 
-  const liveAgentsByCategory = useMemo(() => {
-    const order: LiveAgentCategory[] = ['mcp', 'terminal', 'desktop', 'cloud', 'shared'];
-    const buckets = new Map<LiveAgentCategory, LiveAgentSession[]>();
-    for (const cat of order) buckets.set(cat, []);
-    for (const agent of liveAgents) {
-      const cat: LiveAgentCategory =
-        agent.category && buckets.has(agent.category) ? agent.category : 'cloud';
-      buckets.get(cat)!.push(agent);
-    }
-    return order
-      .map((category) => ({ category, items: buckets.get(category) || [] }))
-      .filter((group) => group.items.length > 0);
-  }, [liveAgents]);
-
-  const activeAgentsCount = useMemo(
-    () => liveAgents.filter((a) => a.state === 'work' || a.state === 'wait').length,
-    [liveAgents]
+  const handlePokeSidebarAgent = useCallback(
+    (agentId: string) => {
+      if (!onPokeAgent) return;
+      void onPokeAgent(agentId);
+    },
+    [onPokeAgent]
   );
 
-  const handlePokeSidebarAgent = useCallback(
-    async (agentId: string) => {
-      if (!onPokeAgent) return;
-      const res = await onPokeAgent(agentId);
-      setPokeFeedback((prev) => ({
-        ...prev,
-        [agentId]: {
-          ok: res.ok,
-          text: res.ok
-            ? res.attachHint || (isRu ? 'Сигнал отправлен' : 'Wake signal sent')
-            : res.error || (isRu ? 'Не удалось разбудить' : 'Wake failed'),
+  const hiveResidents = useMemo<Resident[]>(
+    () =>
+      liveAgents.map((agent) => ({
+        id: agent.id,
+        name: agent.name || agent.title || agent.project || agent.id,
+        fullName: agent.title || agent.name || agent.id,
+        kind: 'agent',
+        state:
+          agent.state === 'fail'
+            ? 'fail'
+            : agent.state === 'wait'
+              ? 'wait'
+              : agent.state === 'work'
+                ? 'work'
+                : 'idle',
+        line: agent.summary || agent.task || agent.need || undefined,
+        sessionId: agent.id,
+        where:
+          agent.category === 'mcp'
+            ? 'mcp'
+            : agent.category === 'desktop' || agent.category === 'terminal'
+              ? 'local'
+              : 'cloud',
+        onOpen: () => {
+          if (agent.state === 'wait' && onOpenSecurityCenter) {
+            onOpenSecurityCenter();
+            return;
+          }
+          if (agent.conversation_id) {
+            const targetId = agent.conversation_id;
+            const existing = conversations.find((c) => c.id === targetId);
+            if (existing) setSelectedConv(existing);
+            else void loadConversations(targetId);
+          } else {
+            setDrawerOpen(true);
+          }
         },
-      }));
-      window.setTimeout(() => {
-        setPokeFeedback((prev) => {
-          if (!prev[agentId]) return prev;
-          const next = { ...prev };
-          delete next[agentId];
-          return next;
-        });
-      }, 4500);
-    },
-    [onPokeAgent, isRu]
+      })),
+    [liveAgents, conversations, loadConversations, onOpenSecurityCenter]
   );
 
   return (
@@ -2904,570 +2492,51 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           <div className="text-xs text-muted">{t('chat.attach_drop_hint')}</div>
         </div>
       )}
-      {/* Mobile Drawer Backdrop */}
-      {drawerOpen && (
-        <div
-          className="fixed inset-0 z-30 imp-drawer-scrim lg:hidden"
-          aria-hidden="true"
-          onClick={() => setDrawerOpen(false)}
-        />
-      )}
-      {/* Left Conversation History Rail (1:1 Desktop canonical Projects tree + Chats) */}
-      <aside
-        data-testid="conversations-sidebar-drawer"
-        className={`${
-          drawerOpen
-            ? 'fixed inset-y-0 left-0 z-40 flex w-[min(86vw,19.5rem)] max-w-full shadow-2xl imp-mobile-drawer'
-            : 'hidden lg:flex lg:w-64'
-        } shrink-0 flex-col border-r border-hair bg-panel min-h-0 overflow-x-hidden`}
-        aria-label={t('nav.conversation')}
-      >
-        <SidebarTop
-          primary={{
-            label: t('chat.new'),
-            icon: <Plus className="h-4 w-4" />,
-            title: t('chat.new'),
-            testId: 'conversations-new-chat-btn',
-            onClick: () => {
-              setSelectedProjectId(null);
-              setSelectedConv(null);
-              setMessages([]);
-              setDrawerOpen(false);
-            },
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => void loadConversations()}
-            disabled={loadingList}
-            className={sidebarIconButtonClass}
-            title={t('chat.refresh')}
-            aria-label={t('chat.refresh')}
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
-          </button>
-          <button
-            type="button"
-            data-testid="toggle-channel-filter-btn"
-            onClick={() => setChannelFilterOpen((v) => !v)}
-            className={`${sidebarIconButtonClass} ${
-              selectedRoomId !== 'all' || channelFilterOpen
-                ? 'border-[var(--imp-color-primary)]/40 text-primary'
-                : ''
-            }`}
-            title={t('chat.rooms')}
-            aria-label={t('chat.rooms')}
-            aria-expanded={channelFilterOpen || selectedRoomId !== 'all'}
-          >
-            <ListFilter className="h-3.5 w-3.5" />
-          </button>
-          {drawerOpen && (
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(false)}
-              className={`${sidebarIconButtonClass} lg:hidden`}
-              aria-label={isRu ? 'Закрыть' : 'Close'}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </SidebarTop>
-
-        <div className="px-3 py-2 border-b border-hair flex flex-col gap-2">
-          <Input
-            size="sm"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('chat.search')}
-            aria-label={t('chat.search')}
-            leading={<Search className="h-3.5 w-3.5" />}
-            trailing={
-              search ? (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="text-muted hover:text-body p-0.5"
-                  aria-label={isRu ? 'Очистить поиск' : 'Clear search'}
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              ) : undefined
-            }
-          />
-
-          {(channelFilterOpen || selectedRoomId !== 'all') && (
-            <div className="flex flex-wrap gap-1 pt-0.5" aria-label={t('chat.rooms')} data-testid="channels-filter-bar">
-              <button
-                type="button"
-                onClick={() => setSelectedRoomId('all')}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition-colors ${
-                  selectedRoomId === 'all'
-                    ? 'bg-[var(--imp-color-primary)]/14 text-body font-semibold border-[var(--imp-color-primary)]/35'
-                    : 'bg-app text-muted border-hair hover:text-body'
-                }`}
-              >
-                <Hash className="h-3 w-3 text-primary shrink-0" />
-                <span>{t('chat.all_rooms')}</span>
-                <span className="text-[10px] font-mono opacity-80">
-                  {conversations.length}
-                </span>
-              </button>
-              {effectiveRooms.map((room) => {
-                const activeRoom = selectedRoomId === room.id;
-                return (
-                  <button
-                    key={room.id}
-                    type="button"
-                    data-testid={`channel-chip-${room.kind}`}
-                    onClick={() => setSelectedRoomId(room.id)}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition-colors max-w-full ${
-                      activeRoom
-                        ? 'bg-[var(--imp-color-primary)]/14 text-body font-semibold border-[var(--imp-color-primary)]/35'
-                        : 'bg-app text-muted border-hair hover:text-body'
-                    }`}
-                  >
-                    {SURFACE_ICON[room.kind] || <MessageSquare className="h-3 w-3 text-muted shrink-0" />}
-                    <span className="truncate max-w-[96px]">{room.name}</span>
-                    <span className="text-[10px] font-mono opacity-80">{room.conversation_count}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="flex-1 overflow-y-auto px-2 py-1 flex flex-col min-h-0">
-          {/* Section 1: Cloud-first Projects Tree (1:1 with Webbee Desktop) */}
-          <section className={sidebarSectionClass} data-testid="chat-projects-bar">
-            <SidebarSectionHeader
-              icon={<Folder className="h-3.5 w-3.5" />}
-              title={isRu ? 'Проекты' : 'Projects'}
-              open={projectsOpen}
-              onToggle={toggleProjects}
-              badge={
-                projectsSyncMode ? (
-                  <CloudSyncBadge
-                    mode={projectsSyncMode}
-                    compact
-                    what={isRu ? 'проекты чатов' : 'chat projects'}
-                    onRetry={() => void loadConversations()}
-                    testId="projects-cloud-sync"
-                  />
-                ) : undefined
-              }
-              action={{
-                label: isRu ? 'Новый проект' : 'New project',
-                title: isRu ? 'Создать проект' : 'Create project',
-                testId: 'create-project-btn',
-                onClick: () => setCreatingProject(true),
-              }}
-            />
-
-            {projectsOpen && (
-              projectsState.projects.length === 0 ? (
-                <EmptyActions
-                  compact
-                  hint={
-                    isRu
-                      ? 'Объединяйте чаты в проекты — они синхронизируются с Desktop и Panel.'
-                      : 'Group chats into projects — synced with Desktop and Panel.'
-                  }
-                  actions={[
-                    {
-                      label: isRu ? 'Создать проект' : 'New project',
-                      icon: <FolderPlus className="h-3.5 w-3.5" />,
-                      onClick: () => setCreatingProject(true),
-                      testId: 'empty-create-project-btn',
-                    },
-                  ]}
-                />
-              ) : (
-                <div className="flex flex-col gap-0.5">
-                  {projectsState.projects.map((proj) => {
-                    const projectConvs = conversationsByProject.get(proj.id) || [];
-                    const isExpanded = Boolean(expandedProjects[proj.id] || search.trim());
-                    return (
-                      <div
-                        key={proj.id}
-                        data-testid={`project-tree-${proj.id}`}
-                        onDragOver={(e) => {
-                          if (!draggingConvId) return;
-                          e.preventDefault();
-                          setDragTargetProjectId(proj.id);
-                        }}
-                        onDragLeave={() => {
-                          if (dragTargetProjectId === proj.id) setDragTargetProjectId(null);
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
-                          if (cid) {
-                            handleAssignConversationProject(cid, proj.id);
-                            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
-                          }
-                          setDraggingConvId(null);
-                          setDragTargetProjectId(null);
-                        }}
-                      >
-                        <ProjectRow
-                          id={proj.id}
-                          name={proj.name}
-                          active={selectedProjectId === proj.id}
-                          expanded={isExpanded}
-                          dropTarget={dragTargetProjectId === proj.id}
-                          shared={Boolean(proj.shared)}
-                          sharedCount={proj.member_count}
-                          pendingCloud={projectsState.cloudStatus === 'unsupported'}
-                          onToggle={() =>
-                            setExpandedProjects((prev) => ({
-                              ...prev,
-                              [proj.id]: !prev[proj.id],
-                            }))
-                          }
-                          onSelect={() => {
-                            setSelectedProjectId((curr) => (curr === proj.id ? null : proj.id));
-                            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
-                          }}
-                          onNewChat={() => {
-                            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
-                            void handleCreateNewChat(undefined, proj.id).then(() => setDrawerOpen(false));
-                          }}
-                          onRename={(nextName) => handleRenameProjectSubmit(proj.id, nextName)}
-                          onDelete={() => handleDeleteProject(proj.id)}
-                        />
-                        {isExpanded && (
-                          <div className="ps-4 mt-0.5 mb-1 flex flex-col gap-0.5 border-l border-hair/60 ms-2.5">
-                            {projectConvs.length === 0 ? (
-                              <div className={sidebarEmptyClass}>
-                                {search.trim()
-                                  ? isRu
-                                    ? 'Нет совпадений'
-                                    : 'No matches'
-                                  : isRu
-                                    ? 'Нет чатов в проекте'
-                                    : 'No chats yet'}
-                              </div>
-                            ) : (
-                              projectConvs.map((conv) => renderConversationRow(conv, proj.id))
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )
-            )}
-          </section>
-
-          {/* Section 2: Canonical Live Agents (ICNLI 2.1 — strictly ONLY in left sidebar) */}
-          <section className={sidebarSectionClass} data-testid="sidebar-live-agents-section">
-            <SidebarSectionHeader
-              icon={<Radio className="h-3.5 w-3.5" />}
-              title={isRu ? 'Агенты' : 'Agents'}
-              open={agentsOpen}
-              onToggle={toggleAgents}
-              badge={
-                liveAgents.length > 0 ? (
-                  <CountBadge
-                    count={activeAgentsCount > 0 ? activeAgentsCount : liveAgents.length}
-                    tone={
-                      liveAgents.some((a) => a.state === 'wait' || a.state === 'fail')
-                        ? 'warning'
-                        : 'primary'
-                    }
-                    quiet={
-                      activeAgentsCount === 0 &&
-                      !liveAgents.some((a) => a.state === 'wait' || a.state === 'fail')
-                    }
-                    data-testid="sidebar-live-agents-badge"
-                  />
-                ) : undefined
-              }
-              action={
-                onRefreshLiveAgents
-                  ? {
-                      label: t('chat.refresh'),
-                      title: t('chat.refresh'),
-                      testId: 'sidebar-live-agents-refresh',
-                      onClick: onRefreshLiveAgents,
-                    }
-                  : undefined
-              }
-            />
-
-            {agentsOpen && (
-              liveAgents.length === 0 ? (
-                <div className={sidebarEmptyClass} data-testid="sidebar-live-agents-empty">
-                  {liveAgentsRefreshing
-                    ? '…'
-                    : isRu
-                      ? 'Нет активных агентов'
-                      : 'No active agents'}
-                </div>
-              ) : (
-                <div className="flex flex-col gap-1.5">
-                  {liveAgentsByCategory.map(({ category, items }) => {
-                    const catLabel =
-                      category === 'mcp'
-                        ? 'MCP'
-                        : category === 'terminal'
-                          ? isRu ? 'Терминал' : 'Terminal'
-                          : category === 'desktop'
-                            ? 'Desktop'
-                            : category === 'shared'
-                              ? isRu ? 'Общие' : 'Shared'
-                              : 'Cloud';
-                    const catIcon =
-                      category === 'mcp' ? (
-                        <Wrench className="h-3 w-3 shrink-0 text-primary" />
-                      ) : category === 'terminal' ? (
-                        <Terminal className="h-3 w-3 shrink-0 text-primary" />
-                      ) : category === 'desktop' ? (
-                        <Bot className="h-3 w-3 shrink-0 text-primary" />
-                      ) : category === 'shared' ? (
-                        <Share2 className="h-3 w-3 shrink-0 text-primary" />
-                      ) : (
-                        <Globe className="h-3 w-3 shrink-0 text-primary" />
-                      );
-                    return (
-                      <div key={category} data-testid={`sidebar-agents-cat-${category}`} className="flex flex-col gap-0.5">
-                        <div className="imp-sidebar-agent-cat-label">
-                          {catIcon}
-                          <span>{catLabel}</span>
-                          <span className="font-mono opacity-75">{items.length}</span>
-                        </div>
-                        {items.map((agent) => {
-                          const isExpanded = expandedAgentId === agent.id || focusAgentId === agent.id;
-                          const dotClass =
-                            agent.state === 'work'
-                              ? 'status-dot status-dot-work'
-                              : agent.state === 'wait'
-                                ? 'status-dot status-dot-wait'
-                                : agent.state === 'fail'
-                                  ? 'status-dot status-dot-fail'
-                                  : 'status-dot status-dot-idle';
-                          const title = agent.name || agent.title || agent.project || agent.id;
-                          const summary = agent.summary || agent.task || agent.need;
-                          const fb = pokeFeedback[agent.id];
-                          return (
-                            <div
-                              key={agent.id}
-                              data-testid={`sidebar-agent-row-${agent.id}`}
-                              className={`imp-sidebar-agent-item ${
-                                isExpanded ? 'imp-sidebar-agent-item--open' : ''
-                              }`}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const next = isExpanded ? null : agent.id;
-                                  setExpandedAgentId(next);
-                                  if (!next && focusAgentId === agent.id) onClearFocusAgent?.();
-                                }}
-                                className={`${sidebarRowClass(isExpanded)} imp-sidebar-agent-btn`}
-                              >
-                                <span className={`${dotClass} shrink-0`} />
-                                <span className="min-w-0 flex-1 text-left">
-                                  <span className="block truncate text-xs font-medium text-body">
-                                    {title}
-                                  </span>
-                                  {summary && (
-                                    <span className="block truncate text-2xs text-muted">
-                                      {summary}
-                                    </span>
-                                  )}
-                                </span>
-                                {agent.state === 'wait' && (
-                                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warning" />
-                                )}
-                              </button>
-                              {isExpanded && (
-                                <div className="imp-sidebar-agent-detail">
-                                  {(agent.device || agent.roomName || agent.project) && (
-                                    <div className="imp-sidebar-agent-meta">
-                                      {[agent.device, agent.roomName, agent.project]
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </div>
-                                  )}
-                                  {(agent.tandem || agent.current_action) && (
-                                    <div className="imp-sidebar-agent-meta">
-                                      {[
-                                        agent.tandem ? `${isRu ? 'Тандем' : 'Tandem'}: ${agent.tandem}` : null,
-                                        agent.current_action && agent.current_action !== summary
-                                          ? agent.current_action
-                                          : null,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </div>
-                                  )}
-                                  {(agent.access || agent.limits) && (
-                                    <div className="imp-sidebar-agent-meta">
-                                      {[
-                                        agent.access ? `${isRu ? 'Доступ' : 'Access'}: ${agent.access}` : null,
-                                        agent.limits ? `${isRu ? 'Лимит' : 'Limits'}: ${agent.limits}` : null,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(' · ')}
-                                    </div>
-                                  )}
-                                  {agent.need && (
-                                    <div className="text-2xs text-warning">{agent.need}</div>
-                                  )}
-                                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                    {agent.can_poke && onPokeAgent && (
-                                      <Button
-                                        variant="secondary"
-                                        size="xs"
-                                        data-testid={`sidebar-agent-poke-${agent.id}`}
-                                        disabled={pokingAgentId === agent.id}
-                                        onClick={() => void handlePokeSidebarAgent(agent.id)}
-                                        leading={<Zap className="h-3 w-3" />}
-                                      >
-                                        {pokingAgentId === agent.id
-                                          ? isRu ? 'Бужу…' : 'Waking…'
-                                          : isRu ? 'Разбудить' : 'Poke'}
-                                      </Button>
-                                    )}
-                                    {agent.conversation_id && (
-                                      <Button
-                                        variant="secondary"
-                                        size="xs"
-                                        data-testid={`sidebar-agent-reply-${agent.id}`}
-                                        onClick={() => {
-                                          const targetId = agent.conversation_id!;
-                                          const existing = conversations.find((c) => c.id === targetId);
-                                          if (existing) {
-                                            setSelectedConv(existing);
-                                          } else {
-                                            void loadConversations(targetId);
-                                          }
-                                          setDrawerOpen(false);
-                                        }}
-                                        leading={<MessageSquare className="h-3 w-3" />}
-                                      >
-                                        {isRu ? 'Открыть' : 'Open'}
-                                      </Button>
-                                    )}
-                                    {agent.state === 'wait' && onOpenSecurityCenter && (
-                                      <Button
-                                        variant="primary"
-                                        size="xs"
-                                        onClick={() => {
-                                          setDrawerOpen(false);
-                                          onOpenSecurityCenter();
-                                        }}
-                                      >
-                                        {isRu ? 'Проверить' : 'Review'}
-                                      </Button>
-                                    )}
-                                  </div>
-                                  {fb && (
-                                    <div
-                                      className={`text-2xs ${fb.ok ? 'text-success' : 'text-danger'}`}
-                                      role="status"
-                                    >
-                                      {fb.text}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  })}
-                </div>
-              )
-            )}
-          </section>
-
-          {/* Section 3: Unassigned Chats (drop target removes chat from a project) */}
-          <section
-            className={`${sidebarSectionClass} ${
-              dragTargetProjectId === '__none__'
-                ? 'rounded-xl ring-1 ring-[var(--imp-color-primary)]/45 bg-[var(--imp-color-primary)]/8'
-                : ''
-            }`}
-            data-testid="chat-history-section"
-            onDragOver={(e) => {
-              if (!draggingConvId) return;
-              e.preventDefault();
-              setDragTargetProjectId('__none__');
-            }}
-            onDragLeave={() => {
-              if (dragTargetProjectId === '__none__') setDragTargetProjectId(null);
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
-              if (cid) handleAssignConversationProject(cid, null);
-              setDraggingConvId(null);
-              setDragTargetProjectId(null);
-            }}
-          >
-            <SidebarSectionHeader
-              icon={<MessageSquare className="h-3.5 w-3.5" />}
-              title={isRu ? 'Чаты' : 'Chats'}
-              open={chatsOpen}
-              onToggle={toggleChats}
-              action={{
-                label: t('chat.new'),
-                title: t('chat.new'),
-                onClick: () => {
-                  setSelectedProjectId(null);
-                  setSelectedConv(null);
-                  setMessages([]);
-                  setDrawerOpen(false);
-                },
-              }}
-            />
-
-            {chatsOpen && (
-              unassignedConversations.length === 0 ? (
-                loadingList ? (
-                  <div className={sidebarEmptyClass}>…</div>
-                ) : conversations.length === 0 ? (
-                  <EmptyActions
-                    compact
-                    hint={t('chat.no_conversations_desc')}
-                    actions={[
-                      {
-                        label: t('chat.new'),
-                        icon: <Plus className="h-3.5 w-3.5" />,
-                        primary: true,
-                        onClick: () => {
-                          setSelectedProjectId(null);
-                          setSelectedConv(null);
-                          setMessages([]);
-                          setDrawerOpen(false);
-                        },
-                      },
-                    ]}
-                  />
-                ) : (
-                  <div className={sidebarEmptyClass}>
-                    {search.trim()
-                      ? isRu
-                        ? 'Ничего не найдено'
-                        : 'No matching chats'
-                      : isRu
-                        ? 'Все чаты находятся в проектах'
-                        : 'All chats are organized in projects'}
-                  </div>
-                )
-              ) : (
-                <div className="flex flex-col gap-0.5">
-                  {unassignedConversations.map((conv) => renderConversationRow(conv, null))}
-                </div>
-              )
-            )}
-          </section>
-        </div>
-      </aside>
+      {/* Canonical Mobile Workspace Sidebar (1:1 Desktop Vlad v4 via @imperal/ui-kit/workspace) */}
+      <MobileWorkspaceSidebar
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        isRu={isRu}
+        conversations={conversations}
+        selectedConversationId={selectedConv?.id ?? null}
+        projects={projectsState.projects}
+        convProjectMap={projectsState.convProjectMap}
+        pinnedIds={projectsState.pinnedIds}
+        liveAgents={liveAgents}
+        pokingAgentId={pokingAgentId}
+        focusAgentId={focusAgentId}
+        onSelectConversation={(conv) => {
+          setSelectedConv(conv);
+          setDrawerOpen(false);
+        }}
+        onNewChat={(projectId) => {
+          if (projectId) {
+            setSelectedProjectId(projectId);
+            void handleCreateNewChat(undefined, projectId);
+          } else {
+            setSelectedProjectId(null);
+            setSelectedConv(null);
+            setMessages([]);
+          }
+        }}
+        onRenameConversation={(convId, nextTitle) => handleRenameConversation(convId, nextTitle)}
+        onDeleteConversation={(convId) => handleDeleteConversation(convId, true)}
+        onTogglePinConversation={(convId) => {
+          const found = conversations.find((c) => c.id === convId);
+          if (found) void handleTogglePinConversation(found);
+        }}
+        onAssignConversationProject={handleAssignConversationProject}
+        onCreateProject={() => setCreatingProject(true)}
+        onRenameProject={handleRenameProjectSubmit}
+        onDeleteProject={handleDeleteProject}
+        onOpenAgentConversation={(conversationId) => {
+          const existing = conversations.find((c) => c.id === conversationId);
+          if (existing) setSelectedConv(existing);
+          else void loadConversations(conversationId);
+        }}
+        onPokeAgent={handlePokeSidebarAgent}
+        onOpenSecurityCenter={onOpenSecurityCenter}
+      />
 
       {/* Center Canvas: Panel Hub Cloud Chat */}
       <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-app">
@@ -3558,65 +2627,26 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             ref={feedScrollRef}
             onScroll={handleFeedScroll}
             data-testid="hub-message-feed"
-            className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 py-4"
+            className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 pt-4 pb-6"
           >
             <div ref={feedContentRef} className="mx-auto max-w-3xl flex flex-col gap-1.5">
             {messages.length === 0 && !sending && !loadingMessages ? (
-              <div data-testid="hub-chat-welcome" className="mx-auto max-w-md px-3 sm:px-4 py-4 sm:py-8 w-full">
-                <div className="text-center">
-                  <div className="mx-auto mb-3 inline-flex items-center justify-center">
-                    <WebbeeAvatar size="lg" />
-                  </div>
-                  <h2 className="text-lg font-semibold text-body">{t('chat.empty_title')}</h2>
-                  <p className="mt-1 text-sm text-muted">
-                    {isRu
-                      ? 'Спрашивай, прикрепляй файлы или общайся голосом — всё синхронизировано с твоим облаком.'
-                      : 'Ask anything, attach files, or talk by voice — synced seamlessly with your cloud.'}
-                  </p>
-                </div>
-
-                <div className="mt-6 flex flex-col gap-2.5">
-                  {welcomeSteps.map((s) => (
-                    <div
-                      key={s.title}
-                      className="flex items-start gap-3 rounded-xl border border-hair bg-panel/70 p-3.5 text-left"
-                    >
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-card text-base leading-none">
-                        {s.icon}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-body">{s.title}</div>
-                        <p className="mt-0.5 text-xs leading-relaxed text-muted">{s.body}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="mt-5 flex flex-col items-center gap-3">
-                  {onNavigate && (
-                    <button
-                      type="button"
-                      onClick={() => onNavigate('apps')}
-                      className="button-primary inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium transition-colors"
-                    >
-                      <span>{isRu ? 'Открыть Marketplace' : 'Browse Marketplace'}</span>
-                      <span aria-hidden="true">→</span>
-                    </button>
-                  )}
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    {quickPrompts.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => void handleSendText(q)}
-                        disabled={sending}
-                        className="chip px-3 py-1 text-xs text-body transition-colors hover:text-primary"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+              <div data-testid="hub-chat-welcome" className="w-full py-2 sm:py-6">
+                <HiveHome
+                  canReleaseHere={canReleaseOnThisDevice()}
+                  userName={userName}
+                  greetingName={userName}
+                  residents={hiveResidents}
+                  gates={pendingConfirmations}
+                  busyGateId={pendingGateId}
+                  onDecide={onDecideConfirmation}
+                  feed={mobileBellSource}
+                  onOpenTarget={(target) => {
+                    if (target.url) {
+                      void openExternalUrl(target.url);
+                    }
+                  }}
+                />
               </div>
             ) : (
               <div data-testid="hub-message-feed" className="flex flex-col gap-2">
@@ -3816,7 +2846,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                               isUser ? 'justify-end pr-1' : 'justify-start pl-1'
                             }`}
                           >
-                            {m.surface && <span>{formatSurfaceLabel({ surface: m.surface }, isRu)}</span>}
+                            {m.surface && <span>{getChannelLabel({ surface: m.surface }, isRu)}</span>}
                             {m.surface && time && <span>·</span>}
                             {time && <span className="tabular-nums">{time}</span>}
                           </div>
@@ -3981,23 +3011,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         )}
         </div>
 
-        {/* Canonical UnifiedPromptComposer (shared contract across Panel, Desktop & Mobile) */}
-        <UnifiedPromptComposer
-          mode="chat"
-          features={{
-            voice: true,
-            liveVoice: Boolean(onOpenLiveVoice),
-            attachments: true,
-            queueWhileRunning: true,
-            settingsPopover: true,
-          }}
+        {/* Canonical Floating Composer Island (1:1 Desktop WorkspaceComposerIsland, single bottom row) */}
+        <MobileComposerIsland
           value={draftText}
           onChange={setDraftText}
           onSubmit={() => void submitDraft()}
-          placeholder={isRu ? 'Спроси о чём угодно...' : 'Ask anything...'}
-          running={sending}
           onStop={() => void handleStopTurn()}
+          running={sending}
+          placeholder={isRu ? 'Спроси о чём угодно...' : 'Ask anything...'}
           textareaRef={composerTextareaRef}
+          composerMode={composerMode}
+          onComposerModeChange={setComposerMode}
+          composerModel={composerModel}
+          onComposerModelChange={setComposerModel}
           attachments={uploadedAttachments.map((att) => ({
             id: att.client_id,
             fileId: att.file_id || undefined,
@@ -4012,11 +3038,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           onRemoveAttachment={handleRemoveUploadedAttachment}
           onRetryAttachment={handleRetryUploadedAttachment}
           onAttachFiles={(files) => void handleUploadBrowserFiles(files)}
-          attachActive={uploadedAttachments.length > 0 || attachOpen}
           attachDisabled={sending}
           attachTitle={t('chat.attach_file')}
           removeAttachmentTitle={t('chat.attach_remove')}
-          retryAttachmentTitle={isRu ? 'Повторить загрузку' : 'Retry upload'}
           queue={chatQueue}
           onRemoveQueued={(id) => setChatQueue((prev) => prev.filter((item) => item.id !== id))}
           onClearQueue={() => setChatQueue([])}
@@ -4113,13 +3137,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 }
               : undefined
           }
-          hideSendWhenEmpty={Boolean(onOpenLiveVoice)}
+          liveVoiceLabel={isRu ? 'Голосовой чат' : 'Live Voice'}
           sendLabel={t('chat.send')}
-          queueLabel={isRu ? 'Добавить в очередь (Enter)' : 'Queue follow-up (Enter)'}
           stopLabel={t('chat.stop')}
-          testIdPrefix="composer"
-          fieldTestId="hub-composer-field"
-          queueTestId="chat-message-queue"
+          testId="ws-composer-island"
         />
       </div>
 

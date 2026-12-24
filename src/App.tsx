@@ -1,8 +1,8 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { RefreshCw } from 'lucide-react';
-import { ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
-import { AppIcon, ImperalLogo } from '@imperal/ui-kit/shell';
+import { HiveAtmosphere, ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
+import { AppIcon } from '@imperal/ui-kit/shell';
 import { normalizeCloudByollmConfig } from '@imperal/ui-kit/work';
+import { PortalDots, PortalLoader } from './components/PortalLoader';
 import { LoginScreen } from './features/auth/LoginScreen';
 import { SettingsTab } from './features/settings/SettingsTab';
 import { ConversationsView } from './features/conversations/ConversationsView';
@@ -13,6 +13,7 @@ import { useVerificationCenter } from './features/verification/useVerificationCe
 import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
 import { ByollmTab } from './features/byollm/ByollmTab';
 import { api } from './lib/api';
+import { rememberLastAccount } from './lib/lastAccount';
 import type { NotificationClickTarget } from './lib/notifications';
 import {
   AUTH_TERMINAL_EVENT,
@@ -63,9 +64,11 @@ function getInitialQueryParams(): {
   preview: string;
   themeOverride: 'dark' | 'light' | null;
   sheetOverride: MobileSheetKind;
+  sidebarOpen: boolean;
+  emptyChat: boolean;
 } {
   if (typeof window === 'undefined') {
-    return { preview: '', themeOverride: null, sheetOverride: null };
+    return { preview: '', themeOverride: null, sheetOverride: null, sidebarOpen: false, emptyChat: false };
   }
   const params = new URLSearchParams(window.location.search);
   const rawPreview = isLoopbackPreviewAllowed() ? (params.get('preview') || '').trim().toLowerCase() : '';
@@ -75,7 +78,9 @@ function getInitialQueryParams(): {
   const sheetOverride: MobileSheetKind = PREVIEW_SHEETS.has(rawSheet)
     ? (rawSheet as MobileSheetKind)
     : null;
-  return { preview: rawPreview, themeOverride, sheetOverride };
+  const sidebarOpen = Boolean(rawPreview && params.get('sidebar') === '1');
+  const emptyChat = Boolean(rawPreview && params.get('empty') === '1');
+  return { preview: rawPreview, themeOverride, sheetOverride, sidebarOpen, emptyChat };
 }
 
 function MarketplaceAppIcon({ appId, displayName, className }: AppIconRenderProps) {
@@ -95,8 +100,11 @@ export function App() {
     initialQuery.preview === 'authenticated' ||
     initialQuery.preview === '1';
   const isPreviewLogin = initialQuery.preview === 'login';
+  const isPreviewLoading = initialQuery.preview === 'loading';
 
-  const [authChecking, setAuthChecking] = useState(() => !isPreviewAuthenticated && !isPreviewLogin);
+  const [authChecking, setAuthChecking] = useState(
+    () => isPreviewLoading || (!isPreviewAuthenticated && !isPreviewLogin)
+  );
   const [user, setUser] = useState<UserAccount | null>(() =>
     isPreviewAuthenticated
       ? {
@@ -592,44 +600,56 @@ export function App() {
     [activeSessionId]
   );
 
-  // Loading Splash
+  // Loading Splash — canonical Lit Hive entrance (1:1 parity with Webbee Desktop v0.2.30)
   if (authChecking) {
     return (
       <I18nProvider language={settings.language}>
         <ImperalUIProvider
-          theme={resolvedTheme}
+          theme="dark"
           locale={resolvedLocale}
           appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
         >
-          <div className="h-[100dvh] w-screen flex flex-col items-center justify-center gap-3 pane-app text-body">
-            <div className="h-12 w-12 mobile-splash-emblem flex items-center justify-center text-primary">
-              <ImperalLogo className="h-6 w-6 animate-pulse" />
+          <div
+            data-testid="app-loading-splash"
+            data-theme="dark"
+            className="imp-portal-stage imp-portal-stage--mobile relative flex flex-col overflow-hidden"
+          >
+            <HiveAtmosphere density="rich" />
+            <div className="relative z-10 flex-1 flex flex-col items-center justify-center gap-5 px-4 text-center">
+              <PortalLoader />
+              <div className="imp-portal-status text-xs flex items-center gap-2.5">
+                <span>
+                  {resolvedLocale === 'ru'
+                    ? 'Подключение к Imperal Cloud OS'
+                    : 'Connecting to Imperal Cloud OS'}
+                </span>
+                <PortalDots />
+              </div>
             </div>
-            <div className="text-sm font-semibold">Webbee Mobile</div>
-            <div className="text-xs text-muted flex items-center gap-2">
-              <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary" />
-              <span>
-                {resolvedLocale === 'ru'
-                  ? 'Подключение к Imperal Cloud OS...'
-                  : 'Connecting to Imperal Cloud OS...'}
-              </span>
-            </div>
+            <p className="imp-portal-footnote relative z-20 pb-3 text-center text-2xs">
+              © Imperal, Inc.
+            </p>
           </div>
         </ImperalUIProvider>
       </I18nProvider>
     );
   }
 
-  // Unauthenticated -> Login Screen
+  // Unauthenticated -> Canonical Lit Hive Login Screen
   if (!user) {
     return (
       <I18nProvider language={settings.language}>
         <ImperalUIProvider
-          theme={resolvedTheme}
+          theme="dark"
           locale={resolvedLocale}
           appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
         >
-          <LoginScreen onSuccess={(account) => setUser(account)} />
+          <LoginScreen
+            onSuccess={(account) => {
+              rememberLastAccount(account.email);
+              setUser(account);
+            }}
+          />
         </ImperalUIProvider>
       </I18nProvider>
     );
@@ -719,6 +739,7 @@ export function App() {
           )}
         >
           <ConversationsView
+            userName={user.nickname || (user.email ? user.email.split('@')[0] : '')}
             userBalance={user.balance_tokens ?? user.balance}
             settings={settings}
             resolvedTheme={resolvedTheme}
@@ -737,6 +758,11 @@ export function App() {
             onRefreshLiveAgents={() => void vc.refresh()}
             onPokeAgent={vc.pokeAgent}
             onOpenSecurityCenter={() => setOpenSecuritySignal((s) => s + 1)}
+            pendingConfirmations={vc.pendingConfirmations}
+            pendingGateId={vc.pendingGateId}
+            onDecideConfirmation={vc.decideConfirmation}
+            initialSidebarOpen={initialQuery.sidebarOpen}
+            initialEmptyChat={initialQuery.emptyChat}
             openConversationTarget={openConversationTarget}
             focusAgentId={focusAgentId}
             onClearFocusAgent={() => setFocusAgentId(null)}

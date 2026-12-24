@@ -62,6 +62,20 @@ export function isImperalGatewayUrl(rawUrl: string): boolean {
   }
 }
 
+/**
+ * Zero-trust check: returns true only for HTTPS URLs on `imperal.io` or `*.imperal.io`.
+ */
+export function isImperalHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    return host === IMPERAL_ROOT_DOMAIN || host.endsWith(`.${IMPERAL_ROOT_DOMAIN}`);
+  } catch {
+    return false;
+  }
+}
+
 /** Alias kept for parity with Desktop SettingsTab validation. */
 export const isValidGatewayUrl = isImperalGatewayUrl;
 

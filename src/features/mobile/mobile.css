@@ -138,7 +138,6 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  padding-bottom: var(--imp-safe-bottom);
 }
 
 .imp-mobile-icon-btn {
@@ -713,7 +712,185 @@
   box-sizing: border-box;
 }
 
-/* Mobile Slide-Over Sidebar Drawer: respects Dynamic Island / Notch & Home Indicator */
+/* Mobile Slide-Over Workspace Sidebar Drawer (canonical Vlad v4 WorkspaceSidebar surface & safe-area) */
+.imp-ws-mobile-drawer {
+  display: none;
+  flex-shrink: 0;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--imp-ws-bg-sidebar, var(--imp-color-surface-1));
+  border-right: 1px solid var(--imp-ws-border-panel, var(--imp-color-border-subtle));
+  color: var(--imp-ws-text-primary, var(--imp-color-text));
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.imp-ws-mobile-drawer.is-open {
+  position: fixed;
+  inset-block: 0;
+  left: 0;
+  z-index: 40;
+  display: flex;
+  width: min(86vw, 332px);
+  max-width: 100%;
+  padding-top: max(8px, var(--imp-safe-top));
+  padding-bottom: max(8px, var(--imp-safe-bottom));
+  padding-left: var(--imp-safe-left);
+  box-shadow: var(--imp-ws-shadow-dialog, var(--imp-shadow-xl));
+}
+
+@media (min-width: 1024px) {
+  .imp-ws-mobile-drawer {
+    display: flex;
+    width: 300px;
+    padding-top: 0;
+    padding-bottom: 0;
+    padding-left: 0;
+  }
+}
+
+.imp-ws-mobile-drawer-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.imp-ws-mobile-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+}
+
+.imp-ws-mobile-drawer-head .imp-ws-sidebar-top {
+  padding-right: 4px;
+}
+
+.imp-ws-mobile-drawer-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: var(--imp-ws-radius-md, 8px);
+  background: transparent;
+  color: var(--imp-ws-text-muted, var(--imp-color-text-muted));
+  cursor: pointer;
+}
+
+.imp-ws-mobile-drawer-close:hover {
+  background: var(--imp-ws-bg-hover-deep);
+  color: var(--imp-ws-text-primary);
+}
+
+/* On touch devices (no hover), keep row settings buttons accessible */
+@media (hover: none) {
+  .imp-ws-mobile-drawer .imp-ws-row-actions,
+  .imp-ws-mobile-drawer .imp-ws-section-chevron {
+    opacity: 0.72;
+    visibility: visible;
+  }
+}
+
+.imp-ws-mobile-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--imp-radius-md, 8px);
+  background: transparent;
+  color: var(--imp-color-text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.imp-ws-mobile-menu-item:hover {
+  background: var(--imp-ws-bg-hover, var(--imp-color-surface-card));
+}
+
+/* Canonical Mobile Composer Island (WorkspaceComposerIsland mobile fit: in-flow flex sibling below feed so last message & down button never overlap composer) */
+.imp-mobile-composer-dock {
+  position: relative;
+  flex-shrink: 0;
+  width: 100%;
+  background: var(--imp-ws-bg-canvas, var(--imp-color-surface-0));
+  padding-bottom: max(8px, var(--imp-safe-bottom));
+}
+
+.imp-mobile-composer-dock .imp-ws-composer-wrap {
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  padding: 6px max(10px, var(--imp-safe-right)) 6px max(10px, var(--imp-safe-left));
+  pointer-events: auto;
+}
+
+.imp-mobile-composer-dock .imp-ws-composer-wrap::before {
+  display: none;
+}
+
+.imp-mobile-composer-dock .imp-ws-composer-bottom {
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 32px;
+}
+
+.imp-mobile-composer-dock .imp-ws-composer-controls {
+  flex-wrap: nowrap;
+  min-width: 0;
+  gap: 4px;
+  overflow: visible;
+}
+
+.imp-mobile-composer-dock .imp-ws-composer-controls:last-child {
+  flex-shrink: 0;
+  gap: 2px;
+}
+
+.imp-mobile-composer-dock .imp-ws-select-btn {
+  padding: 4px 6px;
+  gap: 3px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+@media (max-width: 440px) {
+  .imp-mobile-composer-dock .imp-ws-select-prefix {
+    display: none;
+  }
+  .imp-mobile-composer-dock .imp-ws-composer-box {
+    padding: 8px 10px 7px;
+  }
+}
+
+.imp-mobile-composer-dock .imp-mobile-live-voice-btn {
+  color: var(--imp-color-primary);
+}
+
+.imp-mobile-composer-dock .imp-mobile-live-voice-btn:hover {
+  color: var(--imp-color-primary);
+  background: color-mix(in srgb, var(--imp-color-primary) 12%, transparent);
+}
+
+/* Keep scroll-to-bottom floating neatly above the WorkspaceComposerIsland */
+.imp-mobile-scroll-bottom-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 12px;
+  z-index: 20;
+}
+
+/* Mobile Slide-Over Sidebar Drawer (legacy class fallback) */
 .imp-mobile-drawer {
   padding-top: max(8px, var(--imp-safe-top));
   padding-bottom: max(8px, var(--imp-safe-bottom));
@@ -871,6 +1048,18 @@
 .imp-voice-mirror-line {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* Canonical incoming share invitation card in Security Center */
+.incoming-share-card {
+  background: var(--imp-color-surface-card);
+  border: 1px solid var(--imp-color-border-subtle);
+  border-radius: var(--imp-radius-lg, 12px);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.incoming-share-card:hover {
+  border-color: var(--imp-color-border-default, var(--imp-color-border-subtle));
 }
 
 /* Login screen atmosphere light-theme harmony (prevents dark backdrop bleed in light mode) */

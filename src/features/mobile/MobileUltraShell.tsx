@@ -43,6 +43,7 @@ import {
 } from '../../lib/notifications';
 import { MobileSheet } from './MobileSheet';
 import { MobileVoiceOverlay } from './MobileVoiceOverlay';
+import { IncomingSharesPanel } from '../../components/IncomingSharesPanel';
 import type { LiveVoiceTurnHooks } from './liveVoicePipeline';
 import './mobile.css';
 
@@ -306,8 +307,23 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
   const [twoStepBusy, setTwoStepBusy] = useState(false);
   const [twoStepError, setTwoStepError] = useState<string | null>(null);
   const [ledgerHistory, setLedgerHistory] = useState<LedgerEntry[]>(() => loadStoredLedger());
-  const [dismissedAlertDigest, setDismissedAlertDigest] = useState<string>('');
-  const seenSignInIdsRef = useRef<Set<string>>(new Set());
+  const [dismissedAlertDigest, setDismissedAlertDigest] = useState<string>(() => {
+    try {
+      return window.sessionStorage.getItem('webbee.mobile.dismissed_security_alert') || '';
+    } catch {
+      return '';
+    }
+  });
+  const lastHandledSecuritySignalRef = useRef<number>(openSecuritySignal);
+
+  const dismissSecurityAlert = useCallback((digest: string) => {
+    setDismissedAlertDigest(digest);
+    try {
+      window.sessionStorage.setItem('webbee.mobile.dismissed_security_alert', digest);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   const isSignedIn = signedIn ?? authenticated ?? Boolean(token && token.trim());
   const ownVc = useVerificationCenter({
@@ -320,6 +336,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
     pollIntervalMs: 15_000,
   });
   const vc = verificationCenter ?? ownVc;
+  const vcRefresh = vc.refresh;
 
   const pendingKeySessions = useMemo(
     () => vc.sessions.filter((s) => Boolean(s.device_key?.pending_id)),
@@ -327,14 +344,16 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
   );
   const pendingKeyCount = pendingKeySessions.length;
   const signInCount = vc.signInRequests.length;
+  const incomingSharesCount = vc.incomingShares.length;
   const pendingGatesCount = vc.pendingConfirmations.length;
-  const securityBadge = pendingGatesCount + signInCount + pendingKeyCount;
+  const securityBadge = pendingGatesCount + signInCount + pendingKeyCount + incomingSharesCount;
 
   const securityLevel = useMemo<'loading' | 'urgent' | 'attention' | 'ok'>(() => {
     if (
       vc.loading &&
       vc.confirmations.length === 0 &&
       vc.signInRequests.length === 0 &&
+      vc.incomingShares.length === 0 &&
       vc.sessions.length === 0
     ) {
       return 'loading';
@@ -343,16 +362,18 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
       (g) => g.requires_panel_release || g.human_only || (typeof g.level === 'number' && g.level >= 3)
     ).length;
     if (pendingKeyCount + signInCount + urgentGates > 0) return 'urgent';
-    if (pendingGatesCount > 0) return 'attention';
+    if (pendingGatesCount + incomingSharesCount > 0) return 'attention';
     return 'ok';
   }, [
     vc.loading,
     vc.confirmations.length,
     vc.pendingConfirmations,
     vc.signInRequests.length,
+    vc.incomingShares.length,
     vc.sessions.length,
     pendingKeyCount,
     signInCount,
+    incomingSharesCount,
     pendingGatesCount,
   ]);
 
@@ -575,14 +596,16 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
     [vc, pendingKeySessions, appendLedgerEntry]
   );
 
-  // Programmatic trigger to open Security Center (e.g. from left sidebar waiting-agent alert)
+  // Programmatic trigger to open Security Center (e.g. explicit tap on a waiting-agent alert)
+  // Guard with lastHandledSecuritySignalRef and stable vcRefresh so periodic vc polls never re-open the sheet.
   useEffect(() => {
-    if (openSecuritySignal > 0) {
+    if (openSecuritySignal > lastHandledSecuritySignalRef.current) {
+      lastHandledSecuritySignalRef.current = openSecuritySignal;
       setBellOpen(false);
       setActiveSheet('security');
-      void vc.refresh();
+      void vcRefresh();
     }
-  }, [openSecuritySignal, vc]);
+  }, [openSecuritySignal, vcRefresh]);
 
   // Open Security Center or deep-link target immediately when tapping an OS/push notification
   useEffect(() => {
@@ -592,12 +615,13 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
         target.kind === SIGN_IN_NOTIFICATION_KIND ||
         target.kind === 'confirmation' ||
         target.kind === 'device_key_pending' ||
+        target.kind === 'incoming_share' ||
         target.request_id ||
         target.confirmation_id
       ) {
         setBellOpen(false);
         setActiveSheet('security');
-        void vc.refresh();
+        void vcRefresh();
         return;
       }
       if (target.conversation_id || target.agent_id || target.session_id) {
@@ -633,24 +657,10 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
       window.removeEventListener(WEBBEE_NOTIFICATION_CLICK_EVENT, onWindowClick);
       offNative?.();
     };
-  }, [vc, onOpenNotificationTarget]);
+  }, [vcRefresh, onOpenNotificationTarget]);
 
-  // Auto-open Security Center when a brand-new sign-in request arrives while using the app
-  useEffect(() => {
-    const currentIds = new Set(vc.signInRequests.map((r) => r.request_id));
-    let hasNewSignIn = false;
-    for (const id of currentIds) {
-      if (!seenSignInIdsRef.current.has(id)) {
-        hasNewSignIn = true;
-        seenSignInIdsRef.current.add(id);
-      }
-    }
-    if (hasNewSignIn && !previewMode && !activeSheet) {
-      setBellOpen(false);
-      setActiveSheet('security');
-    }
-  }, [vc.signInRequests, previewMode, activeSheet]);
-
+  // Never auto-open the full Security Center modal sheet unprompted: the header badge + compact dismissible
+  // alert banner notify the user without stealing focus from the active chat.
   const activeSecurityAlert = useMemo(() => {
     if (vc.signInRequests.length > 0) {
       const req = vc.signInRequests[0];
@@ -664,6 +674,17 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
             ? `${name} · ${req.ip}`
             : name
           : req.ip || tx('unifiedSecurityCenter.sign_in_request_unnamed'),
+      };
+    }
+    if (vc.incomingShares.length > 0) {
+      const share = vc.incomingShares[0];
+      const from = share.granted_by_label || share.granted_by || tx('securityShares.someone');
+      const label = share.resource_label || share.resource_id;
+      return {
+        digest: `share:${vc.incomingShares.map((s) => s.id).join(',')}`,
+        tone: 'warning' as const,
+        title: tx('securityShares.heading'),
+        subtitle: `${from} · ${label}`,
       };
     }
     if (pendingKeySessions.length > 0) {
@@ -687,7 +708,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
       };
     }
     return null;
-  }, [vc.signInRequests, vc.pendingConfirmations, pendingKeySessions, extra]);
+  }, [vc.signInRequests, vc.incomingShares, vc.pendingConfirmations, pendingKeySessions, extra]);
 
   const combinedLedgerRows = useMemo<LedgerEntry[]>(() => {
     const liveIds = new Set<string>();
@@ -919,7 +940,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
                 size="lg"
                 label={extra.popupDismissBtn}
                 data-testid="mobile-security-popup-dismiss"
-                onClick={() => setDismissedAlertDigest(activeSecurityAlert.digest)}
+                onClick={() => dismissSecurityAlert(activeSecurityAlert.digest)}
                 icon={<X className="h-3.5 w-3.5" />}
               />
             </div>
@@ -947,6 +968,15 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
         }
       >
         <div className="p-3">
+          {vc.incomingShares.length > 0 && (
+            <IncomingSharesPanel
+              shares={vc.incomingShares}
+              busyShareId={vc.pendingShareId}
+              compact
+              onAccept={vc.acceptIncomingShare}
+              onDecline={vc.declineIncomingShare}
+            />
+          )}
           <UnifiedSecurityCenter
             onLookupDeviceCode={lookupDeviceCode}
             canReleaseHere={canReleaseOnThisDevice()}

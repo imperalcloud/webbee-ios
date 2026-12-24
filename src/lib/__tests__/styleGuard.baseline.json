@@ -1,10 +1,8 @@
 {
-  "src/App.tsx": 1,
   "src/features/apps/AppsView.tsx": 1,
   "src/features/apps/ExtAppView.tsx": 7,
-  "src/features/auth/LoginScreen.tsx": 17,
   "src/features/byollm/ByollmTab.tsx": 4,
-  "src/features/conversations/ConversationsView.tsx": 166,
+  "src/features/conversations/ConversationsView.tsx": 126,
   "src/features/conversations/ShareChatSheet.tsx": 9,
   "src/features/conversations/TurnActivityBlock.tsx": 30,
   "src/features/marketplace/MarketplaceTab.tsx": 1,

@@ -37,7 +37,7 @@ import {
   normalizeSignInRequest,
   type LiveAgentSession,
 } from './verificationApi';
-import type { SignInRequest } from '@imperal/ui-kit/work';
+import type { CloudShareRecord, SignInRequest } from '@imperal/ui-kit/work';
 import type { ActiveSession, ConfirmationGate, DecisionRequestOptions, DeviceApproveResponse, DeviceDenyResponse, GateDecision, OrchestraRoomSummary, VerificationSnapshot } from '@imperal/ui-kit/work';
 import { tx } from '../../lib/i18n';
 
@@ -103,6 +103,11 @@ export interface UseVerificationCenterResult {
   signInRequests: SignInRequest[];
   approveSignInRequest: (requestId: string, userCode: string) => Promise<void>;
   denySignInRequest: (requestId: string) => Promise<void>;
+  /** Pending incoming share invitations awaiting acceptance in Security Center. */
+  incomingShares: CloudShareRecord[];
+  pendingShareId: string | null;
+  acceptIncomingShare: (shareId: string) => Promise<{ ok: boolean; error?: string | null }>;
+  declineIncomingShare: (shareId: string) => Promise<{ ok: boolean; error?: string | null }>;
 }
 
 const EMPTY_SNAPSHOT: VerificationSnapshot = {
@@ -149,11 +154,16 @@ export function useVerificationCenter(
   const [approvingDevice, setApprovingDevice] = useState<boolean>(false);
   const [denyingDevice, setDenyingDevice] = useState<boolean>(false);
   const [signInRequests, setSignInRequests] = useState<SignInRequest[]>([]);
+  const [incomingShares, setIncomingShares] = useState<CloudShareRecord[]>([]);
+  const [pendingShareId, setPendingShareId] = useState<string | null>(null);
   const notifiedRequestsRef = useRef<Set<string>>(new Set());
   const notifiedGatesRef = useRef<Set<string>>(new Set());
+  const notifiedSharesRef = useRef<Set<string>>(new Set());
   const initialGatesLoadedRef = useRef(false);
+  const initialSharesLoadedRef = useRef(false);
   const lastSignInNotifyRef = useRef(0);
   const decidedRequestsRef = useRef<Set<string>>(new Set());
+  const decidedSharesRef = useRef<Set<string>>(new Set());
 
   // a notification of the system, not only a card inside Security (owner 12-18): a click opens Security. Raised
   // for a request first seen on the live stream OR in the list read every 15 s (owner 12-18: the stream was
@@ -194,6 +204,20 @@ export function useVerificationCenter(
     void playWebbeeNotificationSound({ force: true });
   }, [previewMode]);
 
+  const notifyIncomingShare = useCallback((share: CloudShareRecord) => {
+    if (!isTauriEnvironment() || previewMode) return;
+    if (!share.id || notifiedSharesRef.current.has(share.id)) return;
+    notifiedSharesRef.current.add(share.id);
+    const label = share.resource_label || share.resource_id;
+    const who = share.granted_by_label || share.granted_by || tx('securityShares.someone');
+    void sendWebbeeOsNotification(
+      tx('securityShares.heading'),
+      `${who} · ${label}`.slice(0, 140),
+      { force: true, kind: 'incoming_share' }
+    );
+    void playWebbeeNotificationSound({ force: true });
+  }, [previewMode]);
+
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
 
@@ -221,10 +245,11 @@ export function useVerificationCenter(
     inFlightRef.current = true;
     setRefreshing(true);
     try {
-      // the open sign-in requests beside the snapshot; a gateway without the list keeps what was shown
-      const [next, requests] = await Promise.all([
+      // the open sign-in requests and pending incoming shares beside the snapshot
+      const [next, requests, shares] = await Promise.all([
         client.loadSnapshot(),
         client.listSignInRequests().catch(() => null),
+        client.listIncomingPendingShares().catch(() => null),
       ]);
       if (mountedRef.current) {
         setSnapshot(next);
@@ -244,6 +269,16 @@ export function useVerificationCenter(
           setSignInRequests(open);
           open.forEach(notifySignInRequest);
         }
+        if (shares) {
+          const openShares = shares.filter((s) => !decidedSharesRef.current.has(s.id));
+          setIncomingShares(openShares);
+          if (initialSharesLoadedRef.current) {
+            openShares.forEach(notifyIncomingShare);
+          } else {
+            openShares.forEach((s) => notifiedSharesRef.current.add(s.id));
+            initialSharesLoadedRef.current = true;
+          }
+        }
       }
     } finally {
       inFlightRef.current = false;
@@ -252,7 +287,7 @@ export function useVerificationCenter(
         setRefreshing(false);
       }
     }
-  }, [client, isSignedIn, notifyPendingGate, notifySignInRequest, previewMode]);
+  }, [client, isSignedIn, notifyIncomingShare, notifyPendingGate, notifySignInRequest, previewMode]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -628,7 +663,46 @@ export function useVerificationCenter(
     [snapshot.agents]
   );
 
-  const attentionCount = pendingConfirmations.length + waitingAgentsCount;
+  const answerIncomingShare = useCallback(
+    async (
+      shareId: string,
+      answer: 'accept' | 'decline'
+    ): Promise<{ ok: boolean; error?: string | null }> => {
+      setPendingShareId(shareId);
+      try {
+        if (previewMode) {
+          decidedSharesRef.current.add(shareId);
+          setIncomingShares((prev) => prev.filter((s) => s.id !== shareId));
+          return { ok: true };
+        }
+        const res = await client.answerIncomingShare(shareId, answer);
+        if (!res.ok) {
+          return { ok: false, error: res.error || tx('securityShares.action_failed') };
+        }
+        decidedSharesRef.current.add(shareId);
+        if (mountedRef.current) {
+          setIncomingShares((prev) => prev.filter((s) => s.id !== shareId));
+        }
+        void refresh();
+        return { ok: true };
+      } finally {
+        if (mountedRef.current) setPendingShareId(null);
+      }
+    },
+    [client, previewMode, refresh]
+  );
+
+  const acceptIncomingShare = useCallback(
+    (shareId: string) => answerIncomingShare(shareId, 'accept'),
+    [answerIncomingShare]
+  );
+
+  const declineIncomingShare = useCallback(
+    (shareId: string) => answerIncomingShare(shareId, 'decline'),
+    [answerIncomingShare]
+  );
+
+  const attentionCount = pendingConfirmations.length + waitingAgentsCount + incomingShares.length;
 
   return {
     snapshot,
@@ -658,5 +732,9 @@ export function useVerificationCenter(
     signInRequests,
     approveSignInRequest,
     denySignInRequest,
+    incomingShares,
+    pendingShareId,
+    acceptIncomingShare,
+    declineIncomingShare,
   };
 }

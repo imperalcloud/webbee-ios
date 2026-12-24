@@ -20,7 +20,26 @@ import { applyBrowserAuthHeader, gatewayFetch } from '../../lib/bridge';
  *   - GET  /v1/agents/live-sessions       (merged active Temporal + open tab sessions; graceful 404 fallback pre-deploy)
  */
 
-import type { ActiveSession, SessionDeviceKey, SignInRequest, CanonicalAgentState, ConfirmationDecideResponse, ConfirmationGate, DecisionRequestOptions, DeviceApproveResponse, DeviceDenyResponse, GateDecision, OrchestraAgentSession, OrchestraRoomSummary, SessionRevokeResponse, VerificationSnapshot } from '@imperal/ui-kit/work';
+import type {
+  ActiveSession,
+  CloudShareRecord,
+  SessionDeviceKey,
+  ShareGranteeKind,
+  ShareResourceType,
+  ShareRight,
+  SignInRequest,
+  CanonicalAgentState,
+  ConfirmationDecideResponse,
+  ConfirmationGate,
+  DecisionRequestOptions,
+  DeviceApproveResponse,
+  DeviceDenyResponse,
+  GateDecision,
+  OrchestraAgentSession,
+  OrchestraRoomSummary,
+  SessionRevokeResponse,
+  VerificationSnapshot,
+} from '@imperal/ui-kit/work';
 // these are the kit's (one implementation on every surface)
 import { normalizeDeviceUserCode } from '@imperal/ui-kit/work';
 export { DEFAULT_PANEL_URL, normalizeDeviceUserCode, normalizeDeviceCode, formatDeviceCodeInput } from '@imperal/ui-kit/work';
@@ -69,6 +88,80 @@ export function isValidDeviceUserCode(code: string): boolean {
   const normalized = normalizeDeviceUserCode(code);
   const compact = normalized.replace(/-/g, '');
   return compact.length >= 4 && compact.length <= 16 && /^[A-Z0-9-]+$/.test(normalized);
+}
+
+function normalizeShareResourceType(raw: unknown): ShareResourceType | null {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  switch (s) {
+    case 'conversation':
+    case 'chat':
+    case 'history':
+    case 'thread':
+      return 'conversation';
+    case 'project':
+    case 'chat_project':
+    case 'folder':
+      return 'project';
+    case 'agent':
+    case 'session':
+    case 'agent_session':
+      return 'agent';
+    case 'account':
+    case 'workspace':
+    case 'agency':
+      return 'account';
+    default:
+      return null;
+  }
+}
+
+function normalizeShareGranteeKind(raw: unknown): ShareGranteeKind {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return s === 'agent' || s === 'bot' ? 'agent' : 'user';
+}
+
+export function normalizeIncomingShareRecord(raw: unknown): CloudShareRecord | null {
+  const obj = asRecord(raw);
+  const id = asString(obj.id) ?? asString(obj.share_id) ?? asString(obj.grant_id);
+  const resourceType = normalizeShareResourceType(obj.resource_type ?? obj.kind);
+  const resourceId = asString(obj.resource_id) ?? asString(obj.target_id) ?? '';
+  if (!id || !resourceType || !resourceId) return null;
+  const granteeId =
+    asString(obj.grantee_id) ??
+    asString(obj.subject_id) ??
+    asString(obj.grantee_email) ??
+    asString(obj.email) ??
+    '';
+  const rightRaw = asString(obj.right) ?? asString(obj.role) ?? asString(obj.permission) ?? 'read';
+  const statusRaw = asString(obj.status) ?? (obj.revoked ? 'revoked' : 'active');
+  return {
+    id,
+    resource_type: resourceType,
+    resource_id: resourceId,
+    resource_label:
+      asString(obj.resource_label) ?? asString(obj.resource_title) ?? asString(obj.title) ?? null,
+    grantee_kind: normalizeShareGranteeKind(obj.grantee_kind ?? obj.grantee_type ?? obj.subject_type),
+    grantee_id: granteeId,
+    grantee_label:
+      asString(obj.grantee_label) ??
+      asString(obj.grantee_email) ??
+      asString(obj.email) ??
+      (granteeId || null),
+    right: rightRaw as ShareRight,
+    constraints:
+      obj.constraints && typeof obj.constraints === 'object' && !Array.isArray(obj.constraints)
+        ? (obj.constraints as Record<string, unknown>)
+        : null,
+    expires_at: asString(obj.expires_at) ?? null,
+    granted_by: asString(obj.granted_by) ?? asString(obj.owner_id) ?? null,
+    granted_by_label:
+      asString(obj.granted_by_label) ?? asString(obj.owner_email) ?? asString(obj.owner_label) ?? null,
+    responsible_user: asString(obj.responsible_user) ?? null,
+    direction: asString(obj.direction) ?? 'incoming',
+    status: statusRaw,
+    created_at: asString(obj.created_at) ?? null,
+    updated_at: asString(obj.updated_at) ?? null,
+  };
 }
 
 function asRecord(v: unknown): Record<string, unknown> {
@@ -936,6 +1029,63 @@ export class VerificationApiClient {
     await this.request<unknown>(`/v1/auth/cli/device/requests/${encodeURIComponent(requestId.trim())}/deny`, {
       method: 'POST',
     });
+  }
+
+  /** GET /v1/shares?direction=incoming: pending incoming share invitations for Security Center. */
+  async listIncomingPendingShares(): Promise<CloudShareRecord[]> {
+    try {
+      const raw = asRecord(
+        await this.request<unknown>('/v1/shares?direction=incoming', { method: 'GET' })
+      );
+      const rawList = Array.isArray(raw.shares)
+        ? raw.shares
+        : Array.isArray(raw.items)
+          ? raw.items
+          : [];
+      const out: CloudShareRecord[] = [];
+      for (const item of rawList) {
+        const norm = normalizeIncomingShareRecord(item);
+        if (norm && norm.status === 'pending') {
+          out.push({ ...norm, direction: 'incoming' });
+        }
+      }
+      return out;
+    } catch (err) {
+      if (
+        err instanceof VerificationApiError &&
+        (err.status === 404 || err.status === 405 || err.status === 501)
+      ) {
+        return [];
+      }
+      return [];
+    }
+  }
+
+  /** POST /v1/shares/{id}/accept | /decline: recipient's answer to a pending share invitation. */
+  async answerIncomingShare(
+    shareId: string,
+    answer: 'accept' | 'decline'
+  ): Promise<{ ok: boolean; share: CloudShareRecord | null; error?: string | null }> {
+    try {
+      const body = await this.request<unknown>(
+        `/v1/shares/${encodeURIComponent(shareId.trim())}/${answer}`,
+        { method: 'POST' }
+      );
+      const obj = asRecord(body);
+      const rawShare = 'share' in obj ? obj.share : body;
+      return { ok: true, share: normalizeIncomingShareRecord(rawShare), error: null };
+    } catch (err) {
+      return {
+        ok: false,
+        share: null,
+        error:
+          err instanceof VerificationApiError
+            ? err.detail
+            : err instanceof Error
+              ? err.message
+              : String(err),
+      };
+    }
   }
 
   /** POST /v1/auth/sessions/{session_id}/revoke */
