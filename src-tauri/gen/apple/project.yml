@@ -1,6 +1,6 @@
 name: webbee-ios
 options:
-  bundleIdPrefix: io.imperal.webbee
+  bundleIdPrefix: io.imperal.webbee.mobile
   deploymentTarget:
     iOS: 15.0
     watchOS: 10.0
@@ -12,7 +12,7 @@ settingGroups:
   app:
     base:
       PRODUCT_NAME: Webbee
-      PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee
+      PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.mobile
       DEVELOPMENT_TEAM: LU466GBQ98
       CURRENT_PROJECT_VERSION: "1"
       SWIFT_VERSION: "5.0"
@@ -69,7 +69,7 @@ targets:
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
         BGTaskSchedulerPermittedIdentifiers:
-          - io.imperal.webbee.refresh
+          - io.imperal.webbee.mobile.refresh
         UIBackgroundModes:
           - audio
           - fetch
@@ -82,6 +82,8 @@ targets:
         NSPhotoLibraryAddUsageDescription: "Webbee Mobile saves photos and media to your photo library when requested."
     entitlements:
       path: webbee-ios_iOS/webbee-ios_iOS.entitlements
+      properties:
+        aps-environment: production
     scheme:
       environmentVariables:
         RUST_BACKTRACE: full
@@ -153,7 +155,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: WebbeeIsland
-        PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.WebbeeIsland
+        PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.mobile.WebbeeIsland
         DEVELOPMENT_TEAM: LU466GBQ98
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Automatic
@@ -184,7 +186,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSMicrophoneUsageDescription: "Webbee uses the Apple Watch microphone for live voice conversations."
         WKApplication: true
-        WKCompanionAppBundleIdentifier: io.imperal.webbee
+        WKCompanionAppBundleIdentifier: io.imperal.webbee.mobile
         WKRunsIndependentlyOfCompanionApp: true
         UIBackgroundModes:
           - audio
@@ -194,7 +196,7 @@ targets:
       base:
         PRODUCT_NAME: WebbeeWatch
         SKIP_INSTALL: true
-        PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.watchkitapp
+        PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.mobile.watchkitapp
         DEVELOPMENT_TEAM: LU466GBQ98
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Automatic

@@ -45,7 +45,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         UnsafePointer<CChar>?,
         UnsafePointer<CChar>?
     ) -> Void
-    public static let bgRefreshTaskIdentifier = "io.imperal.webbee.refresh"
+    public static let bgRefreshTaskIdentifier = "io.imperal.webbee.mobile.refresh"
 
     private var rustApproveWatchCodeFn: RustApproveWatchCodeFn?
     private var rustFreeStringFn: RustFreeStringFn?
@@ -311,7 +311,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
     private func forwardApnsTokenToRust(_ tokenHex: String) {
         guard let fn = rustApnsTokenFn else { return }
         let env = detectApnsEnvironment()
-        let bundleId = Bundle.main.bundleIdentifier ?? "io.imperal.webbee"
+        let bundleId = Bundle.main.bundleIdentifier ?? "io.imperal.webbee.mobile"
         tokenHex.withCString { cTok in
             "ios".withCString { cPlat in
                 env.withCString { cEnv in

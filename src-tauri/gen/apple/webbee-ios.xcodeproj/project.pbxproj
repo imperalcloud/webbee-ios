@@ -43,6 +43,7 @@
 		D7B02156CD2813286EA4D0AC /* WebbeeLiveActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 668737AC9FE0BC615B52A7C4 /* WebbeeLiveActivityAttributes.swift */; };
 		D7C156374A3EC907A492F54A /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 62A1E66A60FB1244EA8C89E0 /* AVFoundation.framework */; };
 		DA492CDD6B1DF865F25F3A8F /* WatchConnectivity.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 20F64312819B899B4F511BFB /* WatchConnectivity.framework */; };
+		DC3D275CE5E63798DA2E09FE /* BackgroundTasks.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 098AAC8D2DF1ED5EF439BF10 /* BackgroundTasks.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
 		DCB3004F8992709CA65C95EE /* WatchKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6ED5F43DC6E106045C6AC92B /* WatchKit.framework */; };
 		DD5D81C1FD9545BE2647615E /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 2872FB169EAA8ACB446B2E68 /* libapp.a */; };
 		DF936F41EFBF53FA6988B365 /* WebbeeWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 369138FD7B4C86AFDA1ECD2D /* WebbeeWatchApp.swift */; };
@@ -95,6 +96,7 @@
 
 /* Begin PBXFileReference section */
 		04E01C70F740A8488B8CF2FC /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		098AAC8D2DF1ED5EF439BF10 /* BackgroundTasks.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = BackgroundTasks.framework; path = System/Library/Frameworks/BackgroundTasks.framework; sourceTree = SDKROOT; };
 		0C2DED1DD28653D26469DFD3 /* WatchConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConfig.swift; sourceTree = "<group>"; };
 		0E560A66C2798F9A29D1F050 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		0F5E8D3EBA16A574FEDEC636 /* WatchDeviceKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchDeviceKey.swift; sourceTree = "<group>"; };
@@ -133,6 +135,7 @@
 		A29D464069A393861777D59F /* WebbeeIslandBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebbeeIslandBundle.swift; sourceTree = "<group>"; };
 		A371C8C89B801FD7D94539FA /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		A7605505A6ABED7E3B23B5C8 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
+		A9499D1A5F40CC6ECCC062C0 /* hub_events.rs */ = {isa = PBXFileReference; path = hub_events.rs; sourceTree = "<group>"; };
 		AFD86830CDB940422618A122 /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
 		B77E0FE7F601F7BF8AED6ACC /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
 		BC7520DAB8146352C7437945 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
@@ -155,6 +158,7 @@
 			files = (
 				DD5D81C1FD9545BE2647615E /* libapp.a in Frameworks */,
 				2BB45529332D7F5D4392BE3C /* ActivityKit.framework in Frameworks */,
+				DC3D275CE5E63798DA2E09FE /* BackgroundTasks.framework in Frameworks */,
 				D7C156374A3EC907A492F54A /* AVFoundation.framework in Frameworks */,
 				D39CD24D0B5C74A0645627CF /* CoreGraphics.framework in Frameworks */,
 				911A2C2782DE1A78C5C733C7 /* LocalAuthentication.framework in Frameworks */,
@@ -250,6 +254,7 @@
 			children = (
 				21107DD1B48FAD3F5FB4DDE8 /* ActivityKit.framework */,
 				62A1E66A60FB1244EA8C89E0 /* AVFoundation.framework */,
+				098AAC8D2DF1ED5EF439BF10 /* BackgroundTasks.framework */,
 				4DC917779FF915AF88935B7A /* CoreGraphics.framework */,
 				2872FB169EAA8ACB446B2E68 /* libapp.a */,
 				12E576BD23ED384ED5D5B45B /* LocalAuthentication.framework */,
@@ -301,6 +306,7 @@
 				8703F187C79087CA4EFB3EF8 /* device_key.rs */,
 				F056B5AAFBD9FEB7DFE5A454 /* gateway.rs */,
 				D3A3B43382FFF35E1D8C52A3 /* http_proxy.rs */,
+				A9499D1A5F40CC6ECCC062C0 /* hub_events.rs */,
 				1F61BFA5824027020F81EBB1 /* keychain.rs */,
 				A7605505A6ABED7E3B23B5C8 /* lib.rs */,
 				DDFF77C396DFE9EA978809E0 /* mobile_bridge.rs */,
@@ -339,14 +345,14 @@
 			path = WebbeeWatch;
 			sourceTree = "<group>";
 		};
-		"TEMP_20B3DEB3-2AC8-4BEF-B21C-AEA31CC10A4D" /* arm64 */ = {
+		"TEMP_BE9E2FAD-D79E-40F1-98AA-CCFDEF37C9FC" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = arm64;
 			sourceTree = "<group>";
 		};
-		"TEMP_650FE50A-507E-474A-80C5-29024A6A568A" /* x86_64 */ = {
+		"TEMP_DBC42EF4-4403-40D1-B6C6-ADD0C46C0383" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -695,7 +701,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.WebbeeIsland;
+				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.mobile.WebbeeIsland;
 				PRODUCT_NAME = WebbeeIsland;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -730,7 +736,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee;
+				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.mobile;
 				PRODUCT_MODULE_NAME = WebbeeIOS;
 				PRODUCT_NAME = Webbee;
 				SDKROOT = iphoneos;
@@ -755,7 +761,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.WebbeeIsland;
+				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.mobile.WebbeeIsland;
 				PRODUCT_NAME = WebbeeIsland;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -773,7 +779,7 @@
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WebbeeWatch/Info.plist;
-				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.mobile.watchkitapp;
 				PRODUCT_NAME = WebbeeWatch;
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;
@@ -810,7 +816,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee;
+				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.mobile;
 				PRODUCT_MODULE_NAME = WebbeeIOS;
 				PRODUCT_NAME = Webbee;
 				SDKROOT = iphoneos;
@@ -829,7 +835,7 @@
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WebbeeWatch/Info.plist;
-				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.watchkitapp;
+				PRODUCT_BUNDLE_IDENTIFIER = io.imperal.webbee.mobile.watchkitapp;
 				PRODUCT_NAME = WebbeeWatch;
 				SDKROOT = watchos;
 				SKIP_INSTALL = YES;

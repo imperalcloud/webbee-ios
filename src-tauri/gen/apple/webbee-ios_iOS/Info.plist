@@ -42,7 +42,7 @@
 	<true/>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>io.imperal.webbee.refresh</string>
+		<string>io.imperal.webbee.mobile.refresh</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>

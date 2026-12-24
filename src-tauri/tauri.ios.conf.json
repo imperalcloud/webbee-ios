@@ -1,6 +1,6 @@
 {
   "productName": "Webbee Mobile",
-  "identifier": "io.imperal.webbee",
+  "identifier": "io.imperal.webbee.mobile",
   "bundle": {
     "iOS": {
       "developmentTeam": "LU466GBQ98",
