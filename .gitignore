@@ -20,3 +20,10 @@ src-tauri/gen/apple/webbee-ios.xcodeproj/xcuserdata/
 
 # Local diagnostic screenshots
 screenshots/
+live-*.png
+
+# Apple signing certificates, keys & provisioning profiles
+*.p8
+*.p12
+*.cer
+*.mobileprovision

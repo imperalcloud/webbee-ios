@@ -28,6 +28,9 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
     @Published var currentGuideText: String = ""
     @Published var activityItems: [WatchActivityItem] = []
     @Published var isFullDuplexWS: Bool = false
+    @Published var isMarathonWorking: Bool = false
+    @Published var isSteeringMicActive: Bool = false
+    @Published var queuedSteerText: String = ""
     @Published var conversationId: String? = nil
     @Published var turnCount: Int = 0
 
@@ -129,15 +132,20 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
 
     private func configurePcmMicCallbacks() {
         pcmMic.onAudioLevel = { [weak self] level in
-            guard let self, self.phase == .listening else { return }
+            guard let self, self.phase == .listening || self.isSteeringMicActive else { return }
             self.audioLevel = level
         }
         pcmMic.onPcm16Chunk = { [weak self] data in
-            guard let self, self.phase == .listening, self.liveWS.isConnected else { return }
+            guard let self, (self.phase == .listening || self.isSteeringMicActive), self.liveWS.isConnected else { return }
             self.liveWS.sendPcm16(data)
         }
         pcmMic.onVadUtteranceEnd = { [weak self] in
-            guard let self, self.phase == .listening, self.settings.mode == .live else { return }
+            guard let self else { return }
+            if self.isSteeringMicActive {
+                self.commitWsSteerUtterance()
+                return
+            }
+            guard self.phase == .listening, self.settings.mode == .live else { return }
             self.commitWsUtterance()
         }
     }
@@ -157,10 +165,24 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 self.lastUserText = clean
             }
         }
-        liveWS.onSttFinal = { [weak self] text, _ in
+        liveWS.onSttFinal = { [weak self] text, _, steered in
             guard let self, !self.isStoppedManually else { return }
+            if steered {
+                self.isSteeringMicActive = false
+                if !text.isEmpty {
+                    self.queuedSteerText = text
+                    self.lastUserText = text
+                    self.playHaptic(.click)
+                }
+                return
+            }
             if text.isEmpty {
+                if self.isSteeringMicActive {
+                    self.isSteeringMicActive = false
+                    return
+                }
                 self.wsTurnActive = false
+                self.isMarathonWorking = false
                 if self.settings.mode == .live {
                     self.startListening()
                 } else {
@@ -170,17 +192,22 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             }
             self.lastUserText = text
             self.phase = .thinking
+            self.isMarathonWorking = true
             self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel("thinking", isRu: self.isRu)
         }
         liveWS.onTurnStart = { [weak self] evt in
             guard let self, !self.isStoppedManually else { return }
             self.wsTurnActive = true
+            self.isMarathonWorking = true
+            self.isSteeringMicActive = false
+            self.queuedSteerText = ""
             self.wsActiveTurnSeq = evt.turnSeq
             self.wsTurnHasAudio = false
             self.lastReplyText = ""
             self.currentGuideText = ""
             self.activityItems = []
             self.spokenGuideTexts.removeAll()
+            self.beginKeepAliveSession()
             if let cid = evt.conversationId, !cid.isEmpty {
                 self.conversationId = cid
             }
@@ -195,7 +222,61 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
         }
         liveWS.onPhase = { [weak self] phaseName, _ in
             guard let self, !self.isStoppedManually else { return }
-            self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(phaseName, isRu: self.isRu)
+            if !self.isSteeringMicActive {
+                self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(phaseName, isRu: self.isRu)
+            }
+        }
+        liveWS.onProgress = { [weak self] evt in
+            guard let self, !self.isStoppedManually else { return }
+            self.beginKeepAliveSession()
+            if let p = evt.phase, !p.isEmpty, !self.isSteeringMicActive {
+                self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(p, isRu: self.isRu)
+            }
+            if let txt = evt.text, !txt.isEmpty {
+                self.currentGuideText = txt
+            }
+            let doneFlag: Bool? = evt.status == "done" ? true : (evt.status == "error" ? false : nil)
+            if let tool = evt.tool, !tool.isEmpty {
+                self.applyActivityEvent(WatchTurnActivityEvent(
+                    phase: evt.phase,
+                    toolId: "ws-tool-\(tool)",
+                    toolName: tool,
+                    toolSummary: evt.text,
+                    toolOk: doneFlag
+                ))
+            } else if let step = evt.step, !step.isEmpty {
+                self.applyActivityEvent(WatchTurnActivityEvent(
+                    phase: evt.phase,
+                    stepId: "ws-step-\(step)",
+                    stepLabel: evt.text ?? step,
+                    stepOk: doneFlag
+                ))
+            }
+        }
+        liveWS.onHeartbeat = { [weak self] evt in
+            guard let self, !self.isStoppedManually else { return }
+            self.beginKeepAliveSession()
+            if let p = evt.phase, !p.isEmpty, !self.isSteeringMicActive {
+                self.livePhaseLabel = WatchTurnTextFormatter.formatPhaseLabel(p, isRu: self.isRu)
+            }
+        }
+        liveWS.onSteerAck = { [weak self] text, _ in
+            guard let self, !self.isStoppedManually else { return }
+            self.isSteeringMicActive = false
+            if !text.isEmpty {
+                self.queuedSteerText = text
+                let already = self.activityItems.contains { $0.kind == .guide && $0.label == text }
+                if !already {
+                    self.appendActivityItem(WatchActivityItem(
+                        id: "steer-\(self.activityItems.count)-\(text.hashValue)",
+                        kind: .guide,
+                        label: text,
+                        detail: self.isRu ? "Уточнение принято" : "Follow-up queued",
+                        ok: true
+                    ))
+                }
+                self.playHaptic(.click)
+            }
         }
         liveWS.onSay = { [weak self] sayText, _ in
             guard let self, !self.isStoppedManually else { return }
@@ -229,6 +310,12 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             self.sseObserverTask?.cancel()
             self.sseObserverTask = nil
             self.wsTurnActive = false
+            self.isMarathonWorking = false
+            if self.isSteeringMicActive {
+                self.pcmMic.stop()
+                self.isSteeringMicActive = false
+            }
+            self.queuedSteerText = ""
             if self.isStoppedManually || evt.cancelled {
                 return
             }
@@ -262,6 +349,9 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             NSLog("[WebbeeWatch] WS live error: %@", message)
             if self.wsTurnActive {
                 self.wsTurnActive = false
+                self.isMarathonWorking = false
+                self.isSteeringMicActive = false
+                self.queuedSteerText = ""
                 self.sseObserverTask?.cancel()
                 self.sseObserverTask = nil
                 self.speaker.interrupt()
@@ -269,11 +359,36 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                 self.playHaptic(.failure)
             }
         }
-        liveWS.onDisconnect = { [weak self] reason in
+        liveWS.onDisconnect = { [weak self] closeCode, reason in
             guard let self else { return }
             self.isFullDuplexWS = false
+            self.isMarathonWorking = false
+            self.isSteeringMicActive = false
+            self.queuedSteerText = ""
             if let reason {
-                NSLog("[WebbeeWatch] WS live disconnected: %@", reason)
+                NSLog("[WebbeeWatch] WS live disconnected (code=%d): %@", closeCode ?? 0, reason)
+            }
+            if closeCode == 4401 || closeCode == 4403 {
+                self.wsTurnActive = false
+                self.sseObserverTask?.cancel()
+                self.sseObserverTask = nil
+                self.pcmMic.stop()
+                self.speaker.interrupt()
+                self.endKeepAliveSession()
+                let msg = closeCode == 4401
+                    ? (self.isRu ? "Сессия истекла или отозвана (4401)" : "Session expired or revoked (4401)")
+                    : (self.isRu ? "Нет доступа к голосу (4403)" : "Voice access forbidden (4403)")
+                self.phase = .error(msg)
+                self.playHaptic(.failure)
+                if closeCode == 4401 {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if await self.authStore.ensureFreshAccessToken(force: true) == nil {
+                            self.authStore.handleTerminalAuthRevocation(reason: msg)
+                        }
+                    }
+                }
+                return
             }
             if self.phase == .listening && !self.isStoppedManually {
                 self.pcmMic.stop()
@@ -483,9 +598,47 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                     finishFallbackRecordingAndProcess()
                 }
             }
-        case .transcribing, .thinking, .speaking:
+        case .thinking:
+            if isFullDuplexWS && liveWS.isConnected && wsTurnActive {
+                toggleFollowUpQuestion()
+            } else {
+                stopAll()
+            }
+        case .transcribing, .speaking:
             stopAll()
         }
+    }
+
+    /// Streams a non-cancelling follow-up question into the active marathon task over WS `/v1/voice/live`.
+    func toggleFollowUpQuestion() {
+        guard isFullDuplexWS && liveWS.isConnected && wsTurnActive else { return }
+        if isSteeringMicActive {
+            commitWsSteerUtterance()
+            return
+        }
+        do {
+            beginKeepAliveSession()
+            try pcmMic.start(
+                liveMode: true,
+                silenceSeconds: settings.vadPause.silenceSeconds
+            )
+            isSteeringMicActive = true
+            audioLevel = 0.08
+            livePhaseLabel = isRu ? "Слушаю уточнение…" : "Listening for follow-up…"
+            playHaptic(.start)
+        } catch {
+            NSLog("[WebbeeWatch] toggleFollowUpQuestion mic error: %@", error.localizedDescription)
+            isSteeringMicActive = false
+            playHaptic(.failure)
+        }
+    }
+
+    private func commitWsSteerUtterance() {
+        pcmMic.stop()
+        isSteeringMicActive = false
+        audioLevel = 0
+        livePhaseLabel = isRu ? "Передаю уточнение…" : "Sending follow-up…"
+        liveWS.sendUtteranceEnd()
     }
 
     func setMode(_ newMode: WatchVoiceMode) {
@@ -524,6 +677,9 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
             liveWS.sendBargeIn()
         }
         wsTurnActive = false
+        isMarathonWorking = false
+        isSteeringMicActive = false
+        queuedSteerText = ""
         activeTask?.cancel()
         activeTask = nil
         replayTask?.cancel()
@@ -695,8 +851,11 @@ final class WatchVoiceSession: NSObject, ObservableObject, AVAudioRecorderDelega
                     token: token,
                     ticket: ticketInfo?.ticket,
                     wsUrlOverride: ticketInfo?.wsUrl,
+                    wsPathOverride: ticketInfo?.wsPath,
                     conversationId: currentConvId,
                     voice: selectedVoice.isEmpty ? nil : selectedVoice,
+                    mode: "marathon",
+                    bargeInMode: "steer",
                     timeoutSeconds: 4.5
                 )
                 try Task.checkCancellation()

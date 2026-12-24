@@ -3,8 +3,9 @@
 
 import { detectPlatform } from '../features/mobile/platform';
 import { invokeCommand, isTauriEnvironment } from './bridge';
+import { IMPERAL_APP_VERSION } from './imperalConfig';
 
-export const WEBBEE_MOBILE_APP_VERSION = '0.2.2';
+export const WEBBEE_MOBILE_APP_VERSION = IMPERAL_APP_VERSION;
 
 export type CanonicalDeviceType = 'mobile' | 'watch' | 'desktop' | 'web';
 

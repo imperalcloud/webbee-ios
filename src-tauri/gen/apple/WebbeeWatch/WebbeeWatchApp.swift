@@ -18,6 +18,8 @@ struct WatchRootView: View {
     @StateObject private var voice: WatchVoiceSession
     @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
+    @State private var showAccountEditor = false
+    @State private var accountDraft = ""
     @State private var previewApplied = false
 
     init(authStore: WatchAuthStore, settings: WatchSettingsStore) {
@@ -59,6 +61,62 @@ struct WatchRootView: View {
         }
         .sheet(isPresented: $showSettings) {
             WatchSettingsView(authStore: authStore, settings: settings, voice: voice)
+        }
+        .sheet(isPresented: $showAccountEditor) {
+            watchAccountEditorSheet
+        }
+    }
+
+    private var watchAccountEditorSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 8) {
+                    Text(
+                        isRu
+                            ? "Укажи email или ник Imperal, чтобы запрос входа пришёл на твои устройства."
+                            : "Enter your Imperal email or nickname so sign-in alerts reach your devices."
+                    )
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+
+                    TextField(
+                        isRu ? "email или ник" : "email or nickname",
+                        text: $accountDraft
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled(true)
+                    .font(.footnote)
+
+                    Button {
+                        authStore.setManualSignInAccount(accountDraft)
+                        showAccountEditor = false
+                    } label: {
+                        Text(isRu ? "Сохранить" : "Save")
+                            .font(.footnote.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+
+                    if !authStore.effectiveSignInAccount.isEmpty {
+                        Button(role: .destructive) {
+                            accountDraft = ""
+                            authStore.setManualSignInAccount("")
+                            showAccountEditor = false
+                        } label: {
+                            Text(isRu ? "Сбросить" : "Clear")
+                                .font(.caption2.weight(.medium))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+            }
+            .navigationTitle(isRu ? "Аккаунт" : "Account")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 
@@ -118,15 +176,44 @@ struct WatchRootView: View {
                 case .idle:
                     Text(
                         isRu
-                            ? "Войди по коду или синхр. iPhone."
-                            : "Sign in with code or sync iPhone."
+                            ? "Отдельная сессия часов: войди по коду или через iPhone."
+                            : "Independent Watch session: sign in with code or via iPhone."
                     )
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
 
                     Button {
-                        authStore.startStandaloneDeviceSignIn()
+                        accountDraft = authStore.effectiveSignInAccount
+                        showAccountEditor = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.crop.circle")
+                                .font(.caption2)
+                                .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                            Text(
+                                authStore.effectiveSignInAccount.isEmpty
+                                    ? (isRu ? "Указать аккаунт" : "Set account")
+                                    : authStore.effectiveSignInAccount
+                            )
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            Spacer(minLength: 2)
+                            Image(systemName: "pencil")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.09))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        authStore.startStandaloneDeviceSignIn(autoApproveViaPhone: false)
                     } label: {
                         Label(
                             isRu ? "Войти по коду" : "Sign in with Code",
@@ -139,13 +226,13 @@ struct WatchRootView: View {
                     .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
 
                     Button {
-                        authStore.requestSyncFromPhone()
+                        authStore.pairViaPairedPhone()
                     } label: {
                         Label(
                             authStore.isSyncing
-                                ? (isRu ? "Синхронизация…" : "Syncing…")
-                                : (isRu ? "Синхр. iPhone" : "Sync iPhone"),
-                            systemImage: "arrow.triangle.2.circlepath"
+                                ? (isRu ? "Подтверждение…" : "Approving…")
+                                : (isRu ? "Войти через iPhone" : "Pair via iPhone"),
+                            systemImage: "iphone.and.arrow.forward"
                         )
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
@@ -188,6 +275,18 @@ struct WatchRootView: View {
                             .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
+
+                        if !authStore.effectiveSignInAccount.isEmpty {
+                            Text(
+                                isRu
+                                    ? "Запрос: \(authStore.effectiveSignInAccount)"
+                                    : "Sent to: \(authStore.effectiveSignInAccount)"
+                            )
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        }
 
                         HStack(spacing: 4) {
                             ProgressView()
@@ -381,9 +480,9 @@ struct WatchRootView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(statusLabel)
 
-                // Live equalizer bars while listening or speaking
-                if voice.phase == .listening || voice.phase == .speaking {
-                    WatchAudioBars(level: voice.audioLevel, tint: orbSecondaryColor)
+                // Live equalizer bars while listening, speaking, or steering a marathon turn
+                if voice.phase == .listening || voice.phase == .speaking || voice.isSteeringMicActive {
+                    WatchAudioBars(level: voice.audioLevel, tint: voice.isSteeringMicActive ? Color(red: 0.94, green: 0.27, blue: 0.38) : orbSecondaryColor)
                         .frame(height: 10)
                 }
 
@@ -394,6 +493,57 @@ struct WatchRootView: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .minimumScaleFactor(0.8)
+
+                // Marathon controls while Webbee is working: ask a follow-up question without cancelling, or stop
+                if voice.phase == .thinking && voice.isFullDuplexWS {
+                    HStack(spacing: 6) {
+                        Button {
+                            voice.toggleFollowUpQuestion()
+                        } label: {
+                            Label(
+                                voice.isSteeringMicActive
+                                    ? (isRu ? "Отправить" : "Send")
+                                    : (isRu ? "Уточнить" : "Follow-up"),
+                                systemImage: voice.isSteeringMicActive ? "arrow.up.circle.fill" : "mic.fill"
+                            )
+                            .font(.caption2.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(
+                            voice.isSteeringMicActive
+                                ? Color(red: 0.94, green: 0.27, blue: 0.38)
+                                : Color(red: 0.42, green: 0.39, blue: 1.0)
+                        )
+                        .controlSize(.mini)
+
+                        Button {
+                            voice.stopAll()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 10, weight: .bold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .accessibilityLabel(isRu ? "Остановить" : "Stop")
+                    }
+                }
+
+                if !voice.queuedSteerText.isEmpty && voice.phase == .thinking {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                        Text(voice.queuedSteerText)
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.9))
+                            .lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
 
                 // Live Guide commentary & action steps feed (eliminates blind waiting on Watch)
                 if !voice.currentGuideText.isEmpty || !voice.activityItems.isEmpty {

@@ -2,6 +2,7 @@
 // Persists local desktop preferences atomically in ~/.imperal/desktop-settings.json (mode 0600)
 // while keeping cloud profile/notification/coding_remote settings synchronized via auth.imperal.io.
 
+use crate::config::{DEFAULT_GATEWAY_URL, DEFAULT_PANEL_URL};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -13,7 +14,6 @@ static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 pub fn set_app_data_dir(dir: PathBuf) {
     let _ = APP_DATA_DIR.set(dir);
 }
-use url::Url;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -72,14 +72,15 @@ pub struct DesktopSettings {
     pub coding_remote_sync: bool,
     pub compact_sidebar: bool,
     pub onboarding_completed: bool,
+    pub last_account: String,
     pub enabled_modules: DesktopEnabledModules,
 }
 
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
-            gateway_url: "https://auth.imperal.io".to_string(),
-            panel_url: "https://panel.imperal.io".to_string(),
+            gateway_url: DEFAULT_GATEWAY_URL.to_string(),
+            panel_url: DEFAULT_PANEL_URL.to_string(),
             theme: "system".to_string(),
             language: "en".to_string(),
             default_agent_mode: "default".to_string(),
@@ -101,37 +102,26 @@ impl Default for DesktopSettings {
             coding_remote_sync: true,
             compact_sidebar: true,
             onboarding_completed: false,
+            last_account: String::new(),
             enabled_modules: DesktopEnabledModules::default(),
         }
     }
 }
 
 pub fn validate_gateway_url(url: &str) -> Result<(), String> {
-    let trimmed = url.trim();
-    let parsed = Url::parse(trimmed).map_err(|_| "Invalid gateway URL format".to_string())?;
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost")) {
-                Ok(())
-            } else {
-                Err("HTTP gateway is only allowed for localhost or 127.0.0.1".to_string())
-            }
-        }
-        _ => Err("Gateway URL must use https:// or local http://127.0.0.1".to_string()),
-    }
+    crate::config::validate_configured_url(url)
 }
 
 pub fn sanitize_settings(mut s: DesktopSettings) -> Result<DesktopSettings, String> {
     s.gateway_url = s.gateway_url.trim().trim_end_matches('/').to_string();
     if s.gateway_url.is_empty() {
-        s.gateway_url = "https://auth.imperal.io".to_string();
+        s.gateway_url = DEFAULT_GATEWAY_URL.to_string();
     }
     validate_gateway_url(&s.gateway_url)?;
 
     s.panel_url = s.panel_url.trim().trim_end_matches('/').to_string();
     if s.panel_url.is_empty() {
-        s.panel_url = "https://panel.imperal.io".to_string();
+        s.panel_url = DEFAULT_PANEL_URL.to_string();
     }
     validate_gateway_url(&s.panel_url)?;
 
@@ -160,6 +150,7 @@ pub fn sanitize_settings(mut s: DesktopSettings) -> Result<DesktopSettings, Stri
     }
     s.editor_font_size = s.editor_font_size.clamp(10, 24);
     s.terminal_shell = s.terminal_shell.trim().to_string();
+    s.last_account = s.last_account.trim().chars().take(254).collect();
     Ok(s)
 }
 
@@ -218,6 +209,33 @@ fn write_atomic_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), Stri
     Ok(())
 }
 
+/// Updates ONLY the non-secret `last_account` hint (email or nickname, never tokens)
+/// in `desktop-settings.json` so WatchConnectivity can pre-fill the account on Apple Watch
+/// for gateway `POST /v1/auth/cli/device/authorize` sign-in request routing.
+pub fn sync_last_account_sync(account: Option<&str>) {
+    #[cfg(test)]
+    {
+        let _ = account;
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        let normalized: String = account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(254).collect())
+            .unwrap_or_default();
+        let mut current = load_settings_sync();
+        if current.last_account == normalized {
+            return;
+        }
+        current.last_account = normalized;
+        if let Some(path) = settings_file_path() {
+            let _ = write_atomic_json(&path, &current);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn get_desktop_settings() -> Result<DesktopSettings, String> {
     Ok(load_settings_sync())
@@ -225,7 +243,13 @@ pub async fn get_desktop_settings() -> Result<DesktopSettings, String> {
 
 #[tauri::command]
 pub async fn save_desktop_settings(settings: DesktopSettings) -> Result<DesktopSettings, String> {
-    let clean = sanitize_settings(settings)?;
+    let mut clean = sanitize_settings(settings)?;
+    if clean.last_account.is_empty() {
+        let existing = load_settings_sync().last_account;
+        if !existing.is_empty() {
+            clean.last_account = existing;
+        }
+    }
     if let Some(path) = settings_file_path() {
         write_atomic_json(&path, &clean)?;
     }

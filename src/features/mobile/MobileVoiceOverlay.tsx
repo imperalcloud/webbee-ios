@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, PhoneOff, Radio, Square, Volume2, X } from 'lucide-react';
+import { Mic, MicOff, PhoneOff, Radio, Send, Square, Terminal, Volume2, X } from 'lucide-react';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { invokeCommand, isTauriEnvironment, listenEvent, type UnlistenFn } from '../../lib/bridge';
 import { api } from '../../lib/api';
@@ -26,6 +26,7 @@ import {
   type VoicePlaybackSpeed,
 } from './mobileVoice';
 import { VoiceEqualizer } from '@imperal/ui-kit/work';
+import { Button, IconButton, SegmentedControl } from '@imperal/ui-kit/controls';
 import {
   SentenceStreamChunker,
   StreamingVoiceSpeaker,
@@ -87,6 +88,16 @@ const COPY: Record<
     noSpeech: string;
     close: string;
     wsBadge: string;
+    marathonBadge: string;
+    followUpVoice: string;
+    sendFollowUp: string;
+    followUpPlaceholder: string;
+    followUpQueued: string;
+    stopTask: string;
+    tapToFollowUp: string;
+    listeningFollowUp: string;
+    sendingFollowUp: string;
+    liveSessionStream: string;
   }
 > = {
   en: {
@@ -112,6 +123,16 @@ const COPY: Record<
     noSpeech: 'Could not hear speech. Try again.',
     close: 'Close',
     wsBadge: 'HD Live',
+    marathonBadge: 'Marathon',
+    followUpVoice: 'Follow-up',
+    sendFollowUp: 'Send',
+    followUpPlaceholder: 'Ask a follow-up while Webbee works…',
+    followUpQueued: 'Follow-up queued',
+    stopTask: 'Stop',
+    tapToFollowUp: 'Tap orb to ask a follow-up without stopping',
+    listeningFollowUp: 'Listening for follow-up…',
+    sendingFollowUp: 'Sending follow-up…',
+    liveSessionStream: 'Live Session',
   },
   ru: {
     title: 'Живой разговор',
@@ -136,6 +157,16 @@ const COPY: Record<
     noSpeech: 'Речь не распознана. Попробуйте снова.',
     close: 'Закрыть',
     wsBadge: 'Live WS',
+    marathonBadge: 'Марафон',
+    followUpVoice: 'Уточнить',
+    sendFollowUp: 'Отправить',
+    followUpPlaceholder: 'Уточнить по ходу работы…',
+    followUpQueued: 'Уточнение принято',
+    stopTask: 'Стоп',
+    tapToFollowUp: 'Нажмите на сферу, чтобы уточнить без отмены',
+    listeningFollowUp: 'Слушаю уточнение…',
+    sendingFollowUp: 'Передаю уточнение…',
+    liveSessionStream: 'Стрим сессии',
   },
 };
 
@@ -173,11 +204,19 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
   const [liveTurnPhase, setLiveTurnPhase] = useState<string | null>(null);
   const [liveActivities, setLiveActivities] = useState<ActivityGroupEntry[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
+  const [isMarathonWorking, setIsMarathonWorking] = useState(false);
+  const [isSteeringVoice, setIsSteeringVoice] = useState(false);
+  const [steerDraft, setSteerDraft] = useState('');
+  const [queuedSteerText, setQueuedSteerText] = useState('');
+  const [mirrorSessionId, setMirrorSessionId] = useState<string | null>(null);
+  const [mirrorLines, setMirrorLines] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const recorderRef = useRef<MobileVoiceRecorder | null>(null);
   const fullDuplexMicRef = useRef<FullDuplexLiveMic | null>(null);
   const wsClientRef = useRef<LiveVoiceWsClient | null>(null);
+  const isSteeringVoiceRef = useRef(false);
+  const isMarathonWorkingRef = useRef(false);
   const wsAudioQueueRef = useRef<Promise<void>>(Promise.resolve());
   const wsTurnSeqRef = useRef<number>(0);
   const wsTurnTtsStartedRef = useRef<boolean>(false);
@@ -246,6 +285,12 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     wsClientRef.current?.close();
     wsClientRef.current = null;
     setWsConnected(false);
+    isMarathonWorkingRef.current = false;
+    setIsMarathonWorking(false);
+    isSteeringVoiceRef.current = false;
+    setIsSteeringVoice(false);
+    setSteerDraft('');
+    setQueuedSteerText('');
     fullDuplexMicRef.current?.stop();
     fullDuplexMicRef.current = null;
     recorderRef.current?.cancel();
@@ -788,7 +833,10 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
           fetchTicket: fetchLiveVoiceTicket,
           conversationId: conversationIdRef.current,
           voice: voiceId,
-          surface: 'ios-phone',
+          surface: 'ios',
+          mode: 'marathon',
+          bargeInMode: 'steer',
+          sessionId: mirrorSessionId,
           connectTimeoutMs: 5_000,
           callbacks: {
             onReady: (evt) => {
@@ -803,14 +851,32 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               if (!openRef.current || wsClientRef.current !== client) return;
               setLivePartialUserText(text);
             },
-            onSttFinal: (text) => {
+            onSttFinal: (text, _turnSeq, meta) => {
               if (!openRef.current || wsClientRef.current !== client) return;
               setLivePartialUserText('');
+              if (meta?.steered) {
+                isSteeringVoiceRef.current = false;
+                setIsSteeringVoice(false);
+                if (text) {
+                  setQueuedSteerText(text);
+                  setLastUserText(text);
+                }
+                return;
+              }
               if (text) {
                 setLastUserText(text);
+                isMarathonWorkingRef.current = true;
+                setIsMarathonWorking(true);
                 setPhase('thinking');
               } else {
+                if (isSteeringVoiceRef.current) {
+                  isSteeringVoiceRef.current = false;
+                  setIsSteeringVoice(false);
+                  return;
+                }
                 processingRef.current = false;
+                isMarathonWorkingRef.current = false;
+                setIsMarathonWorking(false);
                 if (modeRef.current === 'live') {
                   resumeLiveCapture(220);
                 } else {
@@ -828,6 +894,11 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               spokenGuidesRef.current.clear();
               guideSpeakerRef.current?.interrupt();
               guideSpeakerRef.current = null;
+              isMarathonWorkingRef.current = true;
+              setIsMarathonWorking(true);
+              isSteeringVoiceRef.current = false;
+              setIsSteeringVoice(false);
+              setQueuedSteerText('');
               setLastReplyText('');
               setLiveGuideText('');
               setLiveActivities([]);
@@ -848,6 +919,23 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               if (p === 'speaking') {
                 setPhase('speaking');
               }
+            },
+            onProgress: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (evt.turnSeq && wsTurnSeqRef.current && evt.turnSeq !== wsTurnSeqRef.current) return;
+              if (evt.phase) setLiveTurnPhase(evt.phase);
+              if (evt.text) setLiveGuideText(evt.text);
+            },
+            onHeartbeat: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              if (evt.turnSeq && wsTurnSeqRef.current && evt.turnSeq !== wsTurnSeqRef.current) return;
+              if (evt.phase) setLiveTurnPhase(evt.phase);
+            },
+            onSteerAck: (evt) => {
+              if (!openRef.current || wsClientRef.current !== client) return;
+              isSteeringVoiceRef.current = false;
+              setIsSteeringVoice(false);
+              if (evt.text) setQueuedSteerText(evt.text);
             },
             onSay: (sayText, turnSeq) => {
               if (!openRef.current || wsClientRef.current !== client) return;
@@ -943,6 +1031,11 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
                   }
                   wsTurnTtsStartedRef.current = false;
                   processingRef.current = false;
+                  isMarathonWorkingRef.current = false;
+                  setIsMarathonWorking(false);
+                  isSteeringVoiceRef.current = false;
+                  setIsSteeringVoice(false);
+                  setQueuedSteerText('');
                   if (evt.cancelled) {
                     return;
                   }
@@ -964,19 +1057,36 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               if (processingRef.current) {
                 stopParallelSse();
                 processingRef.current = false;
+                isMarathonWorkingRef.current = false;
+                setIsMarathonWorking(false);
+                isSteeringVoiceRef.current = false;
+                setIsSteeringVoice(false);
                 setErrorMsg(message);
                 setPhase('error');
               }
             },
-            onClose: () => {
+            onClose: (code, reason) => {
               if (wsClientRef.current === client) {
                 wsClientRef.current = null;
                 setWsConnected(false);
+                isMarathonWorkingRef.current = false;
+                setIsMarathonWorking(false);
+                isSteeringVoiceRef.current = false;
+                setIsSteeringVoice(false);
                 if (openRef.current && modeRef.current === 'live') {
                   stopParallelSse();
                   if (processingRef.current) {
                     processingRef.current = false;
                     wsTurnTtsStartedRef.current = false;
+                  }
+                  if (code === 4401 || code === 4403) {
+                    setErrorMsg(
+                      code === 4401
+                        ? reason || 'Session expired or revoked (4401)'
+                        : reason || 'Voice access forbidden (4403)'
+                    );
+                    setPhase('error');
+                    return;
                   }
                   if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
                     resumeLiveCapture(320);
@@ -1088,6 +1198,12 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               }
             },
             onUtteranceEnd: () => {
+              if (wsClientRef.current?.isConnected && isSteeringVoiceRef.current) {
+                isSteeringVoiceRef.current = false;
+                setIsSteeringVoice(false);
+                wsClientRef.current.sendUtteranceEnd();
+                return;
+              }
               if (wsClientRef.current?.isConnected && !processingRef.current) {
                 processingRef.current = true;
                 setPhase('transcribing');
@@ -1186,6 +1302,55 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     };
   }, [open, stopParallelSse]);
 
+  // Subscribe to live coding-remote mirror stream (`hub_coding_remote_mirror`) while overlay is open
+  useEffect(() => {
+    if (!open || !isTauriEnvironment()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+    void listenEvent<{
+      session_id?: string | null;
+      data?: Record<string, unknown>;
+    }>('hub_coding_remote_mirror', (payload) => {
+      if (disposed || !payload) return;
+      const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+      const sid =
+        (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
+        (typeof data.session_id === 'string' && data.session_id.trim()) ||
+        null;
+      if (sid) {
+        setMirrorSessionId((prev) => {
+          if (prev !== sid && wsClientRef.current?.isConnected) {
+            wsClientRef.current.sendSessionHello(sid);
+          }
+          return sid;
+        });
+      }
+      const rawLine =
+        (typeof data.text === 'string' && data.text.trim()) ||
+        (typeof data.line === 'string' && data.line.trim()) ||
+        (typeof data.summary === 'string' && data.summary.trim()) ||
+        (typeof data.message === 'string' && data.message.trim()) ||
+        '';
+      if (!rawLine) return;
+      const kindTag = typeof data.kind === 'string' && data.kind.trim() ? `[${data.kind.trim()}] ` : '';
+      const formatted = `${kindTag}${rawLine}`.slice(0, 220);
+      setMirrorLines((prev) => {
+        if (prev.length > 0 && prev[prev.length - 1] === formatted) return prev;
+        return [...prev.slice(-13), formatted];
+      });
+      if (data.guide === true) {
+        setLiveGuideText(rawLine);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open]);
+
   const handleCycleSpeed = useCallback(() => {
     mobileAudioPlayer.unlock();
     setSpeed((prev) => {
@@ -1196,8 +1361,80 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     });
   }, []);
 
+  const handleFollowUpVoiceToggle = useCallback(() => {
+    mobileAudioPlayer.unlock();
+    if (!wsClientRef.current?.isConnected) return;
+    if (isSteeringVoiceRef.current) {
+      if (fullDuplexMicRef.current?.isRunning && fullDuplexMicRef.current.currentMode === 'capture') {
+        fullDuplexMicRef.current.commitNow();
+      } else {
+        isSteeringVoiceRef.current = false;
+        setIsSteeringVoice(false);
+        wsClientRef.current.sendUtteranceEnd();
+      }
+      return;
+    }
+    const duplex = fullDuplexMicRef.current;
+    if (duplex && duplex.isRunning) {
+      isSteeringVoiceRef.current = true;
+      setIsSteeringVoice(true);
+      void duplex.resumeAudioIfSuspended().then(() => {
+        if (!openRef.current || !isSteeringVoiceRef.current) return;
+        duplex.enterCaptureMode(false);
+      });
+    }
+  }, []);
+
+  const handleFollowUpTextSubmit = useCallback(
+    (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const clean = steerDraft.trim();
+      if (!clean || !wsClientRef.current?.isConnected) return;
+      if (wsClientRef.current.sendSteer(clean)) {
+        setQueuedSteerText(clean);
+        setSteerDraft('');
+      }
+    },
+    [steerDraft]
+  );
+
+  const handleStopMarathonTask = useCallback(() => {
+    mobileAudioPlayer.unlock();
+    turnEpochRef.current += 1;
+    wsTurnSeqRef.current += 1;
+    wsTurnTtsStartedRef.current = false;
+    isMarathonWorkingRef.current = false;
+    setIsMarathonWorking(false);
+    isSteeringVoiceRef.current = false;
+    setIsSteeringVoice(false);
+    setQueuedSteerText('');
+    clearResumeTimer();
+    stopParallelSse();
+    if (turnSignalRef.current) {
+      turnSignalRef.current.aborted = true;
+      turnSignalRef.current = null;
+    }
+    wsClientRef.current?.sendBargeIn();
+    guideSpeakerRef.current?.interrupt();
+    guideSpeakerRef.current = null;
+    speakerRef.current?.interrupt();
+    speakerRef.current = null;
+    mobileAudioPlayer.stop();
+    processingRef.current = false;
+    void startListening();
+  }, [clearResumeTimer, startListening, stopParallelSse]);
+
   const handleOrbPress = useCallback(() => {
     mobileAudioPlayer.unlock();
+    if (
+      phase === 'thinking' &&
+      isMarathonWorkingRef.current &&
+      wsClientRef.current?.isConnected
+    ) {
+      // Non-cancelling marathon follow-up: speak a clarification while Webbee keeps working
+      handleFollowUpVoiceToggle();
+      return;
+    }
     if (
       phase === 'connecting' ||
       phase === 'speaking' ||
@@ -1205,23 +1442,7 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       phase === 'transcribing'
     ) {
       // Instant tap barge-in: abort active WS/SSE/TTS turn + Guide speech and listen immediately
-      turnEpochRef.current += 1;
-      wsTurnSeqRef.current += 1;
-      wsTurnTtsStartedRef.current = false;
-      clearResumeTimer();
-      stopParallelSse();
-      if (turnSignalRef.current) {
-        turnSignalRef.current.aborted = true;
-        turnSignalRef.current = null;
-      }
-      wsClientRef.current?.sendBargeIn();
-      guideSpeakerRef.current?.interrupt();
-      guideSpeakerRef.current = null;
-      speakerRef.current?.interrupt();
-      speakerRef.current = null;
-      mobileAudioPlayer.stop();
-      processingRef.current = false;
-      void startListening();
+      handleStopMarathonTask();
       return;
     }
     if (phase === 'listening') {
@@ -1231,7 +1452,7 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     if (phase === 'idle' || phase === 'error') {
       void startListening();
     }
-  }, [clearResumeTimer, commitRecording, phase, startListening, stopParallelSse]);
+  }, [commitRecording, handleFollowUpVoiceToggle, handleStopMarathonTask, phase, startListening]);
 
   if (!open) return null;
 
@@ -1240,26 +1461,27 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       ? formatTurnPhaseLabel(liveTurnPhase, isRu)
       : c.thinking;
 
-    const statusLabel =
-    phase === 'connecting'
+  const statusLabel = isSteeringVoice
+    ? c.listeningFollowUp
+    : phase === 'connecting'
       ? c.connecting
       : phase === 'listening'
-      ? mode === 'live'
-        ? c.listeningLive
-        : c.listeningPush
-      : phase === 'transcribing'
-      ? c.transcribing
-      : phase === 'thinking'
-      ? activeThinkingLabel
-      : phase === 'speaking'
-      ? c.speaking
-      : c.idle;
+        ? mode === 'live'
+          ? c.listeningLive
+          : c.listeningPush
+        : phase === 'transcribing'
+          ? c.transcribing
+          : phase === 'thinking'
+            ? activeThinkingLabel
+            : phase === 'speaking'
+              ? c.speaking
+              : c.idle;
 
   const displayedUserText = livePartialUserText || lastUserText;
   const hasLiveActivity = liveActivities.length > 0 || Boolean(liveGuideText);
 
   const orbScale =
-    phase === 'listening'
+    phase === 'listening' || isSteeringVoice
       ? 1 + level * 0.24
       : phase === 'speaking'
       ? 1.08
@@ -1273,95 +1495,91 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       data-testid="mobile-voice-overlay"
       className="imp-voice-overlay"
     >
-      {/* Minimalist Top Row: Mode Switcher + Live WS indicator + Speed Pill + Close */}
+      {/* Minimalist Top Row: Mode Switcher + Live WS indicator + Marathon badge + Speed Pill + Close */}
       <div className="imp-voice-header">
         <div className="flex items-center gap-1.5">
-          <div className="inline-flex items-center rounded-full border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-0.5">
-            <button
-              type="button"
-              data-testid="voice-mode-live"
-              onClick={() => {
-                mobileAudioPlayer.unlock();
-                setMode('live');
-                modeRef.current = 'live';
+          <SegmentedControl<MobileVoiceMode>
+            size="sm"
+            aria-label={c.title}
+            data-testid="voice-mode-switcher"
+            value={mode}
+            onValueChange={(nextMode) => {
+              mobileAudioPlayer.unlock();
+              setMode(nextMode);
+              modeRef.current = nextMode;
+              if (nextMode === 'live') {
                 if (phase === 'idle' || phase === 'error') {
                   void startListening();
                 }
-              }}
-              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-                mode === 'live'
-                  ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
-                  : 'text-[var(--imp-color-text-muted)]'
-              }`}
-            >
-              <Radio className="h-3.5 w-3.5" />
-              <span>{c.liveMode}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="voice-mode-push"
-              onClick={() => {
-                mobileAudioPlayer.unlock();
-                setMode('push');
-                modeRef.current = 'push';
+              } else {
                 stopAll();
-              }}
-              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-                mode === 'push'
-                  ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
-                  : 'text-[var(--imp-color-text-muted)]'
-              }`}
-            >
-              <Mic className="h-3.5 w-3.5" />
-              <span>{c.pushMode}</span>
-            </button>
-          </div>
+              }
+            }}
+            options={[
+              {
+                value: 'live',
+                label: c.liveMode,
+                icon: <Radio className="h-3.5 w-3.5" />,
+              },
+              {
+                value: 'push',
+                label: c.pushMode,
+                icon: <Mic className="h-3.5 w-3.5" />,
+              },
+            ]}
+          />
           {mode === 'live' && wsConnected && (
             <span
               data-testid="voice-ws-badge"
-              className="inline-flex items-center gap-1 rounded-full border border-[var(--imp-color-success)]/35 bg-[var(--imp-color-success)]/12 px-2 py-0.5 text-[10px] font-semibold text-[var(--imp-color-success)]"
+              className="badge badge-success inline-flex items-center gap-1 text-[10px] font-semibold"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--imp-color-success)] animate-pulse" />
+              <span className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
               {c.wsBadge}
+            </span>
+          )}
+          {mode === 'live' && wsConnected && isMarathonWorking && (
+            <span
+              data-testid="voice-marathon-badge"
+              className="badge badge-info inline-flex items-center gap-1 text-2xs font-semibold"
+            >
+              {c.marathonBadge}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
+          <Button
+            size="sm"
             onClick={handleCycleSpeed}
             aria-label={`${c.speedAria}: ${formatVoiceSpeed(speed)}`}
             title={c.speedAria}
             data-testid="voice-speed-btn"
-            className="inline-flex min-h-[38px] min-w-[52px] items-center justify-center rounded-full border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] px-3 text-xs font-semibold tabular-nums text-[var(--imp-color-text)] transition-colors active:opacity-80"
+            className="min-w-[52px] tabular-nums"
           >
             {formatVoiceSpeed(speed)}
-          </button>
+          </Button>
 
-          <button
-            type="button"
+          <IconButton
+            size="lg"
             onClick={() => {
               stopAll();
               onClose();
             }}
-            aria-label={c.close}
+            label={c.close}
             data-testid="voice-overlay-close"
-            className="imp-mobile-icon-btn"
-          >
-            <X className="h-5 w-5" />
-          </button>
+            icon={<X className="h-5 w-5" />}
+          />
         </div>
       </div>
 
-      {/* Center Animated Voice Orb + Scrollable Live Transcript, Guide & Action Timeline */}
+      {/* Center Animated Voice Orb + Scrollable Live Transcript, Guide, Marathon Steer & Mirror Stream */}
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-5 py-3 text-center">
         <button
           type="button"
           onClick={handleOrbPress}
           data-testid="voice-orb-btn"
           className={`imp-voice-orb shrink-0 ${
-            phase === 'listening'
+            phase === 'listening' || isSteeringVoice
               ? 'imp-voice-orb--listening'
               : phase === 'speaking'
               ? 'imp-voice-orb--speaking'
@@ -1374,10 +1592,10 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
           <img
             src="/icons/webbee.png"
             alt="Webbee"
-            className="h-20 w-20 rounded-full object-cover shadow-md"
+            className="h-20 w-20 pill-shape object-cover shadow-md"
           />
           <span className="imp-voice-orb-badge">
-            {phase === 'listening' ? (
+            {phase === 'listening' || isSteeringVoice ? (
               <Square className="h-4 w-4 fill-current" />
             ) : phase === 'speaking' ? (
               <Volume2 className="h-4 w-4" />
@@ -1389,10 +1607,10 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
           </span>
         </button>
 
-        {(phase === 'listening' || phase === 'speaking') && (
+        {(phase === 'listening' || phase === 'speaking' || isSteeringVoice) && (
           <VoiceEqualizer
             bands={bands}
-            mode={phase === 'listening' ? 'recording' : 'speaking'}
+            mode={phase === 'listening' || isSteeringVoice ? 'recording' : 'speaking'}
             variant="overlay"
             className="mt-5 shrink-0"
           />
@@ -1401,43 +1619,97 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
         <p
           data-testid="voice-status-label"
           className={`${
-            phase === 'listening' || phase === 'speaking' ? 'mt-3' : 'mt-6'
-          } text-base font-medium text-[var(--imp-color-text)]`}
+            phase === 'listening' || phase === 'speaking' || isSteeringVoice ? 'mt-3' : 'mt-6'
+          } text-base font-medium text-body`}
         >
           {statusLabel}
         </p>
 
-        <p className="mt-1 text-xs text-[var(--imp-color-text-muted)]">
+        <p className="mt-1 text-xs text-muted">
           {phase === 'connecting'
             ? c.connecting
-            : phase === 'speaking' || phase === 'thinking' || phase === 'transcribing'
-            ? c.tapToInterrupt
-            : phase === 'listening'
-            ? c.tapToSend
-            : c.tapToSpeak}
+            : isSteeringVoice
+              ? c.tapToSend
+              : phase === 'thinking' && isMarathonWorking && wsConnected
+                ? c.tapToFollowUp
+                : phase === 'speaking' || phase === 'thinking' || phase === 'transcribing'
+                  ? c.tapToInterrupt
+                  : phase === 'listening'
+                    ? c.tapToSend
+                    : c.tapToSpeak}
         </p>
 
+        {/* Non-cancelling Marathon Follow-Up & Stop bar while Webbee is working */}
+        {wsConnected && isMarathonWorking && (phase === 'thinking' || phase === 'speaking') && (
+          <div className="imp-voice-marathon-bar" data-testid="voice-marathon-bar">
+            <div className="flex items-center justify-center gap-2">
+              <Button
+                variant={isSteeringVoice ? 'danger-solid' : 'primary'}
+                size="sm"
+                data-testid="voice-marathon-followup-btn"
+                onClick={handleFollowUpVoiceToggle}
+                leading={isSteeringVoice ? <Square className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              >
+                {isSteeringVoice ? c.sendFollowUp : c.followUpVoice}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="voice-marathon-stop-btn"
+                onClick={handleStopMarathonTask}
+                leading={<Square className="h-3 w-3" />}
+              >
+                {c.stopTask}
+              </Button>
+            </div>
+            <form onSubmit={handleFollowUpTextSubmit} className="imp-voice-steer-form">
+              <input
+                type="text"
+                value={steerDraft}
+                onChange={(e) => setSteerDraft(e.target.value)}
+                placeholder={c.followUpPlaceholder}
+                data-testid="voice-marathon-steer-input"
+                className="imp-voice-steer-input"
+              />
+              <IconButton
+                size="md"
+                type="submit"
+                disabled={!steerDraft.trim()}
+                label={c.sendFollowUp}
+                data-testid="voice-marathon-steer-send"
+                icon={<Send className="h-4 w-4" />}
+              />
+            </form>
+            {queuedSteerText && (
+              <div className="imp-voice-steer-chip" data-testid="voice-marathon-steer-queued">
+                <span className="font-semibold text-primary">{c.followUpQueued}:</span>
+                <span className="truncate">{queuedSteerText}</span>
+              </div>
+            )}
+          </div>
+        )}
+
         {errorMsg && (
-          <div className="mt-3 max-w-xs rounded-xl border border-[var(--imp-color-danger)]/40 bg-[var(--imp-color-danger)]/10 px-3 py-2 text-xs text-[var(--imp-color-danger)]">
+          <div className="mt-3 max-w-xs notice notice-danger px-3 py-2 text-xs text-danger">
             {errorMsg}
           </div>
         )}
 
-        {/* Live Transcript + Guide Commentary + Action Steps + Streaming Reply */}
-        {(displayedUserText || hasLiveActivity || lastReplyText) && (
+        {/* Live Transcript + Guide Commentary + Action Steps + Live Session Stream + Streaming Reply */}
+        {(displayedUserText || hasLiveActivity || mirrorLines.length > 0 || lastReplyText) && (
           <div className="mt-4 w-full max-w-sm space-y-2 text-left">
             {displayedUserText && (
               <div
                 data-testid="voice-user-transcript"
-                className="rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)]/80 px-3.5 py-2.5 text-xs"
+                className="surface border px-3.5 py-2.5 text-xs"
               >
-                <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--imp-color-text-muted)]">
+                <span className="flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-wide text-muted">
                   {livePartialUserText && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-[var(--imp-color-primary)] animate-pulse" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
                   )}
                   <span>{livePartialUserText ? c.youLive : c.you}</span>
                 </span>
-                <p className="mt-0.5 line-clamp-2 text-[var(--imp-color-text)]">
+                <p className="mt-0.5 line-clamp-2 text-body">
                   {displayedUserText}
                 </p>
               </div>
@@ -1477,15 +1749,38 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
               );
             })()}
 
+            {mirrorLines.length > 0 && (
+              <div className="imp-voice-mirror-card" data-testid="voice-mirror-stream">
+                <div className="flex items-center justify-between gap-2 text-2xs font-semibold uppercase tracking-wide text-primary">
+                  <span className="flex items-center gap-1.5">
+                    <Terminal className="h-3.5 w-3.5" />
+                    <span>{c.liveSessionStream}</span>
+                  </span>
+                  {mirrorSessionId && (
+                    <span className="truncate font-mono text-muted">
+                      {mirrorSessionId.slice(-10)}
+                    </span>
+                  )}
+                </div>
+                <div className="imp-voice-mirror-lines">
+                  {mirrorLines.map((line, idx) => (
+                    <div key={`${idx}-${line.slice(0, 16)}`} className="imp-voice-mirror-line">
+                      {line}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {lastReplyText && (
               <div
                 data-testid="voice-reply-preview"
-                className="rounded-2xl border border-[var(--imp-color-primary)]/25 bg-[var(--imp-color-primary)]/10 px-3.5 py-2.5 text-xs"
+                className="notice notice-info px-3.5 py-2.5 text-xs"
               >
-                <span className="block text-[10px] font-semibold uppercase tracking-wide text-[var(--imp-color-primary)]">
+                <span className="block text-2xs font-semibold uppercase tracking-wide text-primary">
                   {c.webbee}
                 </span>
-                <p className="mt-0.5 line-clamp-4 text-[var(--imp-color-text)]">{lastReplyText}</p>
+                <p className="mt-0.5 line-clamp-4 text-body">{lastReplyText}</p>
               </div>
             )}
           </div>
@@ -1494,18 +1789,19 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
 
       {/* Bottom End Button */}
       <div className="imp-voice-footer">
-        <button
-          type="button"
+        <Button
+          variant="danger-solid"
+          size="lg"
           onClick={() => {
             stopAll();
             onClose();
           }}
           data-testid="voice-end-btn"
-          className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-full bg-[var(--imp-color-danger)] px-7 text-sm font-semibold text-white shadow-sm transition-opacity active:opacity-85"
+          leading={<PhoneOff className="h-4 w-4" />}
+          className="pill-shape px-7 text-sm font-semibold"
         >
-          <PhoneOff className="h-4 w-4" />
-          <span>{c.endCall}</span>
-        </button>
+          {c.endCall}
+        </Button>
       </div>
     </div>
   );

@@ -1,9 +1,9 @@
-import { gatewayFetch } from '../../lib/bridge';
+import { applyBrowserAuthHeader, gatewayFetch } from '../../lib/bridge';
 /**
  * Verification Center API client.
  *
  * Talks directly to the Imperal Auth Gateway (`https://auth.imperal.io`) using
- * the user's Bearer JWT — works identically across Desktop (macOS/Linux/Windows),
+ * the user's authenticated gateway session — works identically across Desktop (macOS/Linux/Windows),
  * iOS, and Android inside the unified Tauri v2 runtime.
  *
  * Every endpoint below is verified against live `imperal-auth-gateway`:
@@ -20,32 +20,14 @@ import { gatewayFetch } from '../../lib/bridge';
  *   - GET  /v1/agents/live-sessions       (merged active Temporal + open tab sessions; graceful 404 fallback pre-deploy)
  */
 
-import {
-  DEFAULT_PANEL_URL,
-  formatDeviceCodeInput,
-  normalizeDeviceCode,
-  normalizeDeviceUserCode,
-  type ActiveSession,
-  type CanonicalAgentState,
-  type ConfirmationDecideResponse,
-  type ConfirmationGate,
-  type DeviceApproveResponse,
-  type DeviceDenyResponse,
-  type GateDecision,
-  type OrchestraAgentSession,
-  type OrchestraRoomSummary,
-  type SessionRevokeResponse,
-  type VerificationSnapshot,
-} from '@imperal/ui-kit/work';
+import type { ActiveSession, SessionDeviceKey, SignInRequest, CanonicalAgentState, ConfirmationDecideResponse, ConfirmationGate, DecisionRequestOptions, DeviceApproveResponse, DeviceDenyResponse, GateDecision, OrchestraAgentSession, OrchestraRoomSummary, SessionRevokeResponse, VerificationSnapshot } from '@imperal/ui-kit/work';
+// these are the kit's (one implementation on every surface)
+import { normalizeDeviceUserCode } from '@imperal/ui-kit/work';
+export { DEFAULT_PANEL_URL, normalizeDeviceUserCode, normalizeDeviceCode, formatDeviceCodeInput } from '@imperal/ui-kit/work';
 
-export {
-  DEFAULT_PANEL_URL,
-  formatDeviceCodeInput,
-  normalizeDeviceCode,
-  normalizeDeviceUserCode,
-};
+import { DEFAULT_GATEWAY_URL } from '../../lib/imperalConfig';
 
-export const DEFAULT_VERIFICATION_GATEWAY_URL = 'https://auth.imperal.io';
+export const DEFAULT_VERIFICATION_GATEWAY_URL = DEFAULT_GATEWAY_URL;
 
 export type FetchLike = (
   input: string | URL | Request,
@@ -124,6 +106,15 @@ export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null
   if (!confirmationId) return null;
 
   const requiresPanelRelease = Boolean(obj.requires_panel_release);
+  const kind = asString(obj.kind);
+  const level = asNumber(obj.level);
+  const codeGate = Boolean(obj.code_gate) || kind === 'code_gate';
+  const requiresDeviceAssertion =
+    Boolean(obj.requires_device_assertion) ||
+    codeGate ||
+    (typeof level === 'number' && level >= 2) ||
+    kind === 'money' ||
+    requiresPanelRelease;
   const paramsRaw = obj.params;
   const params =
     paramsRaw && typeof paramsRaw === 'object' && !Array.isArray(paramsRaw)
@@ -132,7 +123,11 @@ export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null
 
   return {
     confirmation_id: confirmationId,
+    action_id: asString(obj.action_id),
     action: asString(obj.action) ?? 'action',
+    kind,
+    level,
+    code_gate: codeGate || undefined,
     app_id: asString(obj.app_id),
     params,
     user_id: asString(obj.user_id) ?? '',
@@ -143,6 +138,7 @@ export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null
         : undefined,
     ttl: asNumber(obj.ttl),
     requires_panel_release: requiresPanelRelease,
+    requires_device_assertion: requiresDeviceAssertion || undefined,
     // Derived on host per Part 1 contract: requires_panel_release === true => human_only
     human_only: requiresPanelRelease || Boolean(obj.human_only),
     released_via: asString(obj.released_via),
@@ -154,7 +150,63 @@ export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null
   };
 }
 
-export function normalizeActiveSession(raw: unknown): ActiveSession | null {
+/** the kit's ActiveSession carries device_key since 0.10.0 (owner 12-17: a second Mac must show up in Security) */
+export type SessionWithDeviceKey = ActiveSession;
+
+/** a pending device key lives this long on the gateway (PENDING_S in device_keys.py; not returned) */
+const PENDING_DEVICE_KEY_S = 600;
+
+/** seconds left of a pending key that asked at createdAt (epoch s/ms or ISO); undefined when unknown */
+export function pendingDeviceKeyExpiresIn(createdAt: number | string | undefined, nowMs = Date.now()): number | undefined {
+  if (createdAt === undefined) return undefined;
+  const ms = typeof createdAt === 'number' ? (createdAt < 1e12 ? createdAt * 1000 : createdAt) : Date.parse(createdAt);
+  if (!Number.isFinite(ms)) return undefined;
+  return Math.max(0, Math.round(PENDING_DEVICE_KEY_S - (nowMs - ms) / 1000));
+}
+
+/** GET /v1/auth/sessions/device-key/pending/{id}: when the waiting key asked (it expires 600 s after). */
+export interface PendingDeviceKeyView {
+  pending_id: string;
+  device_name?: string;
+  key_kind?: string;
+  created_at?: number | string;
+  /** the waiting key itself (SPKI, base64): what an approving device signs (gateway 3675742) */
+  public_key?: string;
+  expires_in?: number;
+}
+
+/** A new computer's sign-in addressed to this account (gateway contract v1.1, the kit's type). Never the code. */
+export type { SignInRequest } from '@imperal/ui-kit/work';
+
+export function normalizeSignInRequest(raw: unknown): SignInRequest | null {
+  const obj = asRecord(raw);
+  const id = asString(obj.request_id);
+  if (!id) return null;
+  return {
+    request_id: id,
+    client_kind: asString(obj.client_kind),
+    device_name: asString(obj.device_name),
+    os_name: asString(obj.os_name),
+    os_version: asString(obj.os_version),
+    app_version: asString(obj.app_version),
+    ip: asString(obj.ip),
+    created_at: asString(obj.created_at),
+    expires_in: asNumber(obj.expires_in),
+  };
+}
+
+function normalizeDeviceKey(raw: unknown): SessionDeviceKey | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  return {
+    has_key: typeof obj.has_key === 'boolean' ? obj.has_key : undefined,
+    key_kind: asString(obj.key_kind),
+    device_name: asString(obj.device_name),
+    pending_id: asString(obj.pending_id) ?? null,
+  };
+}
+
+export function normalizeActiveSession(raw: unknown): SessionWithDeviceKey | null {
   const obj = asRecord(raw);
   const sessionId = asString(obj.session_id) ?? asString(obj.id);
   if (!sessionId) return null;
@@ -190,6 +242,7 @@ export function normalizeActiveSession(raw: unknown): ActiveSession | null {
         : undefined,
     is_current: Boolean(obj.is_current ?? obj.current),
     scopes,
+    device_key: normalizeDeviceKey(obj.device_key),
   };
 }
 
@@ -298,18 +351,126 @@ export function normalizeAgentsRoomPayload(payload: unknown): {
   return { agents, rooms };
 }
 
+export type LiveAgentCategory = 'mcp' | 'terminal' | 'desktop' | 'cloud' | 'shared';
 
-export function normalizeLiveSessionsPayload(payload: unknown): OrchestraAgentSession[] {
+export interface LiveAgentSession extends OrchestraAgentSession {
+  category?: LiveAgentCategory;
+  device?: string;
+  access?: string;
+  limits?: string;
+  status?: string;
+  busy?: boolean;
+  current_action?: string;
+  tandem?: string;
+  can_poke?: boolean;
+  can_reply?: boolean;
+  conversation_id?: string;
+  summary?: string;
+}
+
+export interface AgentPokeResponse {
+  ok: boolean;
+  session_id: string;
+  status?: string;
+  attach_hint?: string;
+}
+
+function normalizeAgentCategory(
+  rawCategory: unknown,
+  surface: string | undefined,
+  kind: string | undefined,
+  id: string,
+  shared: unknown
+): LiveAgentCategory {
+  const c = String(rawCategory ?? '').toLowerCase().trim();
+  if (c === 'mcp' || c === 'terminal' || c === 'desktop' || c === 'cloud' || c === 'shared') {
+    return c;
+  }
+  if (shared === true) return 'shared';
+  const s = (surface || kind || '').toLowerCase();
+  if (s.includes('mcp') || id.startsWith('mcp-')) return 'mcp';
+  if (s.includes('terminal') || s.includes('cli') || s.includes('ssh')) return 'terminal';
+  if (s.includes('desktop') || s.includes('mac') || s.includes('win')) return 'desktop';
+  return 'cloud';
+}
+
+function summarizeMetaField(v: unknown): string | undefined {
+  if (typeof v === 'string' && v.trim()) return v.trim();
+  if (Array.isArray(v)) {
+    const items = v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+    return items.length > 0 ? items.join(', ') : undefined;
+  }
+  if (v && typeof v === 'object') {
+    const obj = v as Record<string, unknown>;
+    const named =
+      asString(obj.device_name) ??
+      asString(obj.label) ??
+      asString(obj.name) ??
+      asString(obj.client_name) ??
+      asString(obj.title) ??
+      asString(obj.hostname) ??
+      asString(obj.host) ??
+      asString(obj.repo) ??
+      asString(obj.workspace) ??
+      asString(obj.path) ??
+      asString(obj.mode) ??
+      asString(obj.scope) ??
+      asString(obj.platform);
+    if (named) return named;
+    const parts = Object.entries(obj)
+      .filter(([, val]) => typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean')
+      .slice(0, 3)
+      .map(([k, val]) => `${k}: ${String(val)}`);
+    return parts.length > 0 ? parts.join(' · ') : undefined;
+  }
+  return undefined;
+}
+
+function summarizeTandemField(v: unknown): string | undefined {
+  if (typeof v === 'string' && v.trim()) return v.trim();
+  if (Array.isArray(v)) {
+    const names = v
+      .map((item) => (typeof item === 'string' ? item.trim() : summarizeMetaField(item)))
+      .filter((s): s is string => Boolean(s));
+    return names.length > 0 ? names.join(', ') : undefined;
+  }
+  if (v && typeof v === 'object') {
+    const obj = v as Record<string, unknown>;
+    const parts: string[] = [];
+    const room = asString(obj.room_name) ?? asString(obj.room) ?? asString(obj.name);
+    if (room) parts.push(room);
+    if (Array.isArray(obj.rooms) && obj.rooms.length > 0) {
+      const roomNames = obj.rooms
+        .map((r) => (typeof r === 'string' ? r.trim() : summarizeMetaField(r)))
+        .filter((s): s is string => Boolean(s));
+      if (roomNames.length > 0) parts.push(roomNames.slice(0, 2).join(', '));
+    }
+    if (Array.isArray(obj.peers) && obj.peers.length > 0) {
+      parts.push(`${obj.peers.length} peers`);
+    } else if (typeof obj.peer_count === 'number' && obj.peer_count > 0) {
+      parts.push(`${obj.peer_count} peers`);
+    }
+    const role = asString(obj.role);
+    if (role) parts.push(role);
+    if (parts.length > 0) return parts.join(' · ');
+    return summarizeMetaField(obj);
+  }
+  return undefined;
+}
+
+export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession[] {
   const root = asRecord(payload);
-  const rawList = Array.isArray(payload)
+  // the list under any of the names the gateway uses (owner 12-13: AI agents were sent and not read)
+  const named = ['sessions', 'items', 'rows', 'live_sessions', 'live', 'agents', 'data'].map((k) => root[k]);
+  const rawList: unknown[] = Array.isArray(payload)
     ? payload
-    : Array.isArray(root.sessions)
-      ? root.sessions
-      : Array.isArray(root.items)
-        ? root.items
-        : [];
+    : ((named.find((v) => Array.isArray(v)) as unknown[] | undefined) ??
+      (Object.values(root).find(
+        (v) => Array.isArray(v) && v.some((x) => x && typeof x === 'object' && ('session_id' in x || 'id' in x))
+      ) as unknown[] | undefined) ??
+      []);
 
-  const out: OrchestraAgentSession[] = [];
+  const out: LiveAgentSession[] = [];
   const seen = new Set<string>();
   for (const item of rawList) {
     const obj = asRecord(item);
@@ -322,22 +483,40 @@ export function normalizeLiveSessionsPayload(payload: unknown): OrchestraAgentSe
 
     const done = asNumber(obj.done);
     const all = asNumber(obj.all);
-    const updatedAt =
-      asNumber(obj.moved_at) ??
-      asNumber(obj.updated_at) ??
-      asNumber(obj.last_activity_at);
+    // epoch seconds, epoch ms or an ISO date (the gateway gives MCP sessions' moved_at as ISO, 12-13)
+    const when = (v: unknown): number | undefined => {
+      const n = asNumber(v);
+      if (n !== undefined) return n > 1e12 ? Math.floor(n / 1000) : n;
+      if (typeof v === 'string' && v.trim()) {
+        const t = Date.parse(v);
+        if (Number.isFinite(t)) return Math.floor(t / 1000);
+      }
+      return undefined;
+    };
+    const updatedAt = when(obj.moved_at) ?? when(obj.updated_at) ?? when(obj.last_activity_at);
+    const kind = asString(obj.kind);
+    const surface = asString(obj.surface) ?? (kind === 'mcp' ? 'mcp' : undefined);
+    const category = normalizeAgentCategory(obj.category, surface, kind, id, obj.shared);
+    const summary = asString(obj.summary);
+    const statusStr = asString(obj.status);
+    const busy = typeof obj.busy === 'boolean' ? obj.busy : undefined;
+    const currentAction = asString(obj.current_action) ?? asString(obj.action);
+    const normalizedState = normalizeAgentState(obj.state ?? obj.status);
+    const effectiveState: CanonicalAgentState =
+      busy === true && normalizedState === 'idle' ? 'work' : normalizedState;
 
     out.push({
       id,
       name: asString(obj.name) ?? asString(obj.agent_name),
       title: asString(obj.title) ?? asString(obj.label) ?? asString(obj.about),
-      surface: asString(obj.surface),
-      state: normalizeAgentState(obj.state ?? obj.status),
+      surface,
+      state: effectiveState,
       task:
+        currentAction ??
         asString(obj.task) ??
-        asString(obj.summary) ??
+        summary ??
         asString(obj.last_request),
-      project: asString(obj.project) ?? asString(obj.workspace) ?? asString(obj.repo),
+      project: summarizeMetaField(obj.project) ?? asString(obj.workspace) ?? asString(obj.repo),
       roomName: asString(obj.room_name) ?? asString(obj.roomName),
       done,
       all,
@@ -350,8 +529,20 @@ export function normalizeLiveSessionsPayload(payload: unknown): OrchestraAgentSe
       moved_at: updatedAt,
       updatedAt,
       online: typeof obj.online === "boolean" ? obj.online : true,
-      mode: asString(obj.mode) ?? asString(obj.role) ?? asString(obj.kind),
+      mode: asString(obj.mode) ?? asString(obj.role) ?? kind,
       source: "live-sessions",
+      category,
+      device: summarizeMetaField(obj.device) ?? asString(obj.device_name),
+      access: summarizeMetaField(obj.access),
+      limits: summarizeMetaField(obj.limits),
+      status: statusStr,
+      busy,
+      current_action: currentAction,
+      tandem: summarizeTandemField(obj.tandem),
+      can_poke: typeof obj.can_poke === 'boolean' ? obj.can_poke : undefined,
+      can_reply: typeof obj.can_reply === 'boolean' ? obj.can_reply : undefined,
+      conversation_id: asString(obj.conversation_id),
+      summary,
     });
   }
   return out;
@@ -359,12 +550,19 @@ export function normalizeLiveSessionsPayload(payload: unknown): OrchestraAgentSe
 
 export function mergeAgentSessions(
   baseAgents: OrchestraAgentSession[],
-  liveAgents: OrchestraAgentSession[]
-): OrchestraAgentSession[] {
-  const byId = new Map<string, OrchestraAgentSession>();
+  liveAgents: LiveAgentSession[]
+): LiveAgentSession[] {
+  const byId = new Map<string, LiveAgentSession>();
 
   for (const agent of baseAgents) {
-    byId.set(agent.id, { ...agent, source: agent.source ?? "rooms" });
+    const existing = agent as LiveAgentSession;
+    byId.set(agent.id, {
+      ...existing,
+      category:
+        existing.category ??
+        normalizeAgentCategory(undefined, existing.surface, existing.mode, existing.id, false),
+      source: agent.source ?? "rooms",
+    });
   }
 
   for (const live of liveAgents) {
@@ -375,8 +573,10 @@ export function mergeAgentSessions(
     }
 
     const mergedUpdatedAt = Math.max(existing.updatedAt ?? 0, live.updatedAt ?? 0) || undefined;
+    // the live row is the fresher fact (owner 12-13: a working AI agent showed as waiting from its room record):
+    // working in the live list wins; otherwise the live state fills an idle one
     const mergedState =
-      existing.state === "idle" && live.state !== "idle" ? live.state : existing.state;
+      live.state === "work" ? "work" : existing.state === "idle" && live.state !== "idle" ? live.state : existing.state;
 
     byId.set(live.id, {
       ...existing,
@@ -384,7 +584,7 @@ export function mergeAgentSessions(
       title: existing.title ?? live.title,
       surface: existing.surface ?? live.surface,
       state: mergedState,
-      task: existing.task ?? live.task,
+      task: live.summary ?? existing.task ?? live.task,
       project: existing.project ?? live.project,
       roomName: existing.roomName ?? live.roomName,
       done: existing.done ?? live.done,
@@ -397,6 +597,18 @@ export function mergeAgentSessions(
       updatedAt: mergedUpdatedAt,
       online: live.online ?? existing.online,
       mode: existing.mode ?? live.mode,
+      category: live.category ?? existing.category,
+      device: live.device ?? existing.device,
+      access: live.access ?? existing.access,
+      limits: live.limits ?? existing.limits,
+      status: live.status ?? existing.status,
+      busy: live.busy ?? existing.busy,
+      current_action: live.current_action ?? existing.current_action,
+      tandem: live.tandem ?? existing.tandem,
+      can_poke: live.can_poke ?? existing.can_poke,
+      can_reply: live.can_reply ?? existing.can_reply,
+      conversation_id: live.conversation_id ?? existing.conversation_id,
+      summary: live.summary ?? existing.summary,
       source: "merged",
     });
   }
@@ -418,28 +630,26 @@ export class VerificationApiClient {
   private readonly fetchImpl: FetchLike;
 
   constructor(options: VerificationClientOptions);
-  constructor(baseUrl: string, accessToken: string, fetchImpl?: FetchLike);
+  constructor(baseUrl: string, accessToken?: string, fetchImpl?: FetchLike);
   constructor(
     optionsOrBaseUrl: VerificationClientOptions | string,
-    accessTokenArg?: string,
+    _accessTokenArg?: string,
     fetchImplArg?: FetchLike
   ) {
-    if (typeof optionsOrBaseUrl === "string") {
-      this.baseUrl = (optionsOrBaseUrl || DEFAULT_VERIFICATION_GATEWAY_URL).replace(/\/+$/, "");
-      this.accessToken = accessTokenArg ?? "";
+    if (typeof optionsOrBaseUrl === 'string') {
+      this.baseUrl = (optionsOrBaseUrl || DEFAULT_VERIFICATION_GATEWAY_URL).replace(/\/+$/, '');
+      this.accessToken = _accessTokenArg ?? '';
       this.fetchImpl = fetchImplArg ?? gatewayFetch;
     } else {
-      this.baseUrl = (optionsOrBaseUrl.baseUrl || optionsOrBaseUrl.gatewayUrl || DEFAULT_VERIFICATION_GATEWAY_URL).replace(/\/+$/, "");
-      this.accessToken = optionsOrBaseUrl.accessToken ?? optionsOrBaseUrl.token ?? "";
+      this.baseUrl = (optionsOrBaseUrl.baseUrl || optionsOrBaseUrl.gatewayUrl || DEFAULT_VERIFICATION_GATEWAY_URL).replace(/\/+$/, '');
+      this.accessToken = optionsOrBaseUrl.accessToken ?? optionsOrBaseUrl.token ?? '';
       this.fetchImpl = optionsOrBaseUrl.fetchImpl ?? gatewayFetch;
     }
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const headers = new Headers(init.headers);
-    if (this.accessToken) {
-      headers.set('Authorization', `Bearer ${this.accessToken}`);
-    }
+    applyBrowserAuthHeader(headers, this.accessToken);
     headers.set('Accept', 'application/json');
     if (init.body && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
@@ -455,14 +665,15 @@ export class VerificationApiClient {
       let code: string | undefined;
       try {
         const body = asRecord(await response.json());
-        const d = body.detail ?? body.message ?? body.error;
+        // the gateway sends detail as text or as an object {error|code, message} (spec 5.4: the reason in words)
+        const inner = body.detail && typeof body.detail === 'object' ? asRecord(body.detail) : null;
+        const d = inner ? inner.message ?? inner.detail ?? inner.error : body.detail ?? body.message ?? body.error;
         if (typeof d === 'string' && d.trim()) {
           detail = d.trim();
         }
-        if (typeof body.error === 'string' && body.error.trim()) {
-          code = body.error.trim();
-        } else if (typeof body.code === 'string' && body.code.trim()) {
-          code = body.code.trim();
+        const c = (inner ? inner.code ?? inner.error : undefined) ?? body.code ?? body.error;
+        if (typeof c === 'string' && c.trim()) {
+          code = c.trim();
         }
       } catch {
         // Fallback to HTTP statusText
@@ -504,32 +715,84 @@ export class VerificationApiClient {
   }
 
   /**
-   * POST /v1/confirmations/{confirmation_id}/{decision}
+   * Decision v1: POST /v1/confirmations/{confirmation_id}/decide
    *
-   * Gateway supports confirm | accept | reject | cancel.
-   * For denials, `/reject` is preferred (sets status="cancelled" + SSE event cleanly).
+   * Canonical contract:
+   * - Idempotency/binding key uses ONLY confirmation_id + action_id/decision (strictly NO `step`).
+   * - Supports `approve`, `reject`, and `answer` (with optional `answer` text and `device_assertion`).
+   * - Soft fallback to legacy `/v1/confirmations/{id}/{confirm|reject}` when gateway returns 404/405.
+   * - Preserves 409 `already_resolved` and 403 `panel_release_required` semantics cleanly.
    */
   async decideConfirmation(
     confirmationId: string,
-    decision: GateDecision
+    decision: GateDecision,
+    options?: DecisionRequestOptions
   ): Promise<ConfirmationDecideResponse> {
     const id = confirmationId.trim();
-    const actionPath: GateDecision = decision === 'cancel' ? 'reject' : decision;
-    const raw = await this.request<unknown>(
-      `/v1/confirmations/${encodeURIComponent(id)}/${actionPath}`,
-      {
-        method: 'POST',
-        body: JSON.stringify({}),
+    const canonicalDecision: 'approve' | 'reject' | 'answer' =
+      decision === 'answer'
+        ? 'answer'
+        : decision === 'approve' || decision === 'confirm' || decision === 'accept'
+          ? 'approve'
+          : 'reject';
+
+    const payload: Record<string, unknown> = {
+      confirmation_id: id,
+      decision: canonicalDecision,
+    };
+    if (options?.actionId?.trim()) {
+      payload.action_id = options.actionId.trim();
+    }
+    if (options?.answer?.trim()) {
+      payload.answer = options.answer.trim();
+    }
+    if (options?.deviceAssertion?.trim()) {
+      payload.device_assertion = options.deviceAssertion.trim();
+      if (options.deviceNonce) payload.device_nonce = options.deviceNonce;
+      if (typeof options.deviceTs === 'number') payload.device_ts = options.deviceTs;
+      if (options.deviceKeyKind) payload.device_key_kind = options.deviceKeyKind;
+    }
+
+    let raw: unknown;
+    try {
+      raw = await this.request<unknown>(
+        `/v1/confirmations/${encodeURIComponent(id)}/decide`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
+    } catch (err) {
+      if (
+        err instanceof VerificationApiError &&
+        (err.status === 404 || err.status === 405) &&
+        canonicalDecision !== 'answer'
+      ) {
+        const legacyActionPath = canonicalDecision === 'approve' ? 'confirm' : 'reject';
+        raw = await this.request<unknown>(
+          `/v1/confirmations/${encodeURIComponent(id)}/${legacyActionPath}`,
+          {
+            method: 'POST',
+            body: JSON.stringify({}),
+          }
+        );
+      } else {
+        throw err;
       }
-    );
+    }
+
     const obj = asRecord(raw);
     return {
       ok: obj.ok !== false,
       confirmation_id: asString(obj.confirmation_id) ?? id,
       status:
         asString(obj.status) ??
-        (actionPath === 'confirm' || actionPath === 'accept' ? 'confirmed' : 'cancelled'),
-      decision: actionPath,
+        (canonicalDecision === 'approve'
+          ? 'confirmed'
+          : canonicalDecision === 'answer'
+            ? 'answered'
+            : 'cancelled'),
+      decision: canonicalDecision,
       released_via: asString(obj.released_via),
       released_at:
         typeof obj.released_at === 'number' || typeof obj.released_at === 'string'
@@ -538,8 +801,9 @@ export class VerificationApiClient {
     };
   }
 
-  /** POST /v1/auth/cli/device/approve */
-  async approveDeviceCode(rawUserCode: string): Promise<DeviceApproveResponse> {
+  /** POST /v1/auth/cli/device/approve; with requestId the gateway takes the code only for THAT sign-in request
+   *  (409 code_for_another_request otherwise, gateway 8c6e5e5) */
+  async approveDeviceCode(rawUserCode: string, requestId?: string): Promise<DeviceApproveResponse> {
     const userCode = normalizeDeviceUserCode(rawUserCode);
     if (!isValidDeviceUserCode(userCode)) {
       throw new VerificationApiError(422, 'Invalid device code format', 'invalid_user_code');
@@ -547,7 +811,7 @@ export class VerificationApiClient {
 
     const raw = await this.request<unknown>('/v1/auth/cli/device/approve', {
       method: 'POST',
-      body: JSON.stringify({ user_code: userCode }),
+      body: JSON.stringify(requestId ? { user_code: userCode, request_id: requestId } : { user_code: userCode }),
     });
     const obj = asRecord(raw);
     return {
@@ -600,7 +864,7 @@ export class VerificationApiClient {
   }
 
   /** GET /v1/auth/sessions */
-  async listSessions(): Promise<ActiveSession[]> {
+  async listSessions(): Promise<SessionWithDeviceKey[]> {
     const raw = await this.request<unknown>('/v1/auth/sessions', { method: 'GET' });
     const root = asRecord(raw);
     const list = Array.isArray(raw)
@@ -610,10 +874,68 @@ export class VerificationApiClient {
         : Array.isArray(root.items)
           ? root.items
           : [];
-    return list
+    const sessions = list
       .map(normalizeActiveSession)
-      .filter((item): item is ActiveSession => item !== null)
+      .filter((item): item is SessionWithDeviceKey => item !== null)
       .sort((a, b) => Number(b.is_current) - Number(a.is_current));
+    // a waiting key's expiry is only in its own view: read it, so the card can say how long is left
+    return Promise.all(
+      sessions.map(async (s) => {
+        const pendingId = s.device_key?.pending_id;
+        if (!pendingId) return s;
+        const view = await this.getPendingDeviceKey(pendingId).catch(() => null);
+        const expiresIn = pendingDeviceKeyExpiresIn(view?.created_at);
+        return expiresIn === undefined ? s : { ...s, device_key: { ...s.device_key, expires_in: expiresIn } };
+      })
+    );
+  }
+
+  /** GET /v1/auth/sessions/device-key/pending/{pending_id}: the waiting key's own view (when it asked). */
+  async getPendingDeviceKey(pendingId: string): Promise<PendingDeviceKeyView | null> {
+    const id = pendingId.trim();
+    if (!id) return null;
+    const raw = asRecord(await this.request<unknown>(`/v1/auth/sessions/device-key/pending/${encodeURIComponent(id)}`, { method: 'GET' }));
+    const created = raw.created_at;
+    return {
+      pending_id: asString(raw.pending_id) ?? id,
+      device_name: asString(raw.device_name),
+      key_kind: asString(raw.key_kind),
+      created_at: typeof created === 'number' || typeof created === 'string' ? created : undefined,
+      public_key: asString(raw.public_key),
+      expires_in: asNumber(raw.expires_in),
+    };
+  }
+
+  /** POST /v1/auth/sessions/device-key/pending/{id}/approve: this device's signature over the waiting key. */
+  async approvePendingDeviceKey(
+    pendingId: string,
+    signed: { device_assertion: string; nonce: string; ts: number }
+  ): Promise<void> {
+    await this.request<unknown>(`/v1/auth/sessions/device-key/pending/${encodeURIComponent(pendingId.trim())}/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ device_assertion: signed.device_assertion, device_nonce: signed.nonce, device_ts: signed.ts }),
+    });
+  }
+
+  /** POST /v1/auth/sessions/device-key/pending/{id}/deny: any sign-in of the account may refuse a waiting key. */
+  async denyPendingDeviceKey(pendingId: string): Promise<void> {
+    await this.request<unknown>(`/v1/auth/sessions/device-key/pending/${encodeURIComponent(pendingId.trim())}/deny`, {
+      method: 'POST',
+    });
+  }
+
+  /** GET /v1/auth/cli/device/requests: new computers' sign-ins addressed to this account, still open. */
+  async listSignInRequests(): Promise<SignInRequest[]> {
+    const raw = asRecord(await this.request<unknown>('/v1/auth/cli/device/requests', { method: 'GET' }));
+    const list = Array.isArray(raw.requests) ? raw.requests : [];
+    return list.map(normalizeSignInRequest).filter((r): r is SignInRequest => r !== null);
+  }
+
+  /** POST /v1/auth/cli/device/requests/{id}/deny: refuse a sign-in without its code. */
+  async denySignInRequest(requestId: string): Promise<void> {
+    await this.request<unknown>(`/v1/auth/cli/device/requests/${encodeURIComponent(requestId.trim())}/deny`, {
+      method: 'POST',
+    });
   }
 
   /** POST /v1/auth/sessions/{session_id}/revoke */
@@ -648,7 +970,7 @@ export class VerificationApiClient {
    * Returns merged active Temporal agent sessions + open tab sessions for the
    * authenticated user. Gracefully returns [] on 404/405 pre-deploy.
    */
-  async listLiveAgentSessions(): Promise<OrchestraAgentSession[]> {
+  async listLiveAgentSessions(): Promise<LiveAgentSession[]> {
     try {
       const raw = await this.request<unknown>('/v1/agents/live-sessions', { method: 'GET' });
       return normalizeLiveSessionsPayload(raw);
@@ -661,27 +983,81 @@ export class VerificationApiClient {
   }
 
   /**
+   * Canonical wake / poke for a live agent session:
+   * `POST /v1/agents/{session_id}/poke` (falls back to `POST /v1/agent/sessions/{session_id}/wake`).
+   */
+  async pokeAgentSession(sessionId: string, prompt?: string): Promise<AgentPokeResponse> {
+    const id = sessionId.trim();
+    if (!id) {
+      throw new VerificationApiError(422, 'Session id is required', 'invalid_session_id');
+    }
+    const payload: Record<string, unknown> = {};
+    if (prompt && prompt.trim()) {
+      payload.prompt = prompt.trim();
+    }
+    let raw: unknown;
+    try {
+      raw = await this.request<unknown>(`/v1/agents/${encodeURIComponent(id)}/poke`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      if (err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
+        raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/wake`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      } else {
+        throw err;
+      }
+    }
+    const obj = asRecord(raw);
+    return {
+      ok: obj.ok !== false,
+      session_id: asString(obj.session_id) ?? id,
+      status: asString(obj.status),
+      attach_hint: asString(obj.attach_hint) ?? asString(obj.hint),
+    };
+  }
+
+  /**
    * Fetches full agent graph (GET /v1/agents, falling back to GET /v1/agents/rooms)
    * and merges live user sessions from GET /v1/agents/live-sessions.
    */
   async getAgentsOverview(): Promise<{
-    agents: OrchestraAgentSession[];
+    agents: LiveAgentSession[];
     rooms: OrchestraRoomSummary[];
   }> {
+    // The rooms come from their own door (/v1/agents/rooms); /v1/agents is the live graph of agents and has no
+    // rooms list - reading rooms from it left the Rooms tab always empty. Each room is joined with the graph so it
+    // shows who is in it and what they are doing (owner 12-12).
     const loadGraph = async (): Promise<{
       agents: OrchestraAgentSession[];
       rooms: OrchestraRoomSummary[];
     }> => {
-      try {
-        const raw = await this.request<unknown>('/v1/agents', { method: 'GET' });
-        return normalizeAgentsRoomPayload(raw);
-      } catch (err) {
-        if (err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
-          const fallbackRaw = await this.request<unknown>('/v1/agents/rooms', { method: 'GET' });
-          return normalizeAgentsRoomPayload(fallbackRaw);
-        }
-        throw err;
-      }
+      const [graphRaw, roomsRaw] = await Promise.all([
+        this.request<unknown>('/v1/agents', { method: 'GET' }).catch((err) => {
+          if (err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) return null;
+          throw err;
+        }),
+        this.request<unknown>('/v1/agents/rooms', { method: 'GET' }).catch(() => null),
+      ]);
+      // no graph (older gateway): the agents come from the rooms payload, as before
+      const graph = graphRaw
+        ? normalizeAgentsRoomPayload(graphRaw)
+        : roomsRaw
+          ? normalizeAgentsRoomPayload(roomsRaw)
+          : { agents: [], rooms: [] };
+      const nodes =
+        graphRaw && typeof graphRaw === 'object' && Array.isArray((graphRaw as { nodes?: unknown[] }).nodes)
+          ? ((graphRaw as { nodes: unknown[] }).nodes as Array<Record<string, unknown>>)
+          : [];
+      const roomList =
+        roomsRaw && typeof roomsRaw === 'object' && Array.isArray((roomsRaw as { rooms?: unknown[] }).rooms)
+          ? ((roomsRaw as { rooms: unknown[] }).rooms as Array<Record<string, unknown>>)
+          : null;
+      const rooms = roomList ? buildLiveRooms(roomList, nodes) : graph.rooms;
+      return { agents: withRoomMembers(graph.agents, rooms), rooms };
     };
 
     const [graphRes, liveRes] = await Promise.allSettled([
@@ -700,7 +1076,7 @@ export class VerificationApiClient {
     const live = liveRes.status === 'fulfilled' ? liveRes.value : [];
 
     return {
-      agents: mergeAgentSessions(graph.agents, live),
+      agents: withLiveState(mergeAgentSessions(graph.agents, live)),
       rooms: graph.rooms,
     };
   }
@@ -842,6 +1218,31 @@ export function createPreviewVerificationSnapshot(): VerificationSnapshot {
     ],
     agents: [
       {
+        id: 'mcp-imp_u_demo-a9daefbf4340',
+        name: 'Master · Webbee Desktop',
+        surface: 'mcp',
+        state: 'work',
+        task: 'Tasks, servers in the tray, Touch ID approvals',
+        project: 'webbee-code-desktop',
+        moved_at: nowSec - 20,
+        updatedAt: nowSec - 20,
+        online: true,
+        source: 'live',
+      },
+      {
+        id: 'mcp-imp_u_demo-dfeb3ba7a280',
+        name: 'Executor · gateway & panel',
+        surface: 'mcp',
+        state: 'wait',
+        task: 'Waiting for the owner’s code to deploy “connections & tasks”',
+        project: 'imperal-auth-gateway',
+        need: 'CONFIRM code for the deploy script',
+        moved_at: nowSec - 90,
+        updatedAt: nowSec - 90,
+        online: true,
+        source: 'live',
+      },
+      {
         id: 'marathon-master-sa584e1',
         name: 'Webbee Master',
         title: 'Imperal Platform Coordinator',
@@ -917,3 +1318,92 @@ export function createPreviewVerificationSnapshot(): VerificationSnapshot {
 }
 
 export const buildPreviewVerificationSnapshot = createPreviewVerificationSnapshot;
+
+/** Rooms joined with the live agent graph: members with their role and state, how many work, how many wait or
+ * failed, and the last moment anyone in the room moved. Pure; unknown shapes are skipped, never thrown. */
+/**
+ * Everyone in a room is an agent of the Agents list too (owner 12-13: "in the Agents Room I see you two, in Agents I
+ * do not"): a room member the live graph does not hold - an AI agent working through imperal-mcp - joins the list
+ * with its name, role, task and state; its kind is told by its id (mcp-...).
+ */
+/**
+ * An agent that moved in the last two minutes is working (owner 12-13: "I do not see you two in Working"): the
+ * stored state of an AI agent session lags while its steps go on; the last move is the fact.
+ */
+export function withLiveState(agents: OrchestraAgentSession[], nowSec = Date.now() / 1000): OrchestraAgentSession[] {
+  return agents.map((a) => {
+    const moved = a.moved_at ?? a.updatedAt;
+    if (a.state === 'idle' && typeof moved === 'number' && nowSec - (moved > 1e12 ? moved / 1000 : moved) < 120) {
+      return { ...a, state: 'work' };
+    }
+    return a;
+  });
+}
+
+export function withRoomMembers(agents: OrchestraAgentSession[], rooms: OrchestraRoomSummary[]): OrchestraAgentSession[] {
+  const out = [...agents];
+  const seen = new Set(agents.map((a) => a.id));
+  for (const room of rooms) {
+    for (const m of room.members ?? []) {
+      if (!m.session || seen.has(m.session)) continue;
+      seen.add(m.session);
+      out.push({
+        id: m.session,
+        name: m.role && m.role !== 'member' ? `${m.name} · ${m.role}` : m.name,
+        surface: m.session.startsWith('mcp-') ? 'mcp' : undefined,
+        state: normalizeAgentState(m.state),
+        task: m.task,
+        roomName: room.name,
+        moved_at: m.moved_at,
+        updatedAt: m.moved_at,
+        mode: m.role,
+        source: 'rooms',
+      });
+    }
+  }
+  return out;
+}
+
+export function buildLiveRooms(
+  rooms: Array<Record<string, unknown>>,
+  nodes: Array<Record<string, unknown>>
+): OrchestraRoomSummary[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const n of nodes) if (n && typeof n.id === 'string') byId.set(n.id, n);
+  const str = (v: unknown) => (typeof v === 'string' ? v : '');
+  const out: OrchestraRoomSummary[] = [];
+  for (const r of rooms) {
+    const roomId = str(r.id) || str(r.room_id);
+    if (!r || !roomId) continue;
+    const members = (Array.isArray(r.members) ? r.members : [])
+      .filter((m): m is Record<string, unknown> => Boolean(m) && typeof m === 'object')
+      .map((m) => {
+        const session = str(m.session) || str(m.session_id) || str(m.id);
+        const node = byId.get(session);
+        // the session's own last move: from the graph, else from the room member itself (gateway may give it)
+        const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+        const moved = num(node?.moved_at) ?? num(m.moved_at) ?? num(m.updated_at) ?? num(m.last_seen) ?? num(m.last_activity);
+        return {
+          session,
+          name: str(node?.title) || str(node?.name) || str(m.title) || str(m.name) || session,
+          role: str(m.role) || 'member',
+          state: str(node?.state) || str(m.state) || 'idle',
+          ...(str(node?.task) || str(m.task) ? { task: str(node?.task) || str(m.task) } : {}),
+          ...(moved != null ? { moved_at: moved } : {}),
+        };
+      })
+      .filter((m) => m.session);
+    const last = members.reduce((acc, m) => Math.max(acc, m.moved_at ?? 0), 0);
+    out.push({
+      id: roomId,
+      name: str(r.name) || roomId,
+      ...(str(r.goal) ? { goal: str(r.goal) } : {}),
+      member_count: members.length,
+      members,
+      working: members.filter((m) => m.state === 'work').length,
+      attention: members.filter((m) => m.state === 'wait' || m.state === 'fail').length,
+      ...(last ? { last_activity: last } : {}),
+    });
+  }
+  return out;
+}

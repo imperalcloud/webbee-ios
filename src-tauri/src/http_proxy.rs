@@ -1,12 +1,17 @@
-// Webbee — CORS-safe Imperal Gateway HTTP Proxy for Tauri v2 (Desktop + iOS/Android)
-// Routes `https://*.imperal.io` (and localhost dev) API calls through Rust `reqwest`
+// Webbee Mobile — CORS-safe Imperal Gateway HTTP Proxy for Tauri v2 (iOS / Host)
+// Routes `https://*.imperal.io` (and localhost dev) API calls through `crate::gateway`
 // so WKWebView on iOS (`tauri://localhost`) never hits CORS preflight blocks,
-// and transparently auto-refreshes expired Bearer JWTs on 401.
+// NEVER handles raw Bearer JWTs in JavaScript, and auto-refreshes via Rust single-flight.
 
 use reqwest::{Client, Method, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::Duration;
+
+use crate::config::{is_http_or_https, DEFAULT_GATEWAY_URL};
+use crate::gateway::{
+    apply_canonical_headers, b64_decode, b64_encode, is_loopback_host, proxy_http_client,
+    send_authed_or_anon, validate_imperal_gateway_url,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct GatewayHttpRequest {
@@ -36,20 +41,7 @@ pub struct GatewayHttpResponse {
 }
 
 pub(crate) fn validate_gateway_url(raw: &str) -> Result<Url, String> {
-    let parsed = Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {}", e))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "URL missing host".to_string())?
-        .to_ascii_lowercase();
-
-    let is_imperal = host == "imperal.io" || host.ends_with(".imperal.io");
-    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
-
-    match parsed.scheme() {
-        "https" if is_imperal || is_loopback => Ok(parsed),
-        "http" if is_loopback => Ok(parsed),
-        _ => Err(format!("Blocked non-gateway host or insecure scheme: {}", host)),
-    }
+    validate_imperal_gateway_url(raw)
 }
 
 fn is_auth_refresh_exempt(url: &Url) -> bool {
@@ -59,161 +51,58 @@ fn is_auth_refresh_exempt(url: &Url) -> bool {
         || p == "/v1/auth/cli/device/authorize"
         || p == "/v1/auth/cli/device/code"
         || p == "/v1/auth/cli/device/token"
+        || p == "/v1/auth/.well-known/auth-config"
 }
 
 fn origin_from_url(url: &Url) -> String {
+    let default_host = Url::parse(DEFAULT_GATEWAY_URL)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+        .unwrap_or_default();
+    let host = url.host_str().unwrap_or(&default_host);
     match url.port() {
-        Some(port) => format!(
-            "{}://{}:{}",
-            url.scheme(),
-            url.host_str().unwrap_or("auth.imperal.io"),
-            port
-        ),
-        None => format!(
-            "{}://{}",
-            url.scheme(),
-            url.host_str().unwrap_or("auth.imperal.io")
-        ),
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
     }
 }
 
 fn refresh_gateway_url_for(url: &Url) -> String {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    if host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host.starts_with("auth.")
-    {
+    if is_loopback_host(&host) || host.starts_with("auth.") {
         return origin_from_url(url);
     }
     let configured = crate::settings_store::load_settings_sync().gateway_url;
     let trimmed = configured.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if is_http_or_https(trimmed) {
         trimmed.to_string()
     } else {
-        "https://auth.imperal.io".to_string()
+        DEFAULT_GATEWAY_URL.to_string()
     }
 }
 
-fn has_bearer_auth(headers: &HashMap<String, String>) -> bool {
-    headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("authorization")
-            && v.trim_start().to_ascii_lowercase().starts_with("bearer ")
-    })
-}
-
-fn replace_bearer_header(headers: &mut HashMap<String, String>, token: &str) {
-    let keys: Vec<String> = headers
-        .keys()
-        .filter(|k| k.eq_ignore_ascii_case("authorization"))
-        .cloned()
-        .collect();
-    for k in keys {
-        headers.remove(&k);
-    }
-    headers.insert("Authorization".to_string(), format!("Bearer {}", token));
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i] as u32;
-        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if i + 1 < bytes.len() {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if i + 2 < bytes.len() {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-        i += 3;
-    }
-    out
-}
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err(format!("Invalid base64 byte: {}", b)),
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
-}
-
-async fn send_once(
+fn build_proxy_request(
     client: &Client,
     method: &Method,
     url: &Url,
     headers: &HashMap<String, String>,
     body_bytes: Option<&[u8]>,
-) -> Result<reqwest::Response, String> {
+) -> reqwest::RequestBuilder {
     let mut builder = client.request(method.clone(), url.clone());
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
+        // Strip host, content-length, and ANY caller-supplied Authorization header:
+        // `crate::gateway` is the sole holder and injector of Bearer tokens.
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("authorization")
+        {
             continue;
         }
         builder = builder.header(k.as_str(), v.as_str());
-    }
-    let has_header = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
-    #[cfg(target_os = "ios")]
-    {
-        if !has_header("x-imperal-surface") {
-            builder = builder.header("X-Imperal-Surface", "ios");
-        }
-        if !has_header("x-imperal-device-type") {
-            builder = builder.header("X-Imperal-Device-Type", "mobile");
-        }
-        if !has_header("x-imperal-os-name") {
-            builder = builder.header("X-Imperal-OS-Name", "iOS");
-        }
-        if !has_header("x-imperal-device-name") {
-            builder = builder.header("X-Imperal-Device-Name", "Webbee iPhone");
-        }
-    }
-    #[cfg(not(target_os = "ios"))]
-    {
-        if !has_header("x-imperal-device-type") {
-            builder = builder.header("X-Imperal-Device-Type", "desktop");
-        }
-        if !has_header("x-imperal-os-name") {
-            builder = builder.header("X-Imperal-OS-Name", std::env::consts::OS);
-        }
-    }
-    if !has_header("x-imperal-app-version") {
-        builder = builder.header("X-Imperal-App-Version", env!("CARGO_PKG_VERSION"));
     }
     if let Some(bytes) = body_bytes {
         builder = builder.body(bytes.to_vec());
     }
     builder
-        .send()
-        .await
-        .map_err(|e| format!("Gateway request failed: {}", e))
 }
 
 #[tauri::command]
@@ -222,41 +111,36 @@ pub async fn gateway_http_request(req: GatewayHttpRequest) -> Result<GatewayHttp
     let method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|e| format!("Invalid HTTP method: {}", e))?;
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("HTTP client error: {}", e))?;
+    let client = proxy_http_client()?;
 
     let body_bytes: Option<Vec<u8>> = if let Some(b64) = req.body_base64.as_deref() {
-        Some(base64_decode(b64)?)
+        Some(b64_decode(b64)?)
     } else {
         req.body.as_ref().map(|s| s.as_bytes().to_vec())
     };
 
-    let mut headers = req.headers.clone();
-    let can_refresh = !is_auth_refresh_exempt(&url) && has_bearer_auth(&headers);
-    let refresh_gw = refresh_gateway_url_for(&url);
-
-    // Proactive refresh if stored credentials are expired / about to expire
-    if can_refresh {
-        if let Ok(fresh) = crate::keychain::refresh_credentials_if_needed(&refresh_gw, false).await {
-            if !fresh.access_token.trim().is_empty() {
-                replace_bearer_header(&mut headers, &fresh.access_token);
-            }
-        }
-    }
-
-    let mut resp = send_once(&client, &method, &url, &headers, body_bytes.as_deref()).await?;
-
-    // Reactive single-flight refresh on 401
-    if resp.status().as_u16() == 401 && can_refresh {
-        if let Ok(refreshed) = crate::keychain::refresh_credentials_if_needed(&refresh_gw, true).await {
-            if !refreshed.access_token.trim().is_empty() {
-                replace_bearer_header(&mut headers, &refreshed.access_token);
-                resp = send_once(&client, &method, &url, &headers, body_bytes.as_deref()).await?;
-            }
-        }
-    }
+    let resp = if is_auth_refresh_exempt(&url) {
+        apply_canonical_headers(
+            build_proxy_request(client, &method, &url, &req.headers, body_bytes.as_deref()),
+            None,
+        )
+        .send()
+        .await
+        .map_err(|e| format!("Gateway request failed: {}", e))?
+    } else {
+        let refresh_gw = refresh_gateway_url_for(&url);
+        send_authed_or_anon(&refresh_gw, || {
+            Ok(build_proxy_request(
+                client,
+                &method,
+                &url,
+                &req.headers,
+                body_bytes.as_deref(),
+            ))
+        })
+        .await
+        .map_err(|e| format!("Gateway request failed: {}", e))?
+    };
 
     let status = resp.status().as_u16();
     let ok = resp.status().is_success();
@@ -277,7 +161,7 @@ pub async fn gateway_http_request(req: GatewayHttpRequest) -> Result<GatewayHttp
             status,
             ok,
             headers: resp_headers,
-            body: base64_encode(&raw_bytes),
+            body: b64_encode(&raw_bytes),
             is_base64: true,
         })
     } else {
@@ -315,11 +199,7 @@ mod tests {
 
         let panel_url = Url::parse("https://panel.imperal.io/api/v1/something").unwrap();
         let resolved = refresh_gateway_url_for(&panel_url);
-        assert!(
-            resolved.starts_with("https://") || resolved.starts_with("http://"),
-            "resolved refresh gateway should be a valid URL: {}",
-            resolved
-        );
+        assert!(is_http_or_https(&resolved));
         assert_ne!(resolved, "https://panel.imperal.io");
     }
 
@@ -330,12 +210,14 @@ mod tests {
         let authorize = Url::parse("https://auth.imperal.io/v1/auth/cli/device/authorize").unwrap();
         let code = Url::parse("https://auth.imperal.io/v1/auth/cli/device/code").unwrap();
         let token = Url::parse("https://auth.imperal.io/v1/auth/cli/device/token").unwrap();
+        let discovery = Url::parse("https://auth.imperal.io/v1/auth/.well-known/auth-config").unwrap();
 
         assert!(!is_auth_refresh_exempt(&approve));
         assert!(!is_auth_refresh_exempt(&deny));
         assert!(is_auth_refresh_exempt(&authorize));
         assert!(is_auth_refresh_exempt(&code));
         assert!(is_auth_refresh_exempt(&token));
+        assert!(is_auth_refresh_exempt(&discovery));
     }
 
     #[test]
@@ -345,8 +227,8 @@ mod tests {
             .copied()
             .chain([0u8, 1, 2, 127, 128, 254, 255])
             .collect();
-        let encoded = base64_encode(&sample);
-        let decoded = base64_decode(&encoded).expect("valid base64");
+        let encoded = b64_encode(&sample);
+        let decoded = b64_decode(&encoded).expect("valid base64");
         assert_eq!(decoded, sample);
     }
 }

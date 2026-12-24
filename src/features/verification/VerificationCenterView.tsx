@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { lookupDeviceCode } from './deviceLookup';
+import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
 import {
   Bot,
   KeyRound,
@@ -13,19 +15,18 @@ import {
   resolveLocale,
   type ResolvedLocale,
 } from '../../lib/ui-helpers';
-import {
-  ApprovalsPanel,
-  DeviceVerifyCard,
-  SessionsPanel,
-  getVerificationCopy,
-  type VerificationSection,
-} from '@imperal/ui-kit/work';
-import { Button } from '@imperal/ui-kit/controls';
 import { AgentsPanel } from './components/AgentsPanel';
+import { ApprovalsPanel } from '@imperal/ui-kit/work';
+import { DeviceVerifyCard } from '@imperal/ui-kit/work';
+import { SessionsPanel } from '@imperal/ui-kit/work';
+import { getVerificationCopy } from '@imperal/ui-kit/work';
 import {
   useVerificationCenter,
   type UseVerificationCenterResult,
 } from './useVerificationCenter';
+
+import type { VerificationSection } from '@imperal/ui-kit/work';
+import { Button, Chip, CountBadge } from '@imperal/ui-kit/controls';
 
 type ConcreteVerificationSection = Exclude<VerificationSection, 'all'>;
 
@@ -55,8 +56,13 @@ function resolveAllowedSections(
 }
 
 export interface VerificationCenterViewProps {
-  /** Bearer JWT for auth.imperal.io. */
-  token: string | null;
+  /** Whether the user is signed in (Rust gateway attaches auth headers automatically). */
+  signedIn?: boolean;
+  authenticated?: boolean;
+  /** Signed-in user id for device-key approval signing. */
+  userId?: string | null;
+  /** Optional legacy token prop for tests/previews; never attached as a header in TS. */
+  token?: string | null;
   gatewayUrl?: string;
   panelUrl?: string;
   /** Language override ('en' | 'ru' | 'auto'). */
@@ -79,7 +85,10 @@ export interface VerificationCenterViewProps {
 }
 
 export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
-  token,
+  signedIn,
+  authenticated,
+  userId = null,
+  token = null,
   gatewayUrl,
   panelUrl,
   language = 'auto',
@@ -119,7 +128,11 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allowedSections.join(',')]);
 
+  const resolvedSignedIn = signedIn ?? authenticated;
+
   const internalVc = useVerificationCenter({
+    signedIn: resolvedSignedIn,
+    userId,
     token,
     gatewayUrl,
     previewMode,
@@ -128,7 +141,7 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
 
   const vc = controller ?? internalVc;
 
-  const isAuthenticated = previewMode || Boolean(token && token.trim());
+  const isAuthenticated = previewMode || Boolean(resolvedSignedIn ?? (token && token.trim()));
 
   const sectionTabs: Array<{
     id: VerificationSection;
@@ -204,16 +217,16 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
   return (
     <div
       data-testid="verification-center"
-      className={`mx-auto w-full max-w-5xl ${
-        compact ? 'px-3 py-3' : 'px-3.5 py-4 sm:px-6 sm:py-6'
-      } ${className}`}
+      className={`mx-auto w-full min-w-0 max-w-5xl overflow-x-hidden ${
+ compact ? 'px-0.5 py-0.5' : 'px-3.5 py-4 sm:px-6 sm:py-6'
+ } ${className}`}
     >
       {/* Top Hero Header */}
       {!hideHeader && (
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-lg font-semibold tracking-tight text-[var(--imp-color-text)] sm:text-xl">
+              <h1 className="text-lg font-semibold tracking-tight text-body sm:text-xl">
                 {copy.title}
               </h1>
               {previewMode && (
@@ -234,7 +247,7 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
               )}
             </div>
             {!compact && (
-              <p className="mt-1 text-xs leading-relaxed text-[var(--imp-color-text-muted)] sm:text-sm">
+              <p className="mt-1 text-xs leading-relaxed text-muted sm:text-sm">
                 {copy.subtitle}
               </p>
             )}
@@ -242,17 +255,15 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
 
           <div className="flex items-center gap-2">
             {!compact && Math.floor(vc.snapshot.fetchedAt / 1000) > 0 && (
-              <span className="hidden text-[11px] text-[var(--imp-color-text-subtle)] sm:inline">
+              <span className="hidden text-xs text-subtle sm:inline">
                 {copy.lastUpdated}: {formatUnixRelative(Math.floor(vc.snapshot.fetchedAt / 1000))}
               </span>
             )}
             <Button
-              type="button"
-              variant="secondary"
               data-testid="verification-refresh-btn"
               onClick={() => void vc.refresh()}
               disabled={!isAuthenticated || vc.refreshing}
-              className="min-h-[44px]"
+              className="text-sm"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${vc.refreshing ? 'animate-spin' : ''}`}
@@ -285,13 +296,13 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveSection('approvals')}
-                  className="flex min-h-[68px] flex-col justify-between rounded-[var(--imp-radius-md)] border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-3 text-left transition-colors hover:border-[var(--imp-color-border-strong)]"
+                  className="flex min-h-[68px] flex-col justify-between surface border p-3 text-left transition-colors hover:border-border-strong"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[var(--imp-color-text-muted)]">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted">
                     <span>{copy.kpi.pendingApprovals}</span>
-                    <ShieldCheck className="h-3.5 w-3.5 text-[var(--imp-color-warning)]" />
+                    <ShieldCheck className="h-3.5 w-3.5 text-warning" />
                   </div>
-                  <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--imp-color-text)]">
+                  <div className="mt-1 text-xl font-semibold tabular-nums text-body">
                     {vc.pendingConfirmations.length}
                   </div>
                 </button>
@@ -301,13 +312,13 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveSection('sessions')}
-                  className="flex min-h-[68px] flex-col justify-between rounded-[var(--imp-radius-md)] border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-3 text-left transition-colors hover:border-[var(--imp-color-border-strong)]"
+                  className="flex min-h-[68px] flex-col justify-between surface border p-3 text-left transition-colors hover:border-border-strong"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[var(--imp-color-text-muted)]">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted">
                     <span>{copy.kpi.activeDevices}</span>
-                    <Smartphone className="h-3.5 w-3.5 text-[var(--imp-color-primary)]" />
+                    <Smartphone className="h-3.5 w-3.5 text-primary" />
                   </div>
-                  <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--imp-color-text)]">
+                  <div className="mt-1 text-xl font-semibold tabular-nums text-body">
                     {vc.sessions.length}
                   </div>
                 </button>
@@ -317,13 +328,13 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveSection('agents')}
-                  className="flex min-h-[68px] flex-col justify-between rounded-[var(--imp-radius-md)] border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-3 text-left transition-colors hover:border-[var(--imp-color-border-strong)]"
+                  className="flex min-h-[68px] flex-col justify-between surface border p-3 text-left transition-colors hover:border-border-strong"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[var(--imp-color-text-muted)]">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted">
                     <span>{copy.kpi.liveAgents}</span>
-                    <Bot className="h-3.5 w-3.5 text-[var(--imp-status-work-ink)]" />
+                    <Bot className="h-3.5 w-3.5 text-success" />
                   </div>
-                  <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--imp-color-text)]">
+                  <div className="mt-1 text-xl font-semibold tabular-nums text-body">
                     {vc.agents.length}
                   </div>
                 </button>
@@ -333,13 +344,13 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveSection('device')}
-                  className="flex min-h-[68px] flex-col justify-between rounded-[var(--imp-radius-md)] border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-3 text-left transition-colors hover:border-[var(--imp-color-border-strong)]"
+                  className="flex min-h-[68px] flex-col justify-between surface border p-3 text-left transition-colors hover:border-border-strong"
                 >
-                  <div className="flex items-center justify-between text-[11px] font-medium text-[var(--imp-color-text-muted)]">
+                  <div className="flex items-center justify-between text-xs font-medium text-muted">
                     <span>{copy.tabs.device}</span>
-                    <KeyRound className="h-3.5 w-3.5 text-[var(--imp-color-accent)]" />
+                    <KeyRound className="h-3.5 w-3.5 text-accent" />
                   </div>
-                  <div className="mt-1 text-xs font-medium text-[var(--imp-color-primary)]">
+                  <div className="mt-1 text-xs font-medium text-primary">
                     {copy.device.approveBtn} →
                   </div>
                 </button>
@@ -351,36 +362,25 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
           {sectionTabs.length > 1 && (
             <nav
               aria-label={copy.title}
-              className="imp-no-scrollbar mt-4 flex items-center gap-1.5 overflow-x-auto pb-0.5"
+              className={`imp-no-scrollbar mt-3 flex items-center gap-1.5 pb-0.5 ${
+ compact ? 'flex-wrap' : 'overflow-x-auto'
+ }`}
             >
               {sectionTabs.map((tab) => {
                 const isActive = activeSection === tab.id;
                 return (
-                  <button
+                  <Chip
                     key={tab.id}
-                    type="button"
                     data-testid={`verification-tab-${tab.id}`}
-                    aria-pressed={isActive}
+                    selected={isActive}
                     onClick={() => setActiveSection(tab.id)}
-                    className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1.5 rounded-full px-4 py-2 text-xs font-medium transition-colors ${
-                      isActive
-                        ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)]'
-                        : 'border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] text-[var(--imp-color-text-muted)] hover:text-[var(--imp-color-text)]'
-                    }`}
+                    className="shrink-0"
                   >
                     <span>{tab.label}</span>
                     {tab.badge !== undefined && tab.badge > 0 && (
-                      <span
-                        className={`inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 text-[10px] font-semibold ${
-                          isActive
-                            ? 'bg-white/20 text-[var(--imp-color-text-on-primary)]'
-                            : 'bg-[var(--imp-color-surface-2)] text-[var(--imp-color-text)]'
-                        }`}
-                      >
-                        {tab.badge}
-                      </span>
+                      <CountBadge count={tab.badge} quiet={!isActive} />
                     )}
-                  </button>
+                  </Chip>
                 );
               })}
             </nav>
@@ -403,14 +403,16 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
           )}
 
           {/* Main Sections Stack */}
-          <div className={`${hideHeader && compact && allowedSections.length <= 1 ? '' : 'mt-4'} space-y-4`}>
+          <div className={`${hideHeader && compact && allowedSections.length <= 1 ? '' : 'mt-3'} space-y-3 min-w-0 max-w-full`}>
             {showApprovals && (
               <ApprovalsPanel
+                canReleaseHere={canReleaseOnThisDevice()}
                 gates={vc.confirmations}
                 locale={locale}
                 copy={copy.approvals}
                 pendingGateId={vc.pendingGateId}
                 panelUrl={panelUrl}
+                compact={compact}
                 onDecide={vc.decideConfirmation}
                 onOpenExternalUrl={onOpenExternalUrl}
               />
@@ -418,9 +420,11 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
 
             {showDevice && (
               <DeviceVerifyCard
+                onLookup={lookupDeviceCode}
                 copy={copy.device}
                 busy={vc.approvingDevice}
                 denying={vc.denyingDevice}
+                compact={compact}
                 onApprove={vc.approveDeviceCode}
                 onDeny={vc.denyDeviceCode}
               />
@@ -432,6 +436,7 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
                 copy={copy.sessions}
                 pendingSessionId={vc.pendingSessionId}
                 revokingOthers={vc.revokingOthers}
+                compact={compact}
                 onRevoke={vc.revokeSession}
                 onRevokeOthers={vc.revokeOtherSessions}
               />
@@ -443,6 +448,7 @@ export const VerificationCenterView: React.FC<VerificationCenterViewProps> = ({
                 rooms={vc.rooms}
                 locale={locale}
                 copy={copy.agents}
+                compact={compact}
               />
             )}
           </div>

@@ -1,10 +1,21 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
-  DButton,
   DFileUpload,
   DBadge,
   type UIAction,
 } from '@imperal/ui-kit';
+import { Button, CountBadge, IconButton, Input } from '@imperal/ui-kit/controls';
+import {
+  CloudSyncBadge,
+  ProjectRow,
+  SidebarSectionHeader,
+  SidebarTop,
+  sidebarEmptyClass,
+  sidebarIconButtonClass,
+  sidebarRowClass,
+  sidebarSectionClass,
+  useSectionOpen,
+} from '@imperal/ui-kit/shell';
 import {
   RefreshCw,
   Search,
@@ -26,7 +37,6 @@ import {
   AlertCircle,
   Paperclip,
   Hash,
-  MoreVertical,
   Zap,
   ChevronRight,
   Radio,
@@ -34,13 +44,14 @@ import {
   Bot,
   Smartphone,
   Clock,
-  AudioLines,
   ArrowDown,
   Pin,
   FolderPlus,
   Folder,
   FolderInput,
   Share2,
+  Plus,
+  ListFilter,
 } from 'lucide-react';
 import { invokeCommand, listenEvent, isTauriEnvironment, openExternalUrl } from '../../lib/bridge';
 import { api } from '../../lib/api';
@@ -65,7 +76,24 @@ import {
   isValidRecordedClip,
   sanitizeSpeakText,
 } from '../mobile/mobileVoice';
-import { UnifiedPromptComposer } from '@imperal/ui-kit/work';
+import {
+  DEFAULT_VOICE_SPEED,
+  EmptyActions,
+  UnifiedPromptComposer,
+  normalizeVoiceSpeed,
+  type FileAttachmentStatus,
+  type UnifiedSendShortcut,
+  type UnifiedTtsReplyMode,
+  type VoicePlaybackSpeed,
+} from '@imperal/ui-kit/work';
+import {
+  MAX_UNIFIED_FILE_UPLOAD_BYTES,
+  createAttachmentPreviewUrl,
+  deleteFile,
+  revokeAttachmentPreviewUrl,
+  uploadFile,
+} from '../../lib/files';
+import { NewProjectDialog } from '../../components/NewProjectDialog';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
 import { chargedLineOf } from '../../lib/turnUsage';
@@ -96,6 +124,7 @@ import {
 } from './chatProjectsStore';
 import { formatConversationForShare, shareTextContent, type ShareResult } from '../../lib/shareChat';
 import { ShareChatSheet } from './ShareChatSheet';
+import type { LiveAgentCategory, LiveAgentSession } from '../verification/verificationApi';
 import type {
   ChatAttachmentRef,
   ChatFileUploadResult,
@@ -109,13 +138,6 @@ import type {
   VoiceReplyPref,
   WorkspaceProject,
 } from '../../types';
-
-interface ActiveConnectedSession {
-  id: string;
-  slot_id: string;
-  repo_key: string;
-  title: string;
-}
 
 export interface ConversationsViewProps {
   userBalance?: number;
@@ -140,6 +162,22 @@ export interface ConversationsViewProps {
   shareChatSignal?: number;
   /** Reports the active conversation title back to MobileUltraShell's single top row. */
   onActiveTitleChange?: (title: string | null) => void;
+  /** Canonical live agents from GET /v1/agents/live-sessions (strictly in left sidebar per ICNLI 2.1). */
+  liveAgents?: LiveAgentSession[];
+  liveAgentsRefreshing?: boolean;
+  pokingAgentId?: string | null;
+  onRefreshLiveAgents?: () => void;
+  onPokeAgent?: (
+    sessionId: string,
+    prompt?: string
+  ) => Promise<{ ok: boolean; status?: string; attachHint?: string; error?: string }>;
+  /** Opens Security Center when tapping an agent waiting on user confirmation. */
+  onOpenSecurityCenter?: () => void;
+  /** Deep-link target from OS/push notification tap to select a specific conversation. */
+  openConversationTarget?: { conversationId: string; seq: number } | null;
+  /** Deep-link target agent id to highlight and expand in the left sidebar. */
+  focusAgentId?: string | null;
+  onClearFocusAgent?: () => void;
 }
 
 interface TurnActionItem {
@@ -166,6 +204,13 @@ interface PendingUploadFileParam {
 
 interface UploadedAttachmentEntry extends ChatAttachmentRef {
   client_id: string;
+  status: FileAttachmentStatus;
+  progress?: number;
+  previewUrl?: string;
+  error?: string;
+  file?: File;
+  dataBase64?: string;
+  localPath?: string;
 }
 
 type UploadStatusMap = Record<string, { status: 'uploading' | 'ready' | 'error'; error?: string }>;
@@ -399,6 +444,15 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   openThreadsSignal = 0,
   shareChatSignal = 0,
   onActiveTitleChange,
+  liveAgents = [],
+  liveAgentsRefreshing = false,
+  pokingAgentId = null,
+  onRefreshLiveAgents,
+  onPokeAgent,
+  onOpenSecurityCenter,
+  openConversationTarget = null,
+  focusAgentId = null,
+  onClearFocusAgent,
 }) => {
   const { t, locale } = useI18n();
   const isRu = locale === 'ru';
@@ -440,17 +494,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [lastTurnChips, setLastTurnChips] = useState<NextStepChip[]>([]);
   const [turnCreditsUsed, setTurnCreditsUsed] = useState<number | null>(null);
 
-  // Rename / edit state
+  // Rename / edit / delete state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
+  const [deletingConvId, setDeletingConvId] = useState<string | null>(null);
 
-  // Local Chat Projects (Groups), Pinning & Share state
+  // Cloud-first Chat Projects (Desktop 1:1 tree), Pinning & Share state
   const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [projectsOpen, toggleProjects] = useSectionOpen('mobile_chat_projects');
+  const [chatsOpen, toggleChats] = useSectionOpen('mobile_chat_threads');
+  const [channelFilterOpen, setChannelFilterOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
-  const [newProjectName, setNewProjectName] = useState('');
-  const [renamingProjectId, setRenamingProjectId] = useState<string | null>(null);
-  const [renameProjectName, setRenameProjectName] = useState('');
   const [movingConvId, setMovingConvId] = useState<string | null>(null);
   const [draggingConvId, setDraggingConvId] = useState<string | null>(null);
   const [dragTargetProjectId, setDragTargetProjectId] = useState<string | null>(null);
@@ -488,16 +544,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   // Voice state
   const [recording, setRecording] = useState(false);
+  const [recordingElapsedSec, setRecordingElapsedSec] = useState(0);
   const [transcribing, setTranscribing] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [voicePref, setVoicePref] = useState<VoiceReplyPref>({ reply_mode: 'off' });
 
-  // Attachments state (#7 File Reader + /v1/chat/send attachments)
+  // Attachments state (Unified File Bus /v1/files + immediate optimistic cards)
   const [attachOpen, setAttachOpen] = useState(false);
   const [uploadRevision, setUploadRevision] = useState(0);
   const [uploadStatuses, setUploadStatuses] = useState<UploadStatusMap>({});
   const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachmentEntry[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
+  const cancelledUploadsRef = useRef<Set<string>>(new Set());
+  const uploadedAttachmentsRef = useRef<UploadedAttachmentEntry[]>([]);
+  uploadedAttachmentsRef.current = uploadedAttachments;
+  const hasPendingUploads = useMemo(
+    () => uploadingFiles || uploadedAttachments.some((a) => a.status === 'uploading' || a.status === 'queued'),
+    [uploadingFiles, uploadedAttachments]
+  );
 
   // Panel Hub Composer state & Connected Sessions
   const [draftText, setDraftText] = useState('');
@@ -505,6 +569,39 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const clientSurface = useMemo(() => getClientSurface(), []);
   const isMobileSurface = clientSurface === 'ios' || clientSurface === 'android-phone';
   const [voiceBands, setVoiceBands] = useState<number[]>(() => new Array(12).fill(0.08));
+  const [sendShortcut, setSendShortcut] = useState<UnifiedSendShortcut>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('webbee.sendShortcut') : null;
+      return saved === 'mod_enter' ? 'mod_enter' : 'enter';
+    } catch {
+      return 'enter';
+    }
+  });
+  const handleChangeSendShortcut = useCallback((mode: UnifiedSendShortcut) => {
+    setSendShortcut(mode);
+    try {
+      window.localStorage.setItem('webbee.sendShortcut', mode);
+    } catch {
+      // ignore storage restrictions
+    }
+  }, []);
+  const [ttsSpeed, setTtsSpeed] = useState<VoicePlaybackSpeed>(() => {
+    try {
+      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('webbee.ttsSpeed') : null;
+      return saved ? normalizeVoiceSpeed(Number(saved)) : DEFAULT_VOICE_SPEED;
+    } catch {
+      return DEFAULT_VOICE_SPEED;
+    }
+  });
+  const handleChangeTtsSpeed = useCallback((speed: VoicePlaybackSpeed) => {
+    const normalized = normalizeVoiceSpeed(speed);
+    setTtsSpeed(normalized);
+    try {
+      window.localStorage.setItem('webbee.ttsSpeed', String(normalized));
+    } catch {
+      // ignore storage restrictions
+    }
+  }, []);
   const [voiceAutoSend, setVoiceAutoSend] = useState<boolean>(() => {
     try {
       return typeof window !== 'undefined' && window.localStorage.getItem('webbee.voiceDictationAutoSend') === '1';
@@ -523,22 +620,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       return next;
     });
   }, []);
-  const [composerMenuOpen, setComposerMenuOpen] = useState(false);
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [telegramLinked, setTelegramLinked] = useState<boolean | null>(null);
   const [telegramDeepLink, setTelegramDeepLink] = useState<string | null>(null);
   const [telegramBusy, setTelegramBusy] = useState(false);
   const [telegramError, setTelegramError] = useState<string | null>(null);
   const [telegramCopied, setTelegramCopied] = useState(false);
-  const [sessionsPopoverOpen, setSessionsPopoverOpen] = useState(false);
-  const [connectedSessions, setConnectedSessions] = useState<ActiveConnectedSession[]>([]);
-  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [agentsOpen, toggleAgents] = useSectionOpen('mobile_sidebar_live_agents');
+  const [expandedAgentId, setExpandedAgentId] = useState<string | null>(null);
+  const [pokeFeedback, setPokeFeedback] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [activityExpanded, setActivityExpanded] = useState(false);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const composerMenuRef = useRef<HTMLDivElement | null>(null);
-  const sessionsPopoverRef = useRef<HTMLDivElement | null>(null);
   const voiceRecorderRef = useRef<MobileVoiceRecorder | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -652,25 +746,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   }, []);
 
-  const loadConnectedSessions = useCallback(async () => {
-    if (isPreviewRuntime()) {
-      setConnectedSessions([]);
-      return;
-    }
-    setLoadingSessions(true);
-    try {
-      const list = await api.getActiveSessions();
-      setConnectedSessions(Array.isArray(list) ? list : []);
-    } catch {
-      setConnectedSessions([]);
-    } finally {
-      setLoadingSessions(false);
-    }
-  }, []);
-
   useEffect(() => {
     loadConversations();
-    loadConnectedSessions();
     if (!isPreviewRuntime()) {
       invokeCommand<VoiceReplyPref>('voice_get_reply_pref')
         .then((pref) => {
@@ -680,22 +757,45 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         })
         .catch(() => {});
     }
-  }, [loadConversations, loadConnectedSessions]);
+  }, [loadConversations]);
+
+  // Deep-link from OS/push notification tap -> jump straight to the conversation
+  const lastHandledOpenConvSeqRef = useRef(0);
+  useEffect(() => {
+    if (!openConversationTarget || openConversationTarget.seq === lastHandledOpenConvSeqRef.current) return;
+    lastHandledOpenConvSeqRef.current = openConversationTarget.seq;
+    const targetId = openConversationTarget.conversationId;
+    const existing = conversations.find((c) => c.id === targetId);
+    if (existing) {
+      setSelectedConv(existing);
+      setDrawerOpen(false);
+    } else {
+      void loadConversations(targetId);
+      setDrawerOpen(false);
+    }
+  }, [openConversationTarget, conversations, loadConversations]);
+
+  // Deep-link from OS/push notification tap -> open left sidebar & expand target agent
+  useEffect(() => {
+    if (!focusAgentId) return;
+    setExpandedAgentId(focusAgentId);
+    setDrawerOpen(true);
+    if (!agentsOpen) {
+      toggleAgents();
+    }
+  }, [focusAgentId, agentsOpen, toggleAgents]);
 
   useEffect(() => {
-    if (!composerMenuOpen && !sessionsPopoverOpen) return;
-    const handleDocMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (composerMenuOpen && composerMenuRef.current && !composerMenuRef.current.contains(target)) {
-        setComposerMenuOpen(false);
-      }
-      if (sessionsPopoverOpen && sessionsPopoverRef.current && !sessionsPopoverRef.current.contains(target)) {
-        setSessionsPopoverOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleDocMouseDown);
-    return () => document.removeEventListener('mousedown', handleDocMouseDown);
-  }, [composerMenuOpen, sessionsPopoverOpen]);
+    if (!recording) {
+      setRecordingElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setRecordingElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [recording]);
 
   useEffect(() => {
     stickToBottomRef.current = true;
@@ -802,6 +902,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       mobileAudioPlayer.stop();
       voiceRecorderRef.current?.cancel();
       voiceRecorderRef.current = null;
+      for (const att of uploadedAttachmentsRef.current) {
+        revokeAttachmentPreviewUrl(att.previewUrl);
+      }
     };
   }, []);
 
@@ -827,10 +930,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [loadConversations]);
 
   const handleCreateNewChat = useCallback(
-    async (initialTitle?: string): Promise<ConversationSummary | null> => {
+    async (initialTitle?: string, projectIdOverride?: string | null): Promise<ConversationSummary | null> => {
       const brandTitle = isMobileSurface ? 'Webbee Mobile' : 'Webbee Desktop';
       const title = (initialTitle || '').trim() || `${brandTitle} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-      const activeProjectId = selectedProjectId || undefined;
+      const activeProjectId =
+        projectIdOverride !== undefined ? (projectIdOverride || undefined) : (selectedProjectId || undefined);
       if (isTauriEnvironment()) {
         const created = await invokeCommand<ConversationSummary>('create_conversation', {
           title,
@@ -889,10 +993,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   };
 
-  const handleDeleteConversation = async (convId: string) => {
-    if (typeof window !== 'undefined' && !window.confirm(t('chat.delete_confirm'))) {
+  const handleDeleteConversation = async (convId: string, skipConfirm = false) => {
+    if (!skipConfirm && typeof window !== 'undefined' && !window.confirm(t('chat.delete_confirm'))) {
       return;
     }
+    setDeletingConvId(null);
     try {
       await invokeCommand('delete_conversation', { conversation_id: convId });
       setConversations((prev) => prev.filter((c) => c.id !== convId));
@@ -939,33 +1044,45 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     [projectsState.pinnedIds, selectedConv?.id, updateProjectsState]
   );
 
-  const handleCreateProject = useCallback(() => {
-    const trimmed = newProjectName.trim();
-    if (!trimmed) {
+  const handleCreateProjectByName = useCallback(
+    (name: string) => {
+      const trimmed = name.trim();
       setCreatingProject(false);
-      return;
-    }
-    setNewProjectName('');
-    setCreatingProject(false);
-    if (isPreviewRuntime()) {
-      updateProjectsState((prev) => createProject(prev, trimmed).state);
-      return;
-    }
-    void createCloudChatProject(projectsStateRef.current, trimmed)
-      .then((res) => {
-        projectsStateRef.current = res.state;
-        setProjectsState(res.state);
-      })
-      .catch(() => {
-        updateProjectsState((prev) => createProject(prev, trimmed).state);
-      });
-  }, [newProjectName, updateProjectsState]);
+      if (!trimmed) return;
+      if (isPreviewRuntime()) {
+        updateProjectsState((prev) => {
+          const res = createProject(prev, trimmed);
+          if (res.project?.id) {
+            setExpandedProjects((exp) => ({ ...exp, [res.project!.id]: true }));
+          }
+          return res.state;
+        });
+        return;
+      }
+      void createCloudChatProject(projectsStateRef.current, trimmed)
+        .then((res) => {
+          projectsStateRef.current = res.state;
+          setProjectsState(res.state);
+          if (res.project?.id) {
+            setExpandedProjects((exp) => ({ ...exp, [res.project!.id]: true }));
+          }
+        })
+        .catch(() => {
+          updateProjectsState((prev) => {
+            const res = createProject(prev, trimmed);
+            if (res.project?.id) {
+              setExpandedProjects((exp) => ({ ...exp, [res.project!.id]: true }));
+            }
+            return res.state;
+          });
+        });
+    },
+    [updateProjectsState]
+  );
 
   const handleRenameProjectSubmit = useCallback(
-    (projectId: string) => {
-      const trimmed = renameProjectName.trim();
-      setRenamingProjectId(null);
-      setRenameProjectName('');
+    (projectId: string, nextName: string) => {
+      const trimmed = nextName.trim();
       if (!trimmed) return;
       if (isPreviewRuntime()) {
         updateProjectsState((prev) => renameProject(prev, projectId, trimmed));
@@ -980,7 +1097,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           updateProjectsState((prev) => renameProject(prev, projectId, trimmed));
         });
     },
-    [renameProjectName, updateProjectsState]
+    [updateProjectsState]
   );
 
   const handleDeleteProject = useCallback(
@@ -1108,11 +1225,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     [isRu, selectedConv?.title, showShareToast]
   );
 
+  const lastHandledShareSignalRef = useRef(shareChatSignal);
+  const handleShareConversationRef = useRef(handleShareConversation);
+  handleShareConversationRef.current = handleShareConversation;
+
   useEffect(() => {
-    if (shareChatSignal > 0) {
-      void handleShareConversation();
+    if (shareChatSignal > 0 && shareChatSignal !== lastHandledShareSignalRef.current) {
+      lastHandledShareSignalRef.current = shareChatSignal;
+      void handleShareConversationRef.current();
     }
-  }, [shareChatSignal, handleShareConversation]);
+  }, [shareChatSignal]);
 
   const handleSpeakMessage = useCallback(
     async (msgId: string, text: string) => {
@@ -1191,13 +1313,15 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const handleSendText = useCallback(
     async (rawText: string, attachments?: Array<{ name: string; size?: number; type?: string }>, usedVoiceInput = false) => {
       const text = rawText.trim();
-      const readyAttachments: ChatAttachmentRef[] = uploadedAttachments.map((a) => ({
-        file_id: a.file_id,
-        name: a.name,
-        mime_type: a.mime_type,
-        size: a.size,
-      }));
-      if (uploadingFiles) {
+      const readyAttachments: ChatAttachmentRef[] = uploadedAttachments
+        .filter((a) => a.status === 'ready' && Boolean(a.file_id))
+        .map((a) => ({
+          file_id: a.file_id,
+          name: a.name,
+          mime_type: a.mime_type,
+          size: a.size,
+        }));
+      if (hasPendingUploads) {
         setError(t('chat.attach_waiting'));
         return;
       }
@@ -1262,6 +1386,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         }
 
         if (readyAttachments.length > 0) {
+          for (const att of uploadedAttachments) {
+            revokeAttachmentPreviewUrl(att.previewUrl);
+          }
           setUploadedAttachments([]);
           setUploadStatuses({});
           setAttachOpen(false);
@@ -1538,7 +1665,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     },
     [
       sending,
-      uploadingFiles,
+      hasPendingUploads,
       uploadedAttachments,
       selectedConv,
       handleCreateNewChat,
@@ -1585,7 +1712,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, []);
 
   const handleOpenTelegramModal = useCallback(async () => {
-    setComposerMenuOpen(false);
     setTelegramModalOpen(true);
     setTelegramError(null);
     setTelegramDeepLink(null);
@@ -1644,7 +1770,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   }, []);
 
-  const handleToggleVoiceRecord = async () => {
+  useEffect(() => {
+    if (!recording) {
+      setRecordingElapsedSec(0);
+      return;
+    }
+    setRecordingElapsedSec(0);
+    const id = window.setInterval(() => {
+      setRecordingElapsedSec((sec) => sec + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [recording]);
+
+  const handleToggleVoiceRecord = async (forceAutoSend = false) => {
     // Unlock audio context synchronously on tap so auto-TTS replies play reliably on iOS
     mobileAudioPlayer.unlock();
     if (recording && voiceRecorderRef.current) {
@@ -1691,7 +1829,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         }
         const spoken = (stt?.text || stt?.transcript || '').trim();
         if (spoken) {
-          if (voiceAutoSend) {
+          if (forceAutoSend || voiceAutoSend) {
             await handleSendText(spoken, undefined, true);
           } else {
             setDraftText((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
@@ -1770,13 +1908,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).id ===
               selectedRoomId
           );
-    const projectFiltered = selectedProjectId
-      ? channelList.filter((c) => projectsState.convProjectMap[c.id] === selectedProjectId)
-      : channelList;
     const q = search.trim().toLowerCase();
     const matched = !q
-      ? projectFiltered
-      : projectFiltered.filter(
+      ? channelList
+      : channelList.filter(
           (c) =>
             (c.title || '').toLowerCase().includes(q) ||
             (c.last_message_preview || '').toLowerCase().includes(q) ||
@@ -1796,12 +1931,543 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     conversations,
     effectiveRooms,
     selectedRoomId,
-    selectedProjectId,
-    projectsState.convProjectMap,
     projectsState.pinnedIds,
     search,
     isRu,
   ]);
+
+  const conversationsByProject = useMemo(() => {
+    const map = new Map<string, ConversationSummary[]>();
+    const validIds = new Set(projectsState.projects.map((p) => p.id));
+    for (const conv of filteredConversations) {
+      const pid = projectsState.convProjectMap[conv.id];
+      if (pid && validIds.has(pid)) {
+        const list = map.get(pid);
+        if (list) list.push(conv);
+        else map.set(pid, [conv]);
+      }
+    }
+    return map;
+  }, [filteredConversations, projectsState.convProjectMap, projectsState.projects]);
+
+  const unassignedConversations = useMemo(() => {
+    const validIds = new Set(projectsState.projects.map((p) => p.id));
+    return filteredConversations.filter((c) => {
+      const pid = projectsState.convProjectMap[c.id];
+      return !pid || !validIds.has(pid);
+    });
+  }, [filteredConversations, projectsState.convProjectMap, projectsState.projects]);
+
+  const projectsSyncMode =
+    projectsState.cloudStatus === 'synced'
+      ? 'cloud'
+      : projectsState.cloudStatus === 'unsupported'
+        ? 'fallback'
+        : null;
+
+  const renderConversationRow = (conv: ConversationSummary, nestedProjectId: string | null) => {
+    const active = selectedConv?.id === conv.id;
+    const isEditing = editingId === conv.id;
+    const isDeleting = deletingConvId === conv.id;
+    const isPinned = Boolean(conv.pinned) || projectsState.pinnedIds.includes(conv.id);
+    const assignedProjectId = nestedProjectId ?? projectsState.convProjectMap[conv.id] ?? null;
+    const assignedProject = assignedProjectId
+      ? projectsState.projects.find((p) => p.id === assignedProjectId)
+      : undefined;
+    const isMoving = movingConvId === conv.id;
+    const chInfo = classifyConversationChannel(
+      conv as Partial<ConversationSummary> & Record<string, unknown>
+    );
+
+    return (
+      <div
+        key={conv.id}
+        data-testid={`conv-row-${conv.id}`}
+        draggable={!isEditing && !isDeleting}
+        onDragStart={(e) => {
+          setDraggingConvId(conv.id);
+          e.dataTransfer.setData('text/plain', conv.id);
+          e.dataTransfer.effectAllowed = 'move';
+        }}
+        onDragEnd={() => {
+          setDraggingConvId(null);
+          setDragTargetProjectId(null);
+        }}
+        className={`group flex flex-col gap-1 transition-colors ${sidebarRowClass(active)} ${
+          draggingConvId === conv.id ? 'opacity-60' : ''
+        }`}
+      >
+        {isEditing ? (
+          <div className="flex items-center gap-1 py-0.5">
+            <Input
+              size="sm"
+              bare
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleRenameConversation(conv.id);
+                if (e.key === 'Escape') setEditingId(null);
+              }}
+              autoFocus
+              aria-label={t('chat.rename')}
+              className="flex-1 min-w-0 text-xs"
+            />
+            <IconButton
+              size="xs"
+              variant="ghost"
+              label={isRu ? 'Сохранить' : 'Save'}
+              icon={<Check className="h-3.5 w-3.5 text-primary" />}
+              onClick={() => void handleRenameConversation(conv.id)}
+            />
+            <IconButton
+              size="xs"
+              variant="ghost"
+              label={isRu ? 'Отмена' : 'Cancel'}
+              icon={<X className="h-3.5 w-3.5" />}
+              onClick={() => setEditingId(null)}
+            />
+          </div>
+        ) : isDeleting ? (
+          <div className="flex items-center justify-between gap-1.5 py-0.5">
+            <span className="text-[11px] font-medium text-danger truncate">
+              {isRu ? 'Удалить чат?' : 'Delete chat?'}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <Button
+                size="xs"
+                variant="danger"
+                onClick={() => void handleDeleteConversation(conv.id, true)}
+              >
+                {isRu ? 'Да' : 'Delete'}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setDeletingConvId(null)}
+              >
+                {isRu ? 'Нет' : 'Cancel'}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex flex-col gap-0.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedConv(conv);
+                  setDrawerOpen(false);
+                }}
+                className="w-full min-w-0 text-left py-0.5"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isPinned && (
+                    <Pin className="h-3 w-3 text-primary shrink-0 fill-current" />
+                  )}
+                  {SURFACE_ICON[chInfo.kind] || (
+                    <MessageSquare className="h-3.5 w-3.5 text-muted shrink-0" />
+                  )}
+                  <span className="text-xs font-medium text-body truncate">
+                    {conv.title}
+                  </span>
+                </div>
+                <div className="text-[10px] text-muted mt-0.5 flex flex-wrap items-center gap-1.5">
+                  <span>{isRu ? chInfo.nameRu : chInfo.nameEn}</span>
+                  {conv.updated_at && <span>· {formatIsoShort(conv.updated_at)}</span>}
+                </div>
+              </button>
+              <div
+                className={`${
+                  active || isMoving ? 'flex' : 'hidden group-hover:flex group-focus-within:flex'
+                } imp-conv-row-actions`}
+              >
+                <IconButton
+                  size="xs"
+                  variant="ghost"
+                  pressed={isPinned}
+                  label={
+                    isPinned
+                      ? isRu
+                        ? 'Открепить'
+                        : 'Unpin'
+                      : isRu
+                        ? 'Закрепить'
+                        : 'Pin'
+                  }
+                  icon={<Pin className={`h-3 w-3 ${isPinned ? 'text-primary' : ''}`} />}
+                  onClick={() => void handleTogglePinConversation(conv)}
+                />
+                <IconButton
+                  size="xs"
+                  variant="ghost"
+                  pressed={isMoving}
+                  data-testid={`conv-move-btn-${conv.id}`}
+                  label={isRu ? 'Переместить в проект' : 'Move to project'}
+                  icon={<FolderInput className={`h-3 w-3 ${isMoving ? 'text-primary' : ''}`} />}
+                  onClick={() => setMovingConvId(isMoving ? null : conv.id)}
+                />
+                <IconButton
+                  size="xs"
+                  variant="ghost"
+                  label={isRu ? 'Поделиться чатом' : 'Share chat'}
+                  icon={<Share2 className="h-3 w-3" />}
+                  onClick={() => void handleShareConversation(conv)}
+                />
+                <IconButton
+                  size="xs"
+                  variant="ghost"
+                  label={t('chat.rename')}
+                  icon={<Pencil className="h-3 w-3" />}
+                  onClick={() => {
+                    setEditingId(conv.id);
+                    setEditTitle(conv.title);
+                  }}
+                />
+                <IconButton
+                  size="xs"
+                  variant="ghost-danger"
+                  label={t('chat.delete')}
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={() => setDeletingConvId(conv.id)}
+                />
+              </div>
+            </div>
+
+            {isMoving && (
+              <div
+                data-testid={`conv-move-picker-${conv.id}`}
+                className="mt-1 pt-1.5 border-t border-hair/70 flex flex-wrap gap-1"
+              >
+                {assignedProject && (
+                  <button
+                    type="button"
+                    onClick={() => handleAssignConversationProject(conv.id, null)}
+                    className="px-2 py-0.5 rounded-md border border-hair bg-app text-[10px] text-muted hover:text-body"
+                  >
+                    {isRu ? 'Убрать из проекта' : 'Remove from project'}
+                  </button>
+                )}
+                {projectsState.projects.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      handleAssignConversationProject(conv.id, p.id);
+                      setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] transition-colors ${
+                      assignedProjectId === p.id
+                        ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/15 text-body font-semibold'
+                        : 'border-hair bg-app text-muted hover:text-body'
+                    }`}
+                  >
+                    <span
+                      className="h-1.5 w-1.5 rounded-full"
+                      style={{ backgroundColor: p.color || 'var(--imp-color-primary)' }}
+                    />
+                    <span>{p.name}</span>
+                  </button>
+                ))}
+                {projectsState.projects.length === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMovingConvId(null);
+                      setCreatingProject(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--imp-color-primary)]/40 bg-[var(--imp-color-primary)]/10 text-[10px] text-primary"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                    <span>{isRu ? 'Создать первый проект' : 'Create first project'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  useEffect(() => {
+    return () => {
+      for (const att of uploadedAttachmentsRef.current) {
+        revokeAttachmentPreviewUrl(att.previewUrl);
+      }
+    };
+  }, []);
+
+  const upsertAttachmentEntry = useCallback(
+    (clientId: string, patch: Partial<UploadedAttachmentEntry>) => {
+      setUploadedAttachments((prev) =>
+        prev.map((item) => (item.client_id === clientId ? { ...item, ...patch } : item))
+      );
+    },
+    []
+  );
+
+  const droppedAfterCancel = useCallback((clientId: string, uploadedFileId?: string | null): boolean => {
+    if (!cancelledUploadsRef.current.has(clientId)) return false;
+    cancelledUploadsRef.current.delete(clientId);
+    if (uploadedFileId) {
+      void deleteFile(uploadedFileId).catch(() => {});
+    }
+    return true;
+  }, []);
+
+  const uploadSingleBrowserFile = useCallback(
+    async (clientId: string, file: File) => {
+      setUploadStatuses((prev) => ({
+        ...prev,
+        [clientId]: { status: 'uploading' },
+      }));
+      upsertAttachmentEntry(clientId, {
+        status: 'uploading',
+        progress: 10,
+        error: undefined,
+      });
+      try {
+        const res = await uploadFile(
+          {
+            file,
+            name: file.name || 'attachment',
+            mime_type: file.type || 'application/octet-stream',
+            size: file.size,
+            purpose: 'chat',
+            conversation_id: selectedConv?.id,
+          },
+          {
+            onProgress: (pct) => {
+              upsertAttachmentEntry(clientId, { status: 'uploading', progress: pct });
+            },
+          }
+        );
+        if (droppedAfterCancel(clientId, res.file?.file_id)) return;
+        if (res.payment_required || res.status === 402) {
+          const msg = res.error || t('chat.attach_402');
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [clientId]: { status: 'error', error: t('chat.attach_402') },
+          }));
+          upsertAttachmentEntry(clientId, {
+            status: 'error',
+            progress: undefined,
+            error: t('chat.attach_402'),
+          });
+          setError(msg);
+          return;
+        }
+        if (res.ok && res.file) {
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [clientId]: { status: 'ready' },
+          }));
+          upsertAttachmentEntry(clientId, {
+            file_id: res.file.file_id,
+            name: res.file.filename || file.name || 'attachment',
+            mime_type: res.file.mime_type || file.type || 'application/octet-stream',
+            size: res.file.size_bytes ?? file.size,
+            status: 'ready',
+            progress: 100,
+            error: undefined,
+          });
+        } else {
+          const reason = res.error || t('chat.attach_failed');
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [clientId]: { status: 'error', error: reason },
+          }));
+          upsertAttachmentEntry(clientId, {
+            status: 'error',
+            progress: undefined,
+            error: reason,
+          });
+          setError(reason);
+        }
+      } catch (err) {
+        if (droppedAfterCancel(clientId, null)) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setUploadStatuses((prev) => ({
+          ...prev,
+          [clientId]: { status: 'error', error: msg },
+        }));
+        upsertAttachmentEntry(clientId, {
+          status: 'error',
+          progress: undefined,
+          error: msg,
+        });
+        setError(msg);
+      }
+    },
+    [droppedAfterCancel, selectedConv?.id, t, upsertAttachmentEntry]
+  );
+
+  const uploadSingleBase64Attachment = useCallback(
+    async (file: PendingUploadFileParam) => {
+      setUploadStatuses((prev) => ({
+        ...prev,
+        [file.client_id]: { status: 'uploading' },
+      }));
+      upsertAttachmentEntry(file.client_id, {
+        status: 'uploading',
+        progress: 10,
+        error: undefined,
+      });
+      try {
+        const res = await uploadFile(
+          {
+            name: file.name,
+            mime_type: file.mime_type,
+            size: file.size,
+            data_base64: file.data_base64,
+            purpose: 'chat',
+            conversation_id: selectedConv?.id,
+          },
+          {
+            onProgress: (pct) => {
+              upsertAttachmentEntry(file.client_id, { status: 'uploading', progress: pct });
+            },
+          }
+        );
+        if (droppedAfterCancel(file.client_id, res.file?.file_id)) return;
+        if (res.payment_required || res.status === 402) {
+          const msg = res.error || t('chat.attach_402');
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [file.client_id]: { status: 'error', error: t('chat.attach_402') },
+          }));
+          upsertAttachmentEntry(file.client_id, {
+            status: 'error',
+            progress: undefined,
+            error: t('chat.attach_402'),
+          });
+          setError(msg);
+          return;
+        }
+        if (res.ok && res.file) {
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [file.client_id]: { status: 'ready' },
+          }));
+          upsertAttachmentEntry(file.client_id, {
+            file_id: res.file.file_id,
+            name: res.file.filename || file.name,
+            mime_type: res.file.mime_type || file.mime_type,
+            size: res.file.size_bytes ?? file.size,
+            status: 'ready',
+            progress: 100,
+            error: undefined,
+          });
+        } else {
+          const reason = res.error || t('chat.attach_failed');
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [file.client_id]: { status: 'error', error: reason },
+          }));
+          upsertAttachmentEntry(file.client_id, {
+            status: 'error',
+            progress: undefined,
+            error: reason,
+          });
+          setError(reason);
+        }
+      } catch (err) {
+        if (droppedAfterCancel(file.client_id, null)) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setUploadStatuses((prev) => ({
+          ...prev,
+          [file.client_id]: { status: 'error', error: msg },
+        }));
+        upsertAttachmentEntry(file.client_id, {
+          status: 'error',
+          progress: undefined,
+          error: msg,
+        });
+        setError(msg);
+      }
+    },
+    [droppedAfterCancel, selectedConv?.id, t, upsertAttachmentEntry]
+  );
+
+  const uploadSingleLocalPath = useCallback(
+    async (clientId: string, filePath: string) => {
+      setUploadStatuses((prev) => ({
+        ...prev,
+        [clientId]: { status: 'uploading' },
+      }));
+      upsertAttachmentEntry(clientId, {
+        status: 'uploading',
+        progress: 20,
+        error: undefined,
+      });
+      try {
+        const res = await invokeCommand<ChatFileUploadResult>('chat_upload_local_file', {
+          path: filePath,
+        });
+        const uploaded = res.ok && Array.isArray(res.items) ? res.items[0] : undefined;
+        if (droppedAfterCancel(clientId, uploaded?.file_id)) return;
+        if (res.payment_required || res.status === 402) {
+          const msg = res.error || t('chat.attach_402');
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [clientId]: { status: 'error', error: t('chat.attach_402') },
+          }));
+          upsertAttachmentEntry(clientId, {
+            status: 'error',
+            progress: undefined,
+            error: t('chat.attach_402'),
+          });
+          setError(msg);
+          return;
+        }
+        if (uploaded) {
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [clientId]: { status: 'ready' },
+          }));
+          upsertAttachmentEntry(clientId, {
+            file_id: uploaded.file_id,
+            name: uploaded.name || filePath.split(/[/\\]/).pop() || 'file',
+            mime_type: uploaded.mime_type,
+            size: uploaded.size,
+            status: 'ready',
+            progress: 100,
+            error: undefined,
+          });
+        } else {
+          const reason =
+            res.error ||
+            res.rejected?.[0]?.reason ||
+            res.rejected?.[0]?.message ||
+            t('chat.attach_failed');
+          setUploadStatuses((prev) => ({
+            ...prev,
+            [clientId]: { status: 'error', error: reason },
+          }));
+          upsertAttachmentEntry(clientId, {
+            status: 'error',
+            progress: undefined,
+            error: reason,
+          });
+          setError(reason);
+        }
+      } catch (err) {
+        if (droppedAfterCancel(clientId, null)) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setUploadStatuses((prev) => ({
+          ...prev,
+          [clientId]: { status: 'error', error: msg },
+        }));
+        upsertAttachmentEntry(clientId, {
+          status: 'error',
+          progress: undefined,
+          error: msg,
+        });
+        setError(msg);
+      }
+    },
+    [droppedAfterCancel, t, upsertAttachmentEntry]
+  );
 
   const handleFileUploadAction = useCallback(
     async (action: UIAction) => {
@@ -1814,7 +2480,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(t('chat.attach_limit_10'));
       }
       const batch = rawFiles.slice(0, 10);
-      const remainingSlots = Math.max(0, 20 - uploadedAttachments.length);
+      const remainingSlots = Math.max(0, 20 - uploadedAttachmentsRef.current.length);
       if (remainingSlots === 0) {
         setError(t('chat.attach_limit_20'));
         return;
@@ -1824,127 +2490,140 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(t('chat.attach_limit_20'));
       }
 
+      const optimistic: UploadedAttachmentEntry[] = acceptedBatch.map((file) => ({
+        client_id: file.client_id,
+        file_id: '',
+        name: file.name,
+        mime_type: file.mime_type,
+        size: file.size,
+        status: 'queued',
+        progress: 5,
+        dataBase64: file.data_base64,
+      }));
+      setUploadedAttachments((prev) => [...prev, ...optimistic].slice(0, 20));
       setUploadingFiles(true);
-      for (const file of acceptedBatch) {
-        setUploadStatuses((prev) => ({
-          ...prev,
-          [file.client_id]: { status: 'uploading' },
-        }));
-        try {
-          const res = isTauriEnvironment()
-            ? await invokeCommand<ChatFileUploadResult>('chat_upload_file', {
-                name: file.name,
-                mime_type: file.mime_type,
-                size: file.size,
-                data_base64: file.data_base64,
-              })
-            : await api.uploadChatFile({
-                name: file.name,
-                mime_type: file.mime_type,
-                size: file.size,
-                data_base64: file.data_base64,
-              });
-
-          if (res.payment_required || res.status === 402) {
-            const msg = res.error || t('chat.attach_402');
-            setUploadStatuses((prev) => ({
-              ...prev,
-              [file.client_id]: { status: 'error', error: t('chat.attach_402') },
-            }));
-            setError(msg);
+      try {
+        for (const file of acceptedBatch) {
+          if (cancelledUploadsRef.current.has(file.client_id)) {
+            cancelledUploadsRef.current.delete(file.client_id);
             continue;
           }
-
-          if (res.ok && Array.isArray(res.items) && res.items.length > 0) {
-            const uploaded = res.items[0];
-            setUploadStatuses((prev) => ({
-              ...prev,
-              [file.client_id]: { status: 'ready' },
-            }));
-            setUploadedAttachments((prev) => {
-              if (prev.length >= 20) return prev;
-              if (prev.some((x) => x.file_id === uploaded.file_id)) return prev;
-              return [
-                ...prev,
-                {
-                  client_id: file.client_id,
-                  file_id: uploaded.file_id,
-                  name: uploaded.name || file.name,
-                  mime_type: uploaded.mime_type || file.mime_type,
-                  size: uploaded.size ?? file.size,
-                },
-              ];
-            });
-          } else {
-            const reason =
-              res.error ||
-              res.rejected?.[0]?.reason ||
-              res.rejected?.[0]?.message ||
-              t('chat.attach_failed');
-            setUploadStatuses((prev) => ({
-              ...prev,
-              [file.client_id]: { status: 'error', error: reason },
-            }));
-            setError(reason);
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [file.client_id]: { status: 'error', error: msg },
-          }));
-          setError(msg);
+          await uploadSingleBase64Attachment(file);
         }
+      } finally {
+        setUploadingFiles(false);
       }
-      setUploadingFiles(false);
     },
-    [uploadedAttachments.length, t]
+    [t, uploadSingleBase64Attachment]
   );
 
-  const handleRemoveUploadedAttachment = useCallback((fileId: string) => {
-    setUploadedAttachments((prev) => prev.filter((item) => item.file_id !== fileId));
+  const handleRemoveUploadedAttachment = useCallback((idOrFileId: string) => {
+    setUploadedAttachments((prev) => {
+      const next: UploadedAttachmentEntry[] = [];
+      for (const item of prev) {
+        if (item.client_id !== idOrFileId && item.file_id !== idOrFileId) {
+          next.push(item);
+          continue;
+        }
+        if (item.status === 'uploading' || item.status === 'queued') {
+          cancelledUploadsRef.current.add(item.client_id);
+        } else if (item.file_id) {
+          void deleteFile(item.file_id).catch(() => {});
+        }
+        revokeAttachmentPreviewUrl(item.previewUrl);
+      }
+      return next;
+    });
   }, []);
+
+  const handleRetryUploadedAttachment = useCallback(
+    (idOrClientId: string) => {
+      const target = uploadedAttachmentsRef.current.find(
+        (item) => item.client_id === idOrClientId || item.file_id === idOrClientId
+      );
+      if (!target) return;
+      cancelledUploadsRef.current.delete(target.client_id);
+      setUploadingFiles(true);
+      const task = target.file
+        ? uploadSingleBrowserFile(target.client_id, target.file)
+        : target.dataBase64
+          ? uploadSingleBase64Attachment({
+              client_id: target.client_id,
+              name: target.name,
+              size: target.size ?? 0,
+              mime_type: target.mime_type,
+              data_base64: target.dataBase64,
+            })
+          : target.localPath
+            ? uploadSingleLocalPath(target.client_id, target.localPath)
+            : Promise.resolve();
+      void task.finally(() => setUploadingFiles(false));
+    },
+    [uploadSingleBase64Attachment, uploadSingleBrowserFile, uploadSingleLocalPath]
+  );
 
   const handleUploadBrowserFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
       if (files.length === 0) return;
-      const MAX_BROWSER_UPLOAD_BYTES = 29 * 1024 * 1024;
-      const encoded: PendingUploadFileParam[] = [];
+      if (files.length > 10) {
+        setError(t('chat.attach_limit_10'));
+      }
+      const remainingSlots = Math.max(0, 20 - uploadedAttachmentsRef.current.length);
+      if (remainingSlots === 0) {
+        setError(t('chat.attach_limit_20'));
+        return;
+      }
+
+      const accepted: Array<{ clientId: string; file: File; previewUrl?: string }> = [];
       const rejectedNames: string[] = [];
-      for (const f of files.slice(0, 10)) {
-        if (f.size > MAX_BROWSER_UPLOAD_BYTES) {
+      for (const f of files.slice(0, Math.min(10, remainingSlots))) {
+        if (f.size > MAX_UNIFIED_FILE_UPLOAD_BYTES) {
           rejectedNames.push(f.name || 'file');
           continue;
         }
-        try {
-          const b64 = await blobToBase64(f);
-          encoded.push({
-            client_id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            name: f.name || 'attachment',
-            size: f.size,
-            mime_type: f.type || 'application/octet-stream',
-            data_base64: b64,
-          });
-        } catch {
-          rejectedNames.push(f.name || 'file');
-        }
+        accepted.push({
+          clientId: `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          file: f,
+          previewUrl: createAttachmentPreviewUrl(f),
+        });
       }
       if (rejectedNames.length > 0) {
         setError(
           isRu
-            ? `Файл превышает лимит 29 МБ или не удалось прочитать: ${rejectedNames.join(', ')}`
-            : `File exceeds 29 MB limit or could not be read: ${rejectedNames.join(', ')}`
+            ? `Файл превышает лимит 100 МБ: ${rejectedNames.join(', ')}`
+            : `File exceeds 100 MB limit: ${rejectedNames.join(', ')}`
         );
       }
-      if (encoded.length === 0) return;
-      await handleFileUploadAction({
-        action: 'call',
-        function: 'chat_upload_file',
-        params: { files: encoded },
-      });
+      if (accepted.length === 0) return;
+
+      // Immediately render optimistic cards with thumbnails & progress bar before upload I/O starts
+      const optimisticEntries: UploadedAttachmentEntry[] = accepted.map(({ clientId, file, previewUrl }) => ({
+        client_id: clientId,
+        file_id: '',
+        name: file.name || 'attachment',
+        mime_type: file.type || 'application/octet-stream',
+        size: file.size,
+        status: 'queued',
+        progress: 5,
+        previewUrl,
+        file,
+      }));
+      setUploadedAttachments((prev) => [...prev, ...optimisticEntries].slice(0, 20));
+      setUploadingFiles(true);
+      try {
+        for (const item of accepted) {
+          if (cancelledUploadsRef.current.has(item.clientId)) {
+            cancelledUploadsRef.current.delete(item.clientId);
+            continue;
+          }
+          await uploadSingleBrowserFile(item.clientId, item.file);
+        }
+      } finally {
+        setUploadingFiles(false);
+      }
     },
-    [handleFileUploadAction, isRu]
+    [isRu, t, uploadSingleBrowserFile]
   );
 
   const handleUploadLocalPaths = useCallback(
@@ -1954,75 +2633,39 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       if (cleanPaths.length > 10) {
         setError(t('chat.attach_limit_10'));
       }
-      const remainingSlots = Math.max(0, 20 - uploadedAttachments.length);
+      const remainingSlots = Math.max(0, 20 - uploadedAttachmentsRef.current.length);
       if (remainingSlots === 0) {
         setError(t('chat.attach_limit_20'));
         return;
       }
-      const batch = cleanPaths.slice(0, Math.min(10, remainingSlots));
+      const batch = cleanPaths.slice(0, Math.min(10, remainingSlots)).map((filePath) => ({
+        clientId: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        filePath,
+        name: filePath.split(/[/\\]/).pop() || 'file',
+      }));
+      const optimisticEntries: UploadedAttachmentEntry[] = batch.map(({ clientId, filePath, name }) => ({
+        client_id: clientId,
+        file_id: '',
+        name,
+        status: 'queued',
+        progress: 5,
+        localPath: filePath,
+      }));
+      setUploadedAttachments((prev) => [...prev, ...optimisticEntries].slice(0, 20));
       setUploadingFiles(true);
-      for (const filePath of batch) {
-        const clientId = `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        setUploadStatuses((prev) => ({
-          ...prev,
-          [clientId]: { status: 'uploading' },
-        }));
-        try {
-          const res = await invokeCommand<ChatFileUploadResult>('chat_upload_local_file', {
-            path: filePath,
-          });
-          if (res.payment_required || res.status === 402) {
-            const msg = res.error || t('chat.attach_402');
-            setUploadStatuses((prev) => ({
-              ...prev,
-              [clientId]: { status: 'error', error: t('chat.attach_402') },
-            }));
-            setError(msg);
+      try {
+        for (const item of batch) {
+          if (cancelledUploadsRef.current.has(item.clientId)) {
+            cancelledUploadsRef.current.delete(item.clientId);
             continue;
           }
-          if (res.ok && Array.isArray(res.items) && res.items.length > 0) {
-            const uploaded = res.items[0];
-            setUploadStatuses((prev) => ({
-              ...prev,
-              [clientId]: { status: 'ready' },
-            }));
-            setUploadedAttachments((prev) => {
-              if (prev.length >= 20 || prev.some((x) => x.file_id === uploaded.file_id)) return prev;
-              return [
-                ...prev,
-                {
-                  client_id: clientId,
-                  file_id: uploaded.file_id,
-                  name: uploaded.name || filePath.split(/[/\\]/).pop() || 'file',
-                  mime_type: uploaded.mime_type,
-                  size: uploaded.size,
-                },
-              ];
-            });
-          } else {
-            const reason =
-              res.error ||
-              res.rejected?.[0]?.reason ||
-              res.rejected?.[0]?.message ||
-              t('chat.attach_failed');
-            setUploadStatuses((prev) => ({
-              ...prev,
-              [clientId]: { status: 'error', error: reason },
-            }));
-            setError(reason);
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'error', error: msg },
-          }));
-          setError(msg);
+          await uploadSingleLocalPath(item.clientId, item.filePath);
         }
+      } finally {
+        setUploadingFiles(false);
       }
-      setUploadingFiles(false);
     },
-    [uploadedAttachments.length, t]
+    [t, uploadSingleLocalPath]
   );
 
   useEffect(() => {
@@ -2073,8 +2716,15 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     async (overrideText?: string) => {
       const raw = overrideText !== undefined ? overrideText : draftText;
       const trimmed = raw.trim();
-      if (!trimmed && uploadedAttachments.length === 0) return;
-      if (transcribing || uploadingFiles) return;
+      const hasReadyAttachments = uploadedAttachments.some((a) => a.status === 'ready' && Boolean(a.file_id));
+      if (!trimmed && !hasReadyAttachments) {
+        if (hasPendingUploads) setError(t('chat.attach_waiting'));
+        return;
+      }
+      if (transcribing || hasPendingUploads) {
+        if (hasPendingUploads) setError(t('chat.attach_waiting'));
+        return;
+      }
       if (notificationSettingsRef.current.notifications_sound) {
         unlockWebbeeNotificationAudio();
       }
@@ -2100,7 +2750,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       }
       await handleSendText(trimmed, undefined, false);
     },
-    [draftText, uploadedAttachments.length, sending, transcribing, uploadingFiles, handleSendText]
+    [draftText, uploadedAttachments, hasPendingUploads, sending, transcribing, handleSendText, t]
   );
 
   // Auto-dispatch queued cloud chat messages FIFO as soon as the current turn completes
@@ -2178,87 +2828,48 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return getMessageChips(lastAssistantMsg, lastTurnChips);
   }, [sending, lastAssistantMsg, lastTurnChips]);
 
-  const connectedSessionsPopover = (
-    <div className="relative" ref={sessionsPopoverRef}>
-      <button
-        type="button"
-        data-testid="connected-sessions-trigger"
-        onClick={() => {
-          const next = !sessionsPopoverOpen;
-          setSessionsPopoverOpen(next);
-          if (next) void loadConnectedSessions();
-        }}
-        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-colors ${
-          connectedSessions.length > 0
-            ? 'bg-emerald-500/12 border-emerald-500/35 text-body hover:border-emerald-400/60'
-            : 'bg-app border-hair text-muted hover:text-body hover:border-[var(--imp-color-primary)]'
-        }`}
-        title={isRu ? 'Подключённые сессии' : 'Connected sessions'}
-      >
-        <Radio
-          className={`h-3 w-3 shrink-0 ${
-            connectedSessions.length > 0 ? 'text-emerald-400' : 'text-muted'
-          }`}
-        />
-        <span className="hidden sm:inline">{isRu ? 'Сессии' : 'Sessions'}</span>
-        <span className="font-mono text-[10px] font-semibold">
-          {connectedSessions.length}
-        </span>
-      </button>
+  const liveAgentsByCategory = useMemo(() => {
+    const order: LiveAgentCategory[] = ['mcp', 'terminal', 'desktop', 'cloud', 'shared'];
+    const buckets = new Map<LiveAgentCategory, LiveAgentSession[]>();
+    for (const cat of order) buckets.set(cat, []);
+    for (const agent of liveAgents) {
+      const cat: LiveAgentCategory =
+        agent.category && buckets.has(agent.category) ? agent.category : 'cloud';
+      buckets.get(cat)!.push(agent);
+    }
+    return order
+      .map((category) => ({ category, items: buckets.get(category) || [] }))
+      .filter((group) => group.items.length > 0);
+  }, [liveAgents]);
 
-      {sessionsPopoverOpen && (
-        <div
-          data-testid="connected-sessions-popover"
-          className="absolute right-0 top-full mt-1.5 z-40 w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-hair bg-panel shadow-2xl p-2.5 flex flex-col gap-2"
-        >
-          <div className="flex items-center justify-between px-1">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-body">
-              <Radio className="h-3.5 w-3.5 text-primary" />
-              <span>{isRu ? 'Подключённые сессии' : 'Connected Sessions'}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadConnectedSessions()}
-              disabled={loadingSessions}
-              className="p-1 rounded-md text-muted hover:text-body hover:bg-card"
-              title={t('chat.refresh')}
-            >
-              <RefreshCw className={`h-3 w-3 ${loadingSessions ? 'animate-spin' : ''}`} />
-            </button>
-          </div>
+  const activeAgentsCount = useMemo(
+    () => liveAgents.filter((a) => a.state === 'work' || a.state === 'wait').length,
+    [liveAgents]
+  );
 
-          {connectedSessions.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-hair bg-app/70 px-3 py-4 text-center text-[11px] text-muted">
-              {loadingSessions
-                ? '...'
-                : isRu
-                  ? 'Нет активных удалённых или CLI-сессий'
-                  : 'No active remote or CLI sessions'}
-            </div>
-          ) : (
-            <div className="flex flex-col gap-1 max-h-60 overflow-y-auto">
-              {connectedSessions.map((sess) => (
-                <div
-                  key={sess.id}
-                  className="rounded-lg border border-hair bg-app px-2.5 py-2 flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-body truncate flex items-center gap-1.5">
-                      <span className="status-dot status-dot-work" />
-                      <span className="truncate">{sess.title || sess.repo_key || sess.id}</span>
-                    </div>
-                    <div className="text-[10px] font-mono text-muted truncate mt-0.5">
-                      {sess.repo_key ? `${sess.repo_key} · ` : ''}
-                      {sess.slot_id || sess.id.slice(0, 12)}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
+  const handlePokeSidebarAgent = useCallback(
+    async (agentId: string) => {
+      if (!onPokeAgent) return;
+      const res = await onPokeAgent(agentId);
+      setPokeFeedback((prev) => ({
+        ...prev,
+        [agentId]: {
+          ok: res.ok,
+          text: res.ok
+            ? res.attachHint || (isRu ? 'Сигнал отправлен' : 'Wake signal sent')
+            : res.error || (isRu ? 'Не удалось разбудить' : 'Wake failed'),
+        },
+      }));
+      window.setTimeout(() => {
+        setPokeFeedback((prev) => {
+          if (!prev[agentId]) return prev;
+          const next = { ...prev };
+          delete next[agentId];
+          return next;
+        });
+      }, 4500);
+    },
+    [onPokeAgent, isRu]
   );
 
   return (
@@ -2301,80 +2912,91 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           onClick={() => setDrawerOpen(false)}
         />
       )}
-      {/* Left Conversation History Rail (always accessible on desktop, safe-area slide-over on mobile) */}
+      {/* Left Conversation History Rail (1:1 Desktop canonical Projects tree + Chats) */}
       <aside
         data-testid="conversations-sidebar-drawer"
         className={`${
           drawerOpen
-            ? 'fixed inset-y-0 left-0 z-40 flex w-[min(84vw,18.5rem)] max-w-full shadow-2xl imp-mobile-drawer'
+            ? 'fixed inset-y-0 left-0 z-40 flex w-[min(86vw,19.5rem)] max-w-full shadow-2xl imp-mobile-drawer'
             : 'hidden lg:flex lg:w-64'
         } shrink-0 flex-col border-r border-hair bg-panel min-h-0 overflow-x-hidden`}
         aria-label={t('nav.conversation')}
       >
-        <div className="p-3 border-b border-hair flex items-center justify-between gap-1.5">
-          <div className="flex-1 min-w-0">
-            <DButton
-              node={{
-                id: 'conversations-new-chat-btn',
-                type: 'Button',
-                props: {
-                  label: t('chat.new'),
-                  variant: 'primary',
-                  size: 'sm',
-                  icon: 'Plus',
-                  full_width: true,
-                  on_click: { action: 'call', function: 'new_chat' },
-                },
-              }}
-              onAction={() => {
-                setSelectedConv(null);
-                setMessages([]);
-                setDrawerOpen(false);
-              }}
-            />
-          </div>
+        <SidebarTop
+          primary={{
+            label: t('chat.new'),
+            icon: <Plus className="h-4 w-4" />,
+            title: t('chat.new'),
+            testId: 'conversations-new-chat-btn',
+            onClick: () => {
+              setSelectedProjectId(null);
+              setSelectedConv(null);
+              setMessages([]);
+              setDrawerOpen(false);
+            },
+          }}
+        >
           <button
             type="button"
-            onClick={() => loadConversations()}
+            onClick={() => void loadConversations()}
             disabled={loadingList}
-            className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg border border-hair bg-app text-muted hover:text-body transition-colors shrink-0"
+            className={sidebarIconButtonClass}
             title={t('chat.refresh')}
             aria-label={t('chat.refresh')}
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
           </button>
+          <button
+            type="button"
+            data-testid="toggle-channel-filter-btn"
+            onClick={() => setChannelFilterOpen((v) => !v)}
+            className={`${sidebarIconButtonClass} ${
+              selectedRoomId !== 'all' || channelFilterOpen
+                ? 'border-[var(--imp-color-primary)]/40 text-primary'
+                : ''
+            }`}
+            title={t('chat.rooms')}
+            aria-label={t('chat.rooms')}
+            aria-expanded={channelFilterOpen || selectedRoomId !== 'all'}
+          >
+            <ListFilter className="h-3.5 w-3.5" />
+          </button>
           {drawerOpen && (
             <button
               type="button"
               onClick={() => setDrawerOpen(false)}
-              className="lg:hidden min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg border border-hair bg-app text-muted hover:text-body shrink-0"
-              aria-label="Close"
+              className={`${sidebarIconButtonClass} lg:hidden`}
+              aria-label={isRu ? 'Закрыть' : 'Close'}
             >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
-        </div>
+        </SidebarTop>
 
         <div className="px-3 py-2 border-b border-hair flex flex-col gap-2">
-          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-app border border-hair focus-within:border-[var(--imp-color-primary)]">
-            <Search className="h-3.5 w-3.5 text-muted shrink-0" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t('chat.search')}
-              className="w-full bg-transparent text-xs text-body placeholder:text-subtle focus:outline-none"
-            />
-          </div>
+          <Input
+            size="sm"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t('chat.search')}
+            aria-label={t('chat.search')}
+            leading={<Search className="h-3.5 w-3.5" />}
+            trailing={
+              search ? (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="text-muted hover:text-body p-0.5"
+                  aria-label={isRu ? 'Очистить поиск' : 'Clear search'}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              ) : undefined
+            }
+          />
 
-          <div className="flex flex-col gap-1" aria-label={t('chat.rooms')} data-testid="channels-filter-bar">
-            <div className="flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider text-subtle">
-              <span>{t('chat.rooms')}</span>
-              <span className="font-mono">
-                {effectiveRooms.length}
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1">
+          {(channelFilterOpen || selectedRoomId !== 'all') && (
+            <div className="flex flex-wrap gap-1 pt-0.5" aria-label={t('chat.rooms')} data-testid="channels-filter-bar">
               <button
                 type="button"
                 onClick={() => setSelectedRoomId('all')}
@@ -2411,436 +3033,439 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                 );
               })}
             </div>
-          </div>
-
-          {/* Local Chat Groups / Projects with Drag & Drop + Touch Assignment */}
-          <div className="flex flex-col gap-1.5 pt-1 border-t border-hair/60" data-testid="chat-projects-bar">
-            <div className="flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider text-subtle">
-              <span className="inline-flex items-center gap-1">
-                <Folder className="h-3 w-3 text-primary" />
-                <span>{isRu ? 'Группы' : 'Groups'}</span>
-              </span>
-              <button
-                type="button"
-                data-testid="create-project-btn"
-                onClick={() => {
-                  setCreatingProject((v) => !v);
-                  setNewProjectName('');
-                }}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-hair bg-app text-[10px] font-medium text-muted hover:text-body hover:border-[var(--imp-color-primary)] transition-colors"
-                title={isRu ? 'Создать группу' : 'Create group'}
-              >
-                <FolderPlus className="h-3 w-3 text-primary" />
-                <span>{isRu ? 'Новая' : 'New'}</span>
-              </button>
-            </div>
-
-            {creatingProject && (
-              <div className="flex items-center gap-1">
-                <input
-                  type="text"
-                  data-testid="new-project-input"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleCreateProject();
-                    if (e.key === 'Escape') {
-                      setCreatingProject(false);
-                      setNewProjectName('');
-                    }
-                  }}
-                  placeholder={isRu ? 'Название группы…' : 'Group name…'}
-                  autoFocus
-                  className="flex-1 min-w-0 bg-app border border-[var(--imp-color-primary)]/50 rounded-lg px-2 py-1 text-xs text-body placeholder:text-subtle focus:outline-none"
-                />
-                <button
-                  type="button"
-                  data-testid="confirm-create-project-btn"
-                  onClick={handleCreateProject}
-                  className="p-1.5 rounded-lg bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)] shrink-0"
-                  aria-label={isRu ? 'Создать' : 'Create'}
-                >
-                  <Check className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCreatingProject(false);
-                    setNewProjectName('');
-                  }}
-                  className="p-1.5 rounded-lg border border-hair bg-app text-muted shrink-0"
-                  aria-label={isRu ? 'Отмена' : 'Cancel'}
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-
-            {projectsState.projects.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                <button
-                  type="button"
-                  data-testid="project-chip-all"
-                  onClick={() => setSelectedProjectId(null)}
-                  onDragOver={(e) => {
-                    if (!draggingConvId) return;
-                    e.preventDefault();
-                    setDragTargetProjectId('__none__');
-                  }}
-                  onDragLeave={() => {
-                    if (dragTargetProjectId === '__none__') setDragTargetProjectId(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
-                    if (cid) handleAssignConversationProject(cid, null);
-                    setDraggingConvId(null);
-                    setDragTargetProjectId(null);
-                  }}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition-colors ${
-                    dragTargetProjectId === '__none__'
-                      ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/20 text-body font-semibold'
-                      : selectedProjectId === null
-                        ? 'bg-[var(--imp-color-primary)]/14 text-body font-semibold border-[var(--imp-color-primary)]/35'
-                        : 'bg-app text-muted border-hair hover:text-body'
-                  }`}
-                >
-                  <span>{isRu ? 'Все' : 'All'}</span>
-                </button>
-
-                {projectsState.projects.map((proj) => {
-                  const isActive = selectedProjectId === proj.id;
-                  const isDropTarget = dragTargetProjectId === proj.id;
-                  const count = conversations.filter(
-                    (c) => projectsState.convProjectMap[c.id] === proj.id
-                  ).length;
-
-                  if (renamingProjectId === proj.id) {
-                    return (
-                      <div key={proj.id} className="inline-flex items-center gap-1 max-w-full">
-                        <input
-                          type="text"
-                          value={renameProjectName}
-                          onChange={(e) => setRenameProjectName(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleRenameProjectSubmit(proj.id);
-                            if (e.key === 'Escape') setRenamingProjectId(null);
-                          }}
-                          autoFocus
-                          className="w-28 bg-app border border-[var(--imp-color-primary)] rounded-md px-1.5 py-0.5 text-[11px] text-body focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleRenameProjectSubmit(proj.id)}
-                          className="p-0.5 rounded text-primary"
-                          aria-label="Save"
-                        >
-                          <Check className="h-3 w-3" />
-                        </button>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={proj.id}
-                      data-testid={`project-chip-${proj.id}`}
-                      onDragOver={(e) => {
-                        if (!draggingConvId) return;
-                        e.preventDefault();
-                        setDragTargetProjectId(proj.id);
-                      }}
-                      onDragLeave={() => {
-                        if (dragTargetProjectId === proj.id) setDragTargetProjectId(null);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
-                        if (cid) handleAssignConversationProject(cid, proj.id);
-                        setDraggingConvId(null);
-                        setDragTargetProjectId(null);
-                      }}
-                      className={`inline-flex items-center gap-1 pl-2 pr-1 py-1 rounded-lg text-[11px] border transition-colors max-w-full ${
-                        isDropTarget
-                          ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/22 text-body font-semibold ring-1 ring-[var(--imp-color-primary)]/40'
-                          : isActive
-                            ? 'bg-[var(--imp-color-primary)]/14 text-body font-semibold border-[var(--imp-color-primary)]/35'
-                            : 'bg-app text-muted border-hair hover:text-body'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setSelectedProjectId(isActive ? null : proj.id)}
-                        className="inline-flex items-center gap-1 min-w-0"
-                      >
-                        <span
-                          className="h-2 w-2 rounded-full shrink-0"
-                          style={{ backgroundColor: proj.color || 'var(--imp-color-primary)' }}
-                        />
-                        <span className="truncate max-w-[92px]">{proj.name}</span>
-                        <span className="text-[10px] font-mono opacity-80">{count}</span>
-                      </button>
-                      {isActive && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRenamingProjectId(proj.id);
-                              setRenameProjectName(proj.name);
-                            }}
-                            className="p-0.5 rounded text-muted hover:text-body"
-                            title={isRu ? 'Переименовать группу' : 'Rename group'}
-                          >
-                            <Pencil className="h-2.5 w-2.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteProject(proj.id)}
-                            className="p-0.5 rounded text-muted hover:text-[var(--imp-color-danger)]"
-                            title={isRu ? 'Удалить группу' : 'Delete group'}
-                          >
-                            <X className="h-2.5 w-2.5" />
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+          )}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-2">
-          {/* Cloud & Channel Conversations */}
-          <div className="flex flex-col gap-1">
-              <div className="px-1.5 pb-0.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-subtle">
-                <span>{t('chat.history')}</span>
-                <span className="font-mono">{filteredConversations.length}</span>
-              </div>
-              {filteredConversations.length === 0 ? (
-                <div className="px-3 py-6 text-center flex flex-col items-center gap-1.5">
-                  <div className="text-xs font-medium text-muted">
-                    {loadingList ? '...' : t('chat.no_conversations')}
-                  </div>
-                  {!loadingList && (
-                    <div className="text-[11px] text-subtle leading-relaxed">
-                      {t('chat.no_conversations_desc')}
-                    </div>
-                  )}
+        <div className="flex-1 overflow-y-auto px-2 py-1 flex flex-col min-h-0">
+          {/* Section 1: Cloud-first Projects Tree (1:1 with Webbee Desktop) */}
+          <section className={sidebarSectionClass} data-testid="chat-projects-bar">
+            <SidebarSectionHeader
+              icon={<Folder className="h-3.5 w-3.5" />}
+              title={isRu ? 'Проекты' : 'Projects'}
+              open={projectsOpen}
+              onToggle={toggleProjects}
+              badge={
+                projectsSyncMode ? (
+                  <CloudSyncBadge
+                    mode={projectsSyncMode}
+                    compact
+                    what={isRu ? 'проекты чатов' : 'chat projects'}
+                    onRetry={() => void loadConversations()}
+                    testId="projects-cloud-sync"
+                  />
+                ) : undefined
+              }
+              action={{
+                label: isRu ? 'Новый проект' : 'New project',
+                title: isRu ? 'Создать проект' : 'Create project',
+                testId: 'create-project-btn',
+                onClick: () => setCreatingProject(true),
+              }}
+            />
+
+            {projectsOpen && (
+              projectsState.projects.length === 0 ? (
+                <EmptyActions
+                  compact
+                  hint={
+                    isRu
+                      ? 'Объединяйте чаты в проекты — они синхронизируются с Desktop и Panel.'
+                      : 'Group chats into projects — synced with Desktop and Panel.'
+                  }
+                  actions={[
+                    {
+                      label: isRu ? 'Создать проект' : 'New project',
+                      icon: <FolderPlus className="h-3.5 w-3.5" />,
+                      onClick: () => setCreatingProject(true),
+                      testId: 'empty-create-project-btn',
+                    },
+                  ]}
+                />
+              ) : (
+                <div className="flex flex-col gap-0.5">
+                  {projectsState.projects.map((proj) => {
+                    const projectConvs = conversationsByProject.get(proj.id) || [];
+                    const isExpanded = Boolean(expandedProjects[proj.id] || search.trim());
+                    return (
+                      <div
+                        key={proj.id}
+                        data-testid={`project-tree-${proj.id}`}
+                        onDragOver={(e) => {
+                          if (!draggingConvId) return;
+                          e.preventDefault();
+                          setDragTargetProjectId(proj.id);
+                        }}
+                        onDragLeave={() => {
+                          if (dragTargetProjectId === proj.id) setDragTargetProjectId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
+                          if (cid) {
+                            handleAssignConversationProject(cid, proj.id);
+                            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+                          }
+                          setDraggingConvId(null);
+                          setDragTargetProjectId(null);
+                        }}
+                      >
+                        <ProjectRow
+                          id={proj.id}
+                          name={proj.name}
+                          active={selectedProjectId === proj.id}
+                          expanded={isExpanded}
+                          dropTarget={dragTargetProjectId === proj.id}
+                          shared={Boolean(proj.shared)}
+                          sharedCount={proj.member_count}
+                          pendingCloud={projectsState.cloudStatus === 'unsupported'}
+                          onToggle={() =>
+                            setExpandedProjects((prev) => ({
+                              ...prev,
+                              [proj.id]: !prev[proj.id],
+                            }))
+                          }
+                          onSelect={() => {
+                            setSelectedProjectId((curr) => (curr === proj.id ? null : proj.id));
+                            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+                          }}
+                          onNewChat={() => {
+                            setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+                            void handleCreateNewChat(undefined, proj.id).then(() => setDrawerOpen(false));
+                          }}
+                          onRename={(nextName) => handleRenameProjectSubmit(proj.id, nextName)}
+                          onDelete={() => handleDeleteProject(proj.id)}
+                        />
+                        {isExpanded && (
+                          <div className="ps-4 mt-0.5 mb-1 flex flex-col gap-0.5 border-l border-hair/60 ms-2.5">
+                            {projectConvs.length === 0 ? (
+                              <div className={sidebarEmptyClass}>
+                                {search.trim()
+                                  ? isRu
+                                    ? 'Нет совпадений'
+                                    : 'No matches'
+                                  : isRu
+                                    ? 'Нет чатов в проекте'
+                                    : 'No chats yet'}
+                              </div>
+                            ) : (
+                              projectConvs.map((conv) => renderConversationRow(conv, proj.id))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            )}
+          </section>
+
+          {/* Section 2: Canonical Live Agents (ICNLI 2.1 — strictly ONLY in left sidebar) */}
+          <section className={sidebarSectionClass} data-testid="sidebar-live-agents-section">
+            <SidebarSectionHeader
+              icon={<Radio className="h-3.5 w-3.5" />}
+              title={isRu ? 'Агенты' : 'Agents'}
+              open={agentsOpen}
+              onToggle={toggleAgents}
+              badge={
+                liveAgents.length > 0 ? (
+                  <CountBadge
+                    count={activeAgentsCount > 0 ? activeAgentsCount : liveAgents.length}
+                    tone={
+                      liveAgents.some((a) => a.state === 'wait' || a.state === 'fail')
+                        ? 'warning'
+                        : 'primary'
+                    }
+                    quiet={
+                      activeAgentsCount === 0 &&
+                      !liveAgents.some((a) => a.state === 'wait' || a.state === 'fail')
+                    }
+                    data-testid="sidebar-live-agents-badge"
+                  />
+                ) : undefined
+              }
+              action={
+                onRefreshLiveAgents
+                  ? {
+                      label: t('chat.refresh'),
+                      title: t('chat.refresh'),
+                      testId: 'sidebar-live-agents-refresh',
+                      onClick: onRefreshLiveAgents,
+                    }
+                  : undefined
+              }
+            />
+
+            {agentsOpen && (
+              liveAgents.length === 0 ? (
+                <div className={sidebarEmptyClass} data-testid="sidebar-live-agents-empty">
+                  {liveAgentsRefreshing
+                    ? '…'
+                    : isRu
+                      ? 'Нет активных агентов'
+                      : 'No active agents'}
                 </div>
               ) : (
-                filteredConversations.map((conv) => {
-                  const active = selectedConv?.id === conv.id;
-                  const isEditing = editingId === conv.id;
-                  const isPinned = Boolean(conv.pinned) || projectsState.pinnedIds.includes(conv.id);
-                  const assignedProjectId = projectsState.convProjectMap[conv.id];
-                  const assignedProject = assignedProjectId
-                    ? projectsState.projects.find((p) => p.id === assignedProjectId)
-                    : undefined;
-                  const isMoving = movingConvId === conv.id;
-                  const chInfo = classifyConversationChannel(
-                    conv as Partial<ConversationSummary> & Record<string, unknown>
-                  );
-                  return (
-                    <div
-                      key={conv.id}
-                      draggable={!isEditing}
-                      onDragStart={(e) => {
-                        setDraggingConvId(conv.id);
-                        e.dataTransfer.setData('text/plain', conv.id);
-                        e.dataTransfer.effectAllowed = 'move';
-                      }}
-                      onDragEnd={() => {
-                        setDraggingConvId(null);
-                        setDragTargetProjectId(null);
-                      }}
-                      className={`group rounded-xl border px-2.5 py-2 transition-colors ${
-                        draggingConvId === conv.id ? 'opacity-60' : ''
-                      } ${
-                        active
-                          ? 'bg-[var(--imp-color-primary)]/12 border-[var(--imp-color-primary)]/35'
-                          : 'border-transparent hover:bg-card/70'
-                      }`}
-                    >
-                      {isEditing ? (
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="text"
-                            value={editTitle}
-                            onChange={(e) => setEditTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleRenameConversation(conv.id);
-                              if (e.key === 'Escape') setEditingId(null);
-                            }}
-                            autoFocus
-                            className="flex-1 min-w-0 bg-app border border-hair rounded px-1.5 py-1 text-xs text-body"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => handleRenameConversation(conv.id)}
-                            className="p-1 text-primary hover:bg-card rounded"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
+                <div className="flex flex-col gap-1.5">
+                  {liveAgentsByCategory.map(({ category, items }) => {
+                    const catLabel =
+                      category === 'mcp'
+                        ? 'MCP'
+                        : category === 'terminal'
+                          ? isRu ? 'Терминал' : 'Terminal'
+                          : category === 'desktop'
+                            ? 'Desktop'
+                            : category === 'shared'
+                              ? isRu ? 'Общие' : 'Shared'
+                              : 'Cloud';
+                    const catIcon =
+                      category === 'mcp' ? (
+                        <Wrench className="h-3 w-3 shrink-0 text-primary" />
+                      ) : category === 'terminal' ? (
+                        <Terminal className="h-3 w-3 shrink-0 text-primary" />
+                      ) : category === 'desktop' ? (
+                        <Bot className="h-3 w-3 shrink-0 text-primary" />
+                      ) : category === 'shared' ? (
+                        <Share2 className="h-3 w-3 shrink-0 text-primary" />
                       ) : (
-                        <>
-                          <div className="flex items-start justify-between gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedConv(conv);
-                                setDrawerOpen(false);
-                              }}
-                              className="flex-1 min-w-0 text-left"
-                            >
-                              <div className="flex items-center gap-1.5">
-                                {isPinned && (
-                                  <Pin className="h-3 w-3 text-primary shrink-0 fill-current" />
-                                )}
-                                {SURFACE_ICON[chInfo.kind] || (
-                                  <MessageSquare className="h-3.5 w-3.5 text-muted shrink-0" />
-                                )}
-                                <span className="text-xs font-medium text-body truncate">
-                                  {conv.title}
-                                </span>
-                              </div>
-                              <div className="text-[10px] text-muted mt-0.5 flex flex-wrap items-center gap-1.5">
-                                <span>{isRu ? chInfo.nameRu : chInfo.nameEn}</span>
-                                {conv.updated_at && <span>· {formatIsoShort(conv.updated_at)}</span>}
-                                {assignedProject && (
-                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-md bg-app border border-hair text-[9.5px] text-body">
-                                    <span
-                                      className="h-1.5 w-1.5 rounded-full shrink-0"
-                                      style={{
-                                        backgroundColor:
-                                          assignedProject.color || 'var(--imp-color-primary)',
-                                      }}
-                                    />
-                                    <span className="truncate max-w-[72px]">{assignedProject.name}</span>
-                                  </span>
-                                )}
-                              </div>
-                            </button>
+                        <Globe className="h-3 w-3 shrink-0 text-primary" />
+                      );
+                    return (
+                      <div key={category} data-testid={`sidebar-agents-cat-${category}`} className="flex flex-col gap-0.5">
+                        <div className="imp-sidebar-agent-cat-label">
+                          {catIcon}
+                          <span>{catLabel}</span>
+                          <span className="font-mono opacity-75">{items.length}</span>
+                        </div>
+                        {items.map((agent) => {
+                          const isExpanded = expandedAgentId === agent.id || focusAgentId === agent.id;
+                          const dotClass =
+                            agent.state === 'work'
+                              ? 'status-dot status-dot-work'
+                              : agent.state === 'wait'
+                                ? 'status-dot status-dot-wait'
+                                : agent.state === 'fail'
+                                  ? 'status-dot status-dot-fail'
+                                  : 'status-dot status-dot-idle';
+                          const title = agent.name || agent.title || agent.project || agent.id;
+                          const summary = agent.summary || agent.task || agent.need;
+                          const fb = pokeFeedback[agent.id];
+                          return (
                             <div
-                              className={`${
-                                active || isMoving ? 'flex' : 'hidden group-hover:flex'
-                              } items-center gap-0.5 shrink-0`}
+                              key={agent.id}
+                              data-testid={`sidebar-agent-row-${agent.id}`}
+                              className={`imp-sidebar-agent-item ${
+                                isExpanded ? 'imp-sidebar-agent-item--open' : ''
+                              }`}
                             >
-                              <button
-                                type="button"
-                                onClick={() => void handleTogglePinConversation(conv)}
-                                className={`p-1 rounded hover:bg-card ${
-                                  isPinned ? 'text-primary' : 'text-muted hover:text-body'
-                                }`}
-                                title={
-                                  isPinned
-                                    ? isRu
-                                      ? 'Открепить'
-                                      : 'Unpin'
-                                    : isRu
-                                      ? 'Закрепить'
-                                      : 'Pin'
-                                }
-                              >
-                                <Pin className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                data-testid={`conv-move-btn-${conv.id}`}
-                                onClick={() => setMovingConvId(isMoving ? null : conv.id)}
-                                className={`p-1 rounded hover:bg-card ${
-                                  isMoving ? 'text-primary' : 'text-muted hover:text-body'
-                                }`}
-                                title={isRu ? 'Переместить в группу' : 'Move to group'}
-                              >
-                                <FolderInput className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleShareConversation(conv)}
-                                className="p-1 rounded text-muted hover:text-body hover:bg-card"
-                                title={isRu ? 'Поделиться чатом' : 'Share chat'}
-                              >
-                                <Share2 className="h-3 w-3" />
-                              </button>
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setEditingId(conv.id);
-                                  setEditTitle(conv.title);
+                                  const next = isExpanded ? null : agent.id;
+                                  setExpandedAgentId(next);
+                                  if (!next && focusAgentId === agent.id) onClearFocusAgent?.();
                                 }}
-                                className="p-1 rounded text-muted hover:text-body hover:bg-card"
-                                title={t('chat.rename')}
+                                className={`${sidebarRowClass(isExpanded)} imp-sidebar-agent-btn`}
                               >
-                                <Pencil className="h-3 w-3" />
+                                <span className={`${dotClass} shrink-0`} />
+                                <span className="min-w-0 flex-1 text-left">
+                                  <span className="block truncate text-xs font-medium text-body">
+                                    {title}
+                                  </span>
+                                  {summary && (
+                                    <span className="block truncate text-2xs text-muted">
+                                      {summary}
+                                    </span>
+                                  )}
+                                </span>
+                                {agent.state === 'wait' && (
+                                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warning" />
+                                )}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteConversation(conv.id)}
-                                className="p-1 rounded text-muted hover:text-[var(--imp-color-danger)] hover:bg-card"
-                                title={t('chat.delete')}
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
+                              {isExpanded && (
+                                <div className="imp-sidebar-agent-detail">
+                                  {(agent.device || agent.roomName || agent.project) && (
+                                    <div className="imp-sidebar-agent-meta">
+                                      {[agent.device, agent.roomName, agent.project]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                                  {(agent.tandem || agent.current_action) && (
+                                    <div className="imp-sidebar-agent-meta">
+                                      {[
+                                        agent.tandem ? `${isRu ? 'Тандем' : 'Tandem'}: ${agent.tandem}` : null,
+                                        agent.current_action && agent.current_action !== summary
+                                          ? agent.current_action
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                                  {(agent.access || agent.limits) && (
+                                    <div className="imp-sidebar-agent-meta">
+                                      {[
+                                        agent.access ? `${isRu ? 'Доступ' : 'Access'}: ${agent.access}` : null,
+                                        agent.limits ? `${isRu ? 'Лимит' : 'Limits'}: ${agent.limits}` : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                                  {agent.need && (
+                                    <div className="text-2xs text-warning">{agent.need}</div>
+                                  )}
+                                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                    {agent.can_poke && onPokeAgent && (
+                                      <Button
+                                        variant="secondary"
+                                        size="xs"
+                                        data-testid={`sidebar-agent-poke-${agent.id}`}
+                                        disabled={pokingAgentId === agent.id}
+                                        onClick={() => void handlePokeSidebarAgent(agent.id)}
+                                        leading={<Zap className="h-3 w-3" />}
+                                      >
+                                        {pokingAgentId === agent.id
+                                          ? isRu ? 'Бужу…' : 'Waking…'
+                                          : isRu ? 'Разбудить' : 'Poke'}
+                                      </Button>
+                                    )}
+                                    {agent.conversation_id && (
+                                      <Button
+                                        variant="secondary"
+                                        size="xs"
+                                        data-testid={`sidebar-agent-reply-${agent.id}`}
+                                        onClick={() => {
+                                          const targetId = agent.conversation_id!;
+                                          const existing = conversations.find((c) => c.id === targetId);
+                                          if (existing) {
+                                            setSelectedConv(existing);
+                                          } else {
+                                            void loadConversations(targetId);
+                                          }
+                                          setDrawerOpen(false);
+                                        }}
+                                        leading={<MessageSquare className="h-3 w-3" />}
+                                      >
+                                        {isRu ? 'Открыть' : 'Open'}
+                                      </Button>
+                                    )}
+                                    {agent.state === 'wait' && onOpenSecurityCenter && (
+                                      <Button
+                                        variant="primary"
+                                        size="xs"
+                                        onClick={() => {
+                                          setDrawerOpen(false);
+                                          onOpenSecurityCenter();
+                                        }}
+                                      >
+                                        {isRu ? 'Проверить' : 'Review'}
+                                      </Button>
+                                    )}
+                                  </div>
+                                  {fb && (
+                                    <div
+                                      className={`text-2xs ${fb.ok ? 'text-success' : 'text-danger'}`}
+                                      role="status"
+                                    >
+                                      {fb.text}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                          </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            )}
+          </section>
 
-                          {isMoving && (
-                            <div
-                              data-testid={`conv-move-picker-${conv.id}`}
-                              className="mt-2 pt-2 border-t border-hair/70 flex flex-wrap gap-1"
-                            >
-                              {assignedProject && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleAssignConversationProject(conv.id, null)}
-                                  className="px-2 py-0.5 rounded-md border border-hair bg-app text-[10px] text-muted hover:text-body"
-                                >
-                                  {isRu ? 'Убрать из группы' : 'Remove from group'}
-                                </button>
-                              )}
-                              {projectsState.projects.map((p) => (
-                                <button
-                                  key={p.id}
-                                  type="button"
-                                  onClick={() => handleAssignConversationProject(conv.id, p.id)}
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] transition-colors ${
-                                    assignedProjectId === p.id
-                                      ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/15 text-body font-semibold'
-                                      : 'border-hair bg-app text-muted hover:text-body'
-                                  }`}
-                                >
-                                  <span
-                                    className="h-1.5 w-1.5 rounded-full"
-                                    style={{ backgroundColor: p.color || 'var(--imp-color-primary)' }}
-                                  />
-                                  <span>{p.name}</span>
-                                </button>
-                              ))}
-                              {projectsState.projects.length === 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setMovingConvId(null);
-                                    setCreatingProject(true);
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[var(--imp-color-primary)]/40 bg-[var(--imp-color-primary)]/10 text-[10px] text-primary"
-                                >
-                                  <FolderPlus className="h-3 w-3" />
-                                  <span>{isRu ? 'Создать первую группу' : 'Create first group'}</span>
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  );
-                })
-              )}
-            </div>
+          {/* Section 3: Unassigned Chats (drop target removes chat from a project) */}
+          <section
+            className={`${sidebarSectionClass} ${
+              dragTargetProjectId === '__none__'
+                ? 'rounded-xl ring-1 ring-[var(--imp-color-primary)]/45 bg-[var(--imp-color-primary)]/8'
+                : ''
+            }`}
+            data-testid="chat-history-section"
+            onDragOver={(e) => {
+              if (!draggingConvId) return;
+              e.preventDefault();
+              setDragTargetProjectId('__none__');
+            }}
+            onDragLeave={() => {
+              if (dragTargetProjectId === '__none__') setDragTargetProjectId(null);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              const cid = e.dataTransfer.getData('text/plain') || draggingConvId;
+              if (cid) handleAssignConversationProject(cid, null);
+              setDraggingConvId(null);
+              setDragTargetProjectId(null);
+            }}
+          >
+            <SidebarSectionHeader
+              icon={<MessageSquare className="h-3.5 w-3.5" />}
+              title={isRu ? 'Чаты' : 'Chats'}
+              open={chatsOpen}
+              onToggle={toggleChats}
+              action={{
+                label: t('chat.new'),
+                title: t('chat.new'),
+                onClick: () => {
+                  setSelectedProjectId(null);
+                  setSelectedConv(null);
+                  setMessages([]);
+                  setDrawerOpen(false);
+                },
+              }}
+            />
+
+            {chatsOpen && (
+              unassignedConversations.length === 0 ? (
+                loadingList ? (
+                  <div className={sidebarEmptyClass}>…</div>
+                ) : conversations.length === 0 ? (
+                  <EmptyActions
+                    compact
+                    hint={t('chat.no_conversations_desc')}
+                    actions={[
+                      {
+                        label: t('chat.new'),
+                        icon: <Plus className="h-3.5 w-3.5" />,
+                        primary: true,
+                        onClick: () => {
+                          setSelectedProjectId(null);
+                          setSelectedConv(null);
+                          setMessages([]);
+                          setDrawerOpen(false);
+                        },
+                      },
+                    ]}
+                  />
+                ) : (
+                  <div className={sidebarEmptyClass}>
+                    {search.trim()
+                      ? isRu
+                        ? 'Ничего не найдено'
+                        : 'No matching chats'
+                      : isRu
+                        ? 'Все чаты находятся в проектах'
+                        : 'All chats are organized in projects'}
+                  </div>
+                )
+              ) : (
+                <div className="flex flex-col gap-0.5">
+                  {unassignedConversations.map((conv) => renderConversationRow(conv, null))}
+                </div>
+              )
+            )}
+          </section>
         </div>
       </aside>
 
@@ -2883,8 +3508,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap">
-            {connectedSessionsPopover}
-
             <button
               type="button"
               onClick={handleCycleVoicePref}
@@ -2974,7 +3597,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => onNavigate('apps')}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-500"
+                      className="button-primary inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium transition-colors"
                     >
                       <span>{isRu ? 'Открыть Marketplace' : 'Browse Marketplace'}</span>
                       <span aria-hidden="true">→</span>
@@ -2987,7 +3610,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                         type="button"
                         onClick={() => void handleSendText(q)}
                         disabled={sending}
-                        className="rounded-full border border-hair bg-panel px-3 py-1 text-xs text-body transition-colors hover:border-blue-500 hover:text-primary"
+                        className="chip px-3 py-1 text-xs text-body transition-colors hover:text-primary"
                       >
                         {q}
                       </button>
@@ -3059,12 +3682,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                         <div
                           className={`group relative px-3.5 py-2.5 text-sm leading-relaxed ${radius} ${
                             isUser
-                              ? 'bg-blue-600 text-white shadow-sm'
-                              : 'bg-panel border border-hair text-body'
+                              ? 'fill-primary'
+                              : 'surface border text-body'
                           }`}
                         >
                           {isAssistant && (
-                            <div className="opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity absolute -top-3 right-2 flex items-center gap-0.5 rounded-lg border border-hair bg-panel px-1 py-0.5 shadow-md">
+                            <div className="opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity absolute -top-3 right-2 flex items-center gap-0.5 surface-overlay px-1 py-0.5">
                               <button
                                 type="button"
                                 onClick={() => {
@@ -3072,11 +3695,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                                   setCopiedMsgId(m.id);
                                   setTimeout(() => setCopiedMsgId(null), 1500);
                                 }}
-                                className="p-1 rounded text-muted hover:text-body"
+                                className="p-1 text-muted hover:text-body"
                                 title={isRu ? 'Копировать' : 'Copy'}
                               >
                                 {copiedMsgId === m.id ? (
-                                  <Check className="h-3 w-3 text-emerald-400" />
+                                  <Check className="h-3 w-3 text-success" />
                                 ) : (
                                   <Copy className="h-3 w-3" />
                                 )}
@@ -3150,7 +3773,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                                     onClick={() => setActivityExpanded((v) => !v)}
                                     className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-body transition-colors"
                                   >
-                                    <Zap className="h-3 w-3 text-amber-400" />
+                                    <Zap className="h-3 w-3 text-warning" />
                                     <span>
                                       {lastTurnActions.length}{' '}
                                       {isRu
@@ -3224,13 +3847,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                                 key={`${chip.label}-${cIdx}`}
                                 type="button"
                                 onClick={() => void handleSendText(chip.send)}
-                                className="inline-flex items-center gap-1.5 rounded-full border border-hair bg-panel px-3 py-1 text-xs text-body transition-all hover:border-blue-500/70 hover:bg-card active:scale-95"
+                                className="chip inline-flex items-center gap-1.5 px-3 py-1 text-xs text-body transition-all active:scale-95"
                               >
                                 {chip.n !== null && (
                                   <span
                                     data-step-badge
                                     aria-hidden="true"
-                                    className="inline-flex items-center justify-center w-[18px] h-[18px] rounded-full text-[11px] font-semibold bg-blue-500/15 text-blue-400 border border-blue-500/30"
+                                    className="badge badge-primary inline-flex items-center justify-center w-4 h-4 p-0 text-2xs font-semibold"
                                   >
                                     {chip.n}
                                   </span>
@@ -3360,6 +3983,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
         {/* Canonical UnifiedPromptComposer (shared contract across Panel, Desktop & Mobile) */}
         <UnifiedPromptComposer
+          mode="chat"
+          features={{
+            voice: true,
+            liveVoice: Boolean(onOpenLiveVoice),
+            attachments: true,
+            queueWhileRunning: true,
+            settingsPopover: true,
+          }}
           value={draftText}
           onChange={setDraftText}
           onSubmit={() => void submitDraft()}
@@ -3368,31 +3999,81 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           onStop={() => void handleStopTurn()}
           textareaRef={composerTextareaRef}
           attachments={uploadedAttachments.map((att) => ({
-            id: att.file_id,
+            id: att.client_id,
+            fileId: att.file_id || undefined,
             name: att.name,
             size: att.size,
+            mimeType: att.mime_type,
+            status: att.status,
+            progress: att.progress,
+            previewUrl: att.previewUrl,
+            error: att.error,
           }))}
           onRemoveAttachment={handleRemoveUploadedAttachment}
+          onRetryAttachment={handleRetryUploadedAttachment}
           onAttachFiles={(files) => void handleUploadBrowserFiles(files)}
           attachActive={uploadedAttachments.length > 0 || attachOpen}
-          attachDisabled={sending || uploadingFiles}
+          attachDisabled={sending}
           attachTitle={t('chat.attach_file')}
           removeAttachmentTitle={t('chat.attach_remove')}
+          retryAttachmentTitle={isRu ? 'Повторить загрузку' : 'Retry upload'}
           queue={chatQueue}
           onRemoveQueued={(id) => setChatQueue((prev) => prev.filter((item) => item.id !== id))}
           onClearQueue={() => setChatQueue([])}
           voice={{
             recording,
             transcribing,
+            elapsedSec: recordingElapsedSec,
             bands: voiceBands,
             autoSend: voiceAutoSend,
-            onToggleRecord: handleToggleVoiceRecord,
+            onToggleRecord: () => void handleToggleVoiceRecord(false),
+            onFinishAndSend: () => void handleToggleVoiceRecord(true),
             onCancelRecord: handleCancelVoiceRecord,
             onToggleAutoSend: toggleVoiceAutoSend,
             recordTitle: t('chat.voice_record'),
             stopTitle: t('chat.voice_stop'),
             transcribingTitle: t('chat.voice_transcribing'),
           }}
+          preferences={{
+            sendShortcut,
+            onChangeSendShortcut: handleChangeSendShortcut,
+            ttsMode: (voicePref.reply_mode as UnifiedTtsReplyMode) || 'off',
+            onChangeTtsMode: (mode) => {
+              setVoicePref((prev) => ({ ...prev, reply_mode: mode }));
+              void invokeCommand('voice_set_reply_pref', {
+                reply_mode: mode,
+                voice: voicePref.voice,
+              }).catch(() => {});
+            },
+            ttsSpeed,
+            onChangeTtsSpeed: handleChangeTtsSpeed,
+          }}
+          settingsExtraSlot={
+            <div className="flex flex-col gap-0.5 pt-1.5 border-t border-hair">
+              <button
+                type="button"
+                data-testid="composer-menu-telegram"
+                onClick={() => void handleOpenTelegramModal()}
+                className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs text-body hover:bg-card transition-colors"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <SendIcon className="h-3.5 w-3.5 text-primary shrink-0" />
+                  <span className="truncate">
+                    {telegramLinked
+                      ? isRu
+                        ? 'Telegram подключён'
+                        : 'Telegram connected'
+                      : isRu
+                        ? 'Подключить Telegram'
+                        : 'Connect Telegram'}
+                  </span>
+                </span>
+                {telegramLinked && (
+                  <span className="h-2 w-2 rounded-full bg-[var(--imp-color-success)] shrink-0" />
+                )}
+              </button>
+            </div>
+          }
           aboveSlot={
             attachOpen ? (
               <div className="mb-2.5 rounded-2xl border border-hair bg-panel p-2.5">
@@ -3424,82 +4105,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               </div>
             ) : undefined
           }
-          inlineActionsSlot={
-            <div className="relative shrink-0" ref={composerMenuRef}>
-              <button
-                type="button"
-                data-testid="composer-menu-trigger"
-                onClick={() => setComposerMenuOpen((v) => !v)}
-                className="w-8 h-8 rounded-lg flex items-center justify-center text-muted hover:text-body hover:bg-card transition-colors"
-                title={isRu ? 'Дополнительно' : 'More options'}
-                aria-label={isRu ? 'Дополнительно' : 'More options'}
-                aria-expanded={composerMenuOpen}
-              >
-                <MoreVertical className="h-4 w-4" />
-              </button>
-              {composerMenuOpen && (
-                <div
-                  data-testid="composer-overflow-menu"
-                  className="absolute right-0 bottom-full mb-2 z-40 w-56 max-w-[calc(100vw-2rem)] rounded-xl border border-hair bg-panel shadow-2xl p-1.5 flex flex-col gap-0.5 text-xs"
-                >
-                  <button
-                    type="button"
-                    data-testid="composer-menu-telegram"
-                    onClick={() => void handleOpenTelegramModal()}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-body hover:bg-card transition-colors"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <SendIcon className="h-3.5 w-3.5 text-primary shrink-0" />
-                      <span className="truncate">
-                        {telegramLinked
-                          ? isRu
-                            ? 'Telegram подключён'
-                            : 'Telegram connected'
-                          : isRu
-                            ? 'Подключить Telegram'
-                            : 'Connect Telegram'}
-                      </span>
-                    </span>
-                    {telegramLinked && (
-                      <span className="h-2 w-2 rounded-full bg-[var(--imp-color-success)] shrink-0" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setComposerMenuOpen(false);
-                      setSessionsPopoverOpen(true);
-                      void loadConnectedSessions();
-                    }}
-                    className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-body hover:bg-card transition-colors"
-                  >
-                    <Radio className="h-3.5 w-3.5 text-primary shrink-0" />
-                    <span className="truncate">
-                      {isRu
-                        ? `Подключённые сессии (${connectedSessions.length})`
-                        : `Connected sessions (${connectedSessions.length})`}
-                    </span>
-                  </button>
-                </div>
-              )}
-            </div>
-          }
-          rightOutsideSlot={
-            onOpenLiveVoice ? (
-              <button
-                type="button"
-                data-testid="composer-live-voice"
-                onClick={() => {
+          onOpenLiveVoice={
+            onOpenLiveVoice
+              ? () => {
                   mobileAudioPlayer.unlock();
                   onOpenLiveVoice();
-                }}
-                aria-label={isRu ? 'Живой разговор' : 'Live Voice'}
-                title={isRu ? 'Живой разговор' : 'Live Voice'}
-                className="shrink-0 h-12 w-12 rounded-full flex items-center justify-center bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)] shadow-sm active:scale-95 transition-transform"
-              >
-                <AudioLines className="h-5 w-5" />
-              </button>
-            ) : undefined
+                }
+              : undefined
           }
           hideSendWhenEmpty={Boolean(onOpenLiveVoice)}
           sendLabel={t('chat.send')}
@@ -3520,6 +4132,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         isRu={isRu}
         onClose={() => setShareSheetState((prev) => ({ ...prev, open: false }))}
         onShared={handleShareSheetComplete}
+      />
+
+      {/* Canonical New Project Dialog (1:1 with Webbee Desktop) */}
+      <NewProjectDialog
+        open={creatingProject}
+        needsFolder={false}
+        onClose={() => setCreatingProject(false)}
+        onCreate={(name) => handleCreateProjectByName(name)}
       />
 
       {/* Share Feedback Toast */}

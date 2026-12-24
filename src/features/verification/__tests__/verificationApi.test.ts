@@ -137,10 +137,12 @@ describe('VerificationApiClient', () => {
     }
   });
 
-  it('calls POST /v1/confirmations/{id}/reject and recognizes 409 already-resolved', async () => {
+  it('calls POST /v1/confirmations/{id}/decide with decision=reject and recognizes 409 already-resolved', async () => {
     let seenUrl = '';
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    let seenBody: Record<string, unknown> = {};
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       seenUrl = String(input);
+      seenBody = JSON.parse(String(init?.body ?? '{}'));
       return new Response(JSON.stringify({ detail: 'already decided' }), {
         status: 409,
         headers: { 'Content-Type': 'application/json' },
@@ -149,10 +151,15 @@ describe('VerificationApiClient', () => {
 
     const client = new VerificationApiClient('https://auth.imperal.io', 'jwt-token-123');
     try {
-      await client.decideConfirmation('cnf_42', 'reject');
+      await client.decideConfirmation('cnf_42', 'reject', { actionId: 'act_9' });
       expect.unreachable('should have thrown');
     } catch (err) {
-      expect(seenUrl).toBe('https://auth.imperal.io/v1/confirmations/cnf_42/reject');
+      expect(seenUrl).toBe('https://auth.imperal.io/v1/confirmations/cnf_42/decide');
+      expect(seenBody).toEqual({
+        confirmation_id: 'cnf_42',
+        decision: 'reject',
+        action_id: 'act_9',
+      });
       expect(err).toBeInstanceOf(VerificationApiError);
       expect((err as VerificationApiError).isAlreadyResolved).toBe(true);
     }
@@ -405,5 +412,95 @@ describe('VerificationApiClient', () => {
     expect(preview.confirmations.some((g) => !g.requires_panel_release)).toBe(true);
     expect(preview.sessions.length).toBeGreaterThanOrEqual(2);
     expect(preview.agents.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('parses canonical v6.19.0 live-sessions categories, metadata, and supports pokeAgentSession with wake fallback', async () => {
+    const calls: string[] = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push(`${init?.method ?? 'GET'} ${url}`);
+      if (url.endsWith('/v1/agents/live-sessions')) {
+        return new Response(
+          JSON.stringify({
+            sessions: [
+              {
+                session_id: 'mcp-1',
+                title: 'Master MCP',
+                category: 'mcp',
+                device: 'MacBook Pro',
+                access: 'admin',
+                limits: '50k/day',
+                status: 'work',
+                can_poke: true,
+                summary: 'Coordinating iOS Wave 2',
+              },
+              {
+                session_id: 'term-1',
+                title: 'SSH Deploy',
+                category: 'terminal',
+                status: 'wait',
+                can_poke: true,
+              },
+              {
+                session_id: 'desk-1',
+                title: 'Webbee Desktop',
+                category: 'desktop',
+                status: 'idle',
+              },
+              {
+                session_id: 'cloud-1',
+                title: 'Cloud Worker',
+                category: 'cloud',
+                status: 'work',
+              },
+              {
+                session_id: 'shared-1',
+                title: 'Shared Room Agent',
+                category: 'shared',
+                shared: true,
+                status: 'work',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/v1/agents/mcp-1/poke')) {
+        return new Response(
+          JSON.stringify({ ok: true, session_id: 'mcp-1', status: 'poked', attach_hint: 'ssh mac' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/v1/agents/term-1/poke')) {
+        return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+      }
+      if (url.endsWith('/v1/agent/sessions/term-1/wake')) {
+        return new Response(
+          JSON.stringify({ ok: true, session_id: 'term-1', status: 'woken' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const client = new VerificationApiClient('https://auth.imperal.io', 'jwt-token-123');
+    const live = await client.listLiveAgentSessions();
+    expect(live.map((a) => a.category)).toEqual(['mcp', 'terminal', 'desktop', 'cloud', 'shared']);
+    expect(live[0]).toMatchObject({
+      device: 'MacBook Pro',
+      access: 'admin',
+      limits: '50k/day',
+      can_poke: true,
+      summary: 'Coordinating iOS Wave 2',
+    });
+
+    const poked = await client.pokeAgentSession('mcp-1');
+    expect(poked).toMatchObject({ ok: true, session_id: 'mcp-1', attach_hint: 'ssh mac' });
+
+    const woken = await client.pokeAgentSession('term-1', 'check status');
+    expect(woken).toMatchObject({ ok: true, session_id: 'term-1', status: 'woken' });
+    expect(calls).toContain('POST https://auth.imperal.io/v1/agents/mcp-1/poke');
+    expect(calls).toContain('POST https://auth.imperal.io/v1/agents/term-1/poke');
+    expect(calls).toContain('POST https://auth.imperal.io/v1/agent/sessions/term-1/wake');
   });
 });

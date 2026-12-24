@@ -615,6 +615,7 @@
   "chat.attach_limit_20": "В одном сообщении допускается не более 20 вложений.",
   "chat.attach_ready": "Готово",
   "chat.attach_remove": "Удалить вложение",
+  "chat.attach_retry": "Повторить загрузку",
   "chat.attach_soon": "Файлы · Скоро",
   "chat.attach_soon_desc": "Загрузка файлов в чат скоро появится",
   "chat.attach_uploading": "Загрузка...",

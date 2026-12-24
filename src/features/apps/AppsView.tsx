@@ -1,24 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Package, Play, Power, ShoppingBag, X } from 'lucide-react';
+import { DAppIcon, DeclarativeRenderer, type UINode } from '@imperal/ui-kit';
+import { AppCard, AppCardButton, formatInstalls, humanizeCategory } from '../../components/AppCard';
 import {
-  CheckCircle2,
-  Package,
-  Play,
-  RefreshCw,
-  Search,
-  ShoppingBag,
-  X,
-} from 'lucide-react';
-import { DeclarativeRenderer, type UINode } from '@imperal/ui-kit';
+  CATALOG_CONTAINER,
+  CatalogChips,
+  CatalogGrid,
+  CatalogPage,
+  CatalogSelect,
+  CatalogToolbar,
+} from '../../components/CatalogPage';
 import { api } from '../../lib/api';
 import { invokeCommand, isTauriRuntime } from '../../lib/bridge';
-import {
-  extractDeclarativeUiNode,
-  reconcileInstalledExtensions,
-} from '@imperal/ui-kit/shell';
+import { extractDeclarativeUiNode, reconcileInstalledExtensions } from '@imperal/ui-kit/shell';
 import { normalizeExtensionUiManifest } from '../../lib/extensionPanels';
 import { UiAlert, UiBadge, UiEmpty, isPreviewRuntime, useI18n } from '../../lib/ui-helpers';
 import { MarketplaceTab } from '../marketplace/MarketplaceTab';
-import type { ExtensionApp, InstalledExtensionItem } from '../../types';
+import type { ExtensionApp, InstalledExtensionItem } from '@imperal/ui-kit/work';
+import { tx } from '../../lib/i18n';
+import { Button, CountBadge, SegmentedControl } from '@imperal/ui-kit/controls';
 
 interface AppsViewProps {
   apps: ExtensionApp[];
@@ -29,6 +29,7 @@ interface AppsViewProps {
 }
 
 type AppsSubTab = 'installed' | 'marketplace';
+type InstalledStatusFilter = 'all' | 'enabled' | 'disabled';
 
 function parseInstalledList(raw: unknown): InstalledExtensionItem[] {
   const arr = Array.isArray(raw)
@@ -96,7 +97,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
   onOpenApp,
   onOpenCloudPanel: _onOpenCloudPanel,
 }) => {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const [subTab, setSubTab] = useState<AppsSubTab>(() => {
     if (typeof window !== 'undefined') {
       const tab = new URLSearchParams(window.location.search).get('tab')?.toLowerCase();
@@ -109,6 +110,8 @@ export const AppsView: React.FC<AppsViewProps> = ({
   const [loadingInstalled, setLoadingInstalled] = useState(false);
   const [busyAppId, setBusyAppId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<InstalledStatusFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const [activeExt, setActiveExt] = useState<InstalledExtensionItem | null>(null);
@@ -152,16 +155,34 @@ export const AppsView: React.FC<AppsViewProps> = ({
     [installed, apps]
   );
 
+  const installedCategories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ext of reconciledInstalled) {
+      const key = ext.category || '';
+      if (key) counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([id, count]) => ({ id, label: humanizeCategory(id), count }));
+  }, [reconciledInstalled]);
+
   const filteredInstalled = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return reconciledInstalled;
-    return reconciledInstalled.filter(
-      (ext) =>
+    return reconciledInstalled.filter((ext) => {
+      if (statusFilter === 'enabled' && !ext.enabled) return false;
+      if (statusFilter === 'disabled' && ext.enabled) return false;
+      if (categoryFilter !== 'all' && (ext.category || '') !== categoryFilter) return false;
+      if (!q) return true;
+      return (
         ext.name.toLowerCase().includes(q) ||
         ext.app_id.toLowerCase().includes(q) ||
         ext.description.toLowerCase().includes(q)
-    );
-  }, [reconciledInstalled, search]);
+      );
+    });
+  }, [reconciledInstalled, search, statusFilter, categoryFilter]);
+
+  // Catalog facts for installed apps (author, installs, rating, category name), so their cards show the same meta
+  const catalogById = useMemo(() => new Map(apps.map((a) => [a.app_id, a])), [apps]);
 
   const handleToggleEnabled = async (ext: InstalledExtensionItem) => {
     const nextEnabled = !ext.enabled;
@@ -241,9 +262,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
         setStatusError(lastErr instanceof Error ? lastErr.message : String(lastErr));
       } else {
         setStatusError(
-          locale === 'ru'
-            ? `Расширение "${ext.name}" не вернуло декларативный UI-экран.`
-            : `Extension "${ext.name}" did not return a declarative UI schema.`
+          tx('appsView.extension_did_not_return_a', { name: ext.name })
         );
       }
     } catch (err: unknown) {
@@ -303,221 +322,228 @@ export const AppsView: React.FC<AppsViewProps> = ({
   };
 
   return (
-    <div className="flex flex-col h-full w-full bg-app overflow-hidden">
-      {/* Header & Tabs */}
-      <div className="px-4 sm:px-6 py-3.5 border-b border-hair bg-panel flex flex-col lg:flex-row lg:items-center justify-between gap-3 shrink-0">
-        <div className="min-w-0">
-          <h1 className="text-sm font-semibold text-body flex items-center gap-2">
-            <Package className="h-4 w-4 text-primary shrink-0" />
-            <span className="truncate">{t('apps.title')}</span>
-          </h1>
-          <p className="text-xs text-muted mt-0.5">{t('apps.subtitle')}</p>
-        </div>
+    <div className="flex flex-col h-full w-full pane-app overflow-hidden">
+      {/* One header for the whole Apps screen: title, one description line, the three tabs */}
+      <div className="border-b divide-hairline pane-panel shrink-0">
+        <div
+          className={`${CATALOG_CONTAINER} py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3`}
+        >
+          <div className="min-w-0">
+            <h1 className="text-sm font-semibold text-body flex items-center gap-2">
+              <Package className="h-4 w-4 text-primary shrink-0" />
+              <span className="truncate">{t('apps.title')}</span>
+            </h1>
+            <p className="text-xs text-muted mt-0.5">{t('apps.subtitle')}</p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
-          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-app p-1 border border-hair max-w-full">
-            {(
+          <SegmentedControl
+            size="sm"
+            className="max-w-full self-start lg:self-auto"
+            aria-label={t('apps.title')}
+            value={subTab}
+            onValueChange={(v) => setSubTab(v)}
+            options={(
               [
                 ['installed', t('apps.tab_installed'), Package, reconciledInstalled.length],
                 ['marketplace', t('apps.tab_marketplace'), ShoppingBag, marketplaceTotal || apps.length],
               ] as const
-            ).map(([id, label, Icon, count]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setSubTab(id)}
-                className={`shrink-0 whitespace-nowrap inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1 sm:py-1.5 rounded-md text-[11px] sm:text-xs transition-colors ${
-                  subTab === id
-                    ? 'bg-card text-body font-semibold'
-                    : 'text-muted hover:text-body'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5 text-primary shrink-0" />
-                <span>{label}</span>
-                <span className="text-[10px] font-mono px-1 sm:px-1.5 rounded bg-panel text-muted">
-                  {count}
+            ).map(([id, label, Icon, count]) => ({
+              value: id,
+              icon: <Icon className="h-3.5 w-3.5 shrink-0" />,
+              label: (
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                  {label}
+                  <CountBadge count={count} quiet={subTab !== id} showZero />
                 </span>
-              </button>
-            ))}
-          </div>
+              ),
+            }))}
+          />
         </div>
       </div>
 
-      {/* Tab Content */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
-        {subTab === 'installed' && (
-          <div className="max-w-5xl mx-auto flex flex-col gap-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="relative w-full sm:w-72">
-                <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-muted" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+      {/* Tab content: the same width and padding for all three tabs */}
+      <div className="flex-1 overflow-y-auto">
+        <div className={`${CATALOG_CONTAINER} py-4 sm:py-6`}>
+          {subTab === 'installed' && (
+            <CatalogPage
+              testId="apps-installed"
+              toolbar={
+                <CatalogToolbar
+                  search={search}
+                  onSearch={setSearch}
                   placeholder={t('apps.search')}
-                  className="w-full rounded-lg border border-hair bg-panel py-1.5 pl-9 pr-3 text-xs text-body placeholder:text-muted focus:border-[var(--imp-color-primary)] focus:outline-none"
+                  clearLabel={t('apps.close')}
+                  filters={
+                    <CatalogSelect<InstalledStatusFilter>
+                      label={tx('appsView.status')}
+                      value={statusFilter}
+                      onChange={setStatusFilter}
+                      options={[
+                        { value: 'all', label: tx('appsView.all') },
+                        { value: 'enabled', label: t('apps.enabled') },
+                        { value: 'disabled', label: t('apps.disabled') },
+                      ]}
+                    />
+                  }
+                  onRefresh={() => void loadInstalled()}
+                  refreshing={loadingInstalled}
+                  refreshLabel={t('apps.refresh')}
                 />
-              </div>
+              }
+              chips={
+                installedCategories.length > 1 ? (
+                  <CatalogChips
+                    active={categoryFilter}
+                    onChange={setCategoryFilter}
+                    items={[
+                      { id: 'all', label: t('apps.all_categories'), count: reconciledInstalled.length },
+                      ...installedCategories,
+                    ]}
+                  />
+                ) : undefined
+              }
+            >
+              {statusError && (
+                <UiAlert
+                  variant="warning"
+                  title={tx('appsView.service_notice')}
+                  message={statusError}
+                />
+              )}
 
-              <button
-                type="button"
-                onClick={loadInstalled}
-                disabled={loadingInstalled}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-hair bg-panel text-xs text-muted hover:text-body transition-colors disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loadingInstalled ? 'animate-spin' : ''}`} />
-                <span>{t('chat.refresh')}</span>
-              </button>
-            </div>
-
-            {statusError && (
-              <UiAlert
-                variant="warning"
-                title={locale === 'ru' ? 'Ответ сервиса' : 'Service notice'}
-                message={statusError}
-              />
-            )}
-
-            {activeExt && (
-              <div className="rounded-2xl border border-hair bg-panel p-5 flex flex-col gap-4">
-                <div className="flex items-center justify-between border-b border-hair pb-3">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-sm font-semibold text-body truncate">
-                      {activeExt.name}
-                    </span>
-                    <UiBadge label={activeExt.app_id} variant="default" />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveExt(null);
-                      setActiveUi(null);
-                    }}
-                    className="inline-flex items-center gap-1 text-xs text-muted hover:text-body"
-                  >
-                    <X className="h-4 w-4" />
-                    <span>{locale === 'ru' ? 'Закрыть' : 'Close'}</span>
-                  </button>
-                </div>
-
-                <div className="min-h-[140px] rounded-xl border border-hair bg-app p-4">
-                  {extLoading ? (
-                    <div className="flex items-center justify-center h-28 text-xs text-muted">
-                      {locale === 'ru' ? 'Загрузка экрана расширения...' : 'Loading extension view...'}
+              {activeExt && (
+                <div className="surface border p-5 flex flex-col gap-4">
+                  <div className="flex items-center justify-between border-b divide-hairline pb-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-sm font-semibold text-body truncate">{activeExt.name}</span>
+                      <UiBadge label={activeExt.app_id} variant="default" />
                     </div>
-                  ) : activeUi ? (
-                    <DeclarativeRenderer node={activeUi} onAction={handleExtensionAction} />
-                  ) : (
-                    <div className="text-xs text-muted">
-                      {locale === 'ru' ? 'Нет декларативного экрана' : 'No declarative UI returned.'}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {filteredInstalled.length === 0 && !loadingInstalled ? (
-              <UiEmpty
-                title={t('apps.empty_installed')}
-                description={
-                  locale === 'ru'
-                    ? 'Установите приложения на вкладке «Маркетплейс» или подключите к аккаунту в веб-панели.'
-                    : 'Install apps from Marketplace or manage them in your Imperal account.'
-                }
-              />
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {filteredInstalled.map((ext) => {
-                  const isBusy = busyAppId === ext.app_id;
-                  return (
-                    <div
-                      key={ext.app_id}
-                      className="rounded-xl border border-hair bg-panel p-4 flex flex-col justify-between gap-3"
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setActiveExt(null);
+                        setActiveUi(null);
+                      }}
+                      className="text-muted"
+                      leading={<X className="h-4 w-4" />}
                     >
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2.5 min-w-0">
-                            <DeclarativeRenderer
-                              node={{
-                                id: `installed-icon-${ext.app_id}`,
-                                type: 'appicon',
-                                props: {
-                                  app_id: ext.app_id,
-                                  display_name: ext.name,
-                                },
-                              }}
-                            />
-                            <div className="min-w-0">
-                              <div className="text-sm font-semibold text-body truncate">
-                                {ext.name}
-                              </div>
-                              <div className="text-[11px] font-mono text-muted truncate mt-0.5">
-                                {ext.app_id}
-                              </div>
-                            </div>
-                          </div>
-                          <UiBadge
-                            label={ext.enabled ? t('apps.enabled') : t('apps.disabled')}
-                            variant={ext.enabled ? 'success' : 'default'}
+                      <span>{tx('appsView.close')}</span>
+                    </Button>
+                  </div>
+
+                  <div className="min-h-[140px] surface border p-4">
+                    {extLoading ? (
+                      <div className="flex items-center justify-center h-28 text-xs text-muted">
+                        {tx('appsView.loading_extension_view')}
+                      </div>
+                    ) : activeUi ? (
+                      <DeclarativeRenderer node={activeUi} onAction={handleExtensionAction} />
+                    ) : (
+                      <div className="text-xs text-muted">
+                        {tx('appsView.no_declarative_ui_returned')}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {filteredInstalled.length === 0 && !loadingInstalled ? (
+                <UiEmpty
+                  title={t('apps.empty_installed')}
+                  description={
+                    tx('appsView.install_apps_from_marketplace_or')
+                  }
+                />
+              ) : (
+                <CatalogGrid>
+                  {filteredInstalled.map((ext) => {
+                    const isBusy = busyAppId === ext.app_id;
+                    const catalog = catalogById.get(ext.app_id);
+                    const toolCount = ext.tools?.length ?? catalog?.tool_count;
+                    const author = catalog?.developer_name || catalog?.developer_nickname || '';
+                    return (
+                      <AppCard
+                        key={ext.app_id}
+                        icon={
+                          <DAppIcon
+                            node={{
+                              id: `installed-icon-${ext.app_id}`,
+                              type: 'appicon',
+                              props: { app_id: ext.app_id, display_name: ext.name },
+                            }}
                           />
-                        </div>
-                        {ext.description && (
-                          <p className="mt-2 text-xs text-muted line-clamp-2 leading-relaxed">
-                            {ext.description}
-                          </p>
-                        )}
-                      </div>
+                        }
+                        title={ext.name}
+                        subtitle={author ? `${author} · ${ext.app_id}` : ext.app_id}
+                        status={{
+                          label: ext.enabled ? t('apps.enabled') : t('apps.disabled'),
+                          tone: ext.enabled ? 'success' : 'default',
+                        }}
+                        description={ext.description}
+                        descriptionFallback={tx('appsView.no_description_provided')}
+                        meta={{
+                          category: {
+                            label:
+                              catalog?.category_name ||
+                              (ext.category
+                                ? humanizeCategory(ext.category)
+                                : tx('appsView.extension')),
+                            icon: catalog?.category_icon,
+                          },
+                          installs: catalog ? formatInstalls(catalog.install_count) : undefined,
+                          installsTitle: t('apps.installs_count'),
+                          rating: catalog?.avg_rating,
+                          tools: toolCount,
+                          toolsTitle: ext.tools?.map((tool) => tool.name).join(', '),
+                        }}
+                        secondary={
+                          ext.enabled ? (
+                            <AppCardButton
+                              label={t('apps.disable')}
+                              icon={<Power className="h-3 w-3" />}
+                              onClick={() => void handleToggleEnabled(ext)}
+                              busy={isBusy}
+                            />
+                          ) : undefined
+                        }
+                        primary={
+                          ext.enabled ? (
+                            <AppCardButton
+                              variant="primary"
+                              label={t('apps.open')}
+                              icon={<Play className="h-3 w-3" />}
+                              onClick={() => void handleOpenExtension(ext)}
+                            />
+                          ) : (
+                            <AppCardButton
+                              variant="primary"
+                              label={t('apps.enable')}
+                              icon={<CheckCircle2 className="h-3 w-3" />}
+                              onClick={() => void handleToggleEnabled(ext)}
+                              busy={isBusy}
+                            />
+                          )
+                        }
+                      />
+                    );
+                  })}
+                </CatalogGrid>
+              )}
+            </CatalogPage>
+          )}
 
-                      <div className="flex items-center justify-between gap-2 border-t border-hair pt-3">
-                        <span className="text-[10px] text-muted uppercase font-mono">
-                          {ext.category || 'extension'}
-                        </span>
-
-                        <div className="flex items-center gap-2">
-                          {ext.enabled && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenExtension(ext)}
-                              className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2.5 py-1 text-xs font-medium text-body hover:border-[var(--imp-color-primary)] transition-colors"
-                            >
-                              <Play className="h-3 w-3 text-primary" />
-                              <span>{t('apps.open')}</span>
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => handleToggleEnabled(ext)}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
-                              ext.enabled
-                                ? 'border-hair bg-app text-muted hover:text-body'
-                                : 'border-[var(--imp-color-primary)]/40 bg-[var(--imp-color-primary)]/12 text-primary'
-                            }`}
-                          >
-                            {!ext.enabled && <CheckCircle2 className="h-3 w-3" />}
-                            <span>{ext.enabled ? t('apps.disable') : t('apps.enable')}</span>
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {subTab === 'marketplace' && (
-          <MarketplaceTab
-            apps={apps}
-            setApps={setApps}
-            userId={userId}
-            onOpenApp={onOpenApp ? (app) => onOpenApp(app.app_id) : undefined}
-            onInstalledChange={loadInstalled}
-            onTotalChange={setMarketplaceTotal}
-          />
-        )}
+          {subTab === 'marketplace' && (
+            <MarketplaceTab
+              apps={apps}
+              setApps={setApps}
+              userId={userId}
+              onOpenApp={onOpenApp ? (app) => onOpenApp(app.app_id) : undefined}
+              onInstalledChange={loadInstalled}
+              onTotalChange={setMarketplaceTotal}
+            />
+          )}
+        </div>
       </div>
     </div>
   );

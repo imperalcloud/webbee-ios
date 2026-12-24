@@ -552,7 +552,7 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
     expect(parsed.attachments[0]).toEqual({ file_id: 'file_0', name: 'f_0.txt' });
   });
 
-  it('retries transcribeAudio once after HTTP 401 when Tauri refresh_stored_credentials returns a fresh token', async () => {
+  it('routes transcribeAudio through Tauri gateway_http_request multipart proxy so Rust owns auth & 401 refresh', async () => {
     const win = globalThis as unknown as {
       window?: {
         __TAURI_INTERNALS__?: {
@@ -561,47 +561,40 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
       };
     };
     const prevWindow = win.window;
-    const invokeMock = vi.fn().mockResolvedValue({ access_token: 'fresh_jwt_after_401' });
+    const invokeMock = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'hello via rust proxy' }),
+      is_base64: false,
+    });
     win.window = {
       ...(prevWindow || {}),
       __TAURI_INTERNALS__: { invoke: invokeMock },
     };
 
-    const seenAuthHeaders: string[] = [];
-    globalThis.fetch = vi.fn().mockImplementation(async (_url, opts) => {
-      const headers = (opts?.headers || {}) as Record<string, string>;
-      seenAuthHeaders.push(headers['Authorization'] || '');
-      if (seenAuthHeaders.length === 1) {
-        return {
-          ok: false,
-          status: 401,
-          text: async () => 'token expired',
-        } as unknown as Response;
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ text: 'hello after refresh' }),
-      } as unknown as Response;
-    });
+    const rawFetchMock = vi.fn();
+    globalThis.fetch = rawFetchMock as unknown as typeof fetch;
 
     try {
-      api.setToken('stale_jwt_before_401');
+      api.setToken(null);
       const res = await api.transcribeAudio(new Blob(['audio'], { type: 'audio/webm' }), 'voice.webm');
-      expect(res.text).toBe('hello after refresh');
+      expect(res.text).toBe('hello via rust proxy');
+      expect(rawFetchMock).not.toHaveBeenCalled();
       expect(invokeMock).toHaveBeenCalledWith(
-        'refresh_stored_credentials',
-        {
-          gateway_url: DEFAULT_GATEWAY_URL,
-          force: true,
-        },
+        'gateway_http_request',
+        expect.objectContaining({
+          req: expect.objectContaining({
+            url: `${DEFAULT_GATEWAY_URL}/v1/voice/stt`,
+            method: 'POST',
+            body_base64: expect.any(String),
+          }),
+        }),
         undefined
       );
-      expect(seenAuthHeaders).toEqual([
-        'Bearer stale_jwt_before_401',
-        'Bearer fresh_jwt_after_401',
-      ]);
-      expect(api.getToken()).toBe('fresh_jwt_after_401');
+      const callReq = (invokeMock.mock.calls[0]?.[1] as { req?: { headers?: Record<string, string> } })?.req;
+      expect(callReq?.headers?.Authorization).toBeUndefined();
+      expect(callReq?.headers?.['Content-Type']).toMatch(/^multipart\/form-data; boundary=/);
     } finally {
       win.window = prevWindow;
     }

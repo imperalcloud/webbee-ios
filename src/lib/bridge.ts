@@ -13,6 +13,13 @@ import type {
   WorkspaceProject,
 } from '../types';
 
+import {
+  DEFAULT_GATEWAY_URL,
+  DEFAULT_PANEL_URL,
+  IMPERAL_APP_VERSION,
+  isImperalGatewayUrl,
+} from './imperalConfig';
+
 export interface TauriInvokeBridge {
   invoke<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
   isTauri(): boolean;
@@ -25,8 +32,8 @@ export function isTauriEnvironment(): boolean {
 export const isTauriRuntime = isTauriEnvironment;
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
-  gateway_url: 'https://auth.imperal.io',
-  panel_url: 'https://panel.imperal.io',
+  gateway_url: DEFAULT_GATEWAY_URL,
+  panel_url: DEFAULT_PANEL_URL,
   theme: 'system',
   language: 'en',
   default_agent_mode: 'default',
@@ -208,11 +215,11 @@ export async function invokeCommand<T = unknown>(
     // ─── Desktop Window & Settings ─────────────────────────────────────
     case 'get_desktop_info':
       return {
-        app_name: 'Webbee Desktop',
-        version: '0.1.0',
+        app_name: 'Webbee Mobile',
+        version: IMPERAL_APP_VERSION,
         platform: 'web',
         panel_url: fallbackState.settings.panel_url,
-        mode: 'native-desktop',
+        mode: 'native-mobile',
       } as unknown as T;
 
     case 'open_desktop_tools':
@@ -227,7 +234,7 @@ export async function invokeCommand<T = unknown>(
     case 'check_for_updates_now':
       return {
         status: 'idle',
-        current_version: '0.2.2',
+        current_version: IMPERAL_APP_VERSION,
         available_version: null,
         notes: null,
         downloaded_bytes: 0,
@@ -546,20 +553,6 @@ interface GatewayHttpProxyResponse {
   is_base64: boolean;
 }
 
-function isImperalGatewayUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    const isImperal = host === 'imperal.io' || host.endsWith('.imperal.io');
-    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-    if (parsed.protocol === 'https:') return isImperal || isLoopback;
-    if (parsed.protocol === 'http:') return isLoopback;
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 function headersToRecord(headers?: HeadersInit): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;
@@ -645,6 +638,40 @@ export async function serializeFormDataToMultipart(
  * Supports JSON/text bodies AND multipart FormData uploads via Rust `gateway_http_request`.
  * Falls back to native fetch() in browsers, Vitest, and SSE streams.
  */
+/**
+ * Single canonical owner of browser-fallback `Authorization: Bearer ...` headers in TypeScript.
+ *
+ * Inside the Tauri v2 runtime (`isTauriEnvironment() === true`), Rust (`gateway.rs` + `keychain.rs`)
+ * is the sole owner of JWTs, 401 single-flight refresh, and `X-Imperal-Proof` PoP signing — the
+ * WebView NEVER attaches a raw Bearer header.
+ *
+ * Only in pure browser / Vitest fallback mode does this helper attach the Bearer header.
+ */
+export function applyBrowserAuthHeader(
+  headers: Record<string, string> | Headers,
+  token: string | null | undefined,
+  opts?: { overwrite?: boolean }
+): void {
+  if (isTauriEnvironment()) return;
+  const trimmed = (token ?? '').trim();
+  if (!trimmed) return;
+  const value = `Bearer ${trimmed}`;
+  if (headers instanceof Headers) {
+    if (opts?.overwrite || !headers.has('Authorization')) {
+      headers.set('Authorization', value);
+    }
+    return;
+  }
+  const existingKey = Object.keys(headers).find((k) => k.toLowerCase() === 'authorization');
+  if (existingKey) {
+    if (!opts?.overwrite) return;
+    if (existingKey !== 'Authorization') {
+      delete headers[existingKey];
+    }
+  }
+  headers['Authorization'] = value;
+}
+
 export async function gatewayFetch(
   input: RequestInfo | URL,
   init?: RequestInit & { responseBase64?: boolean }
@@ -698,7 +725,11 @@ export async function gatewayFetch(
       }
       return new Response(res.body ?? '', { status: res.status, headers: respHeaders });
     } catch (err) {
-      console.warn('[gatewayFetch] Rust proxy failed, falling back to native fetch:', err);
+      // In zero-trust Tauri runtime (especially iOS WKWebView on tauri://localhost),
+      // falling back to native fetch() strips Rust auth/PoP and collapses real gateway
+      // errors into an opaque CORS "Load failed". Surface the real proxy error instead.
+      console.warn('[gatewayFetch] Rust proxy failed:', err);
+      throw err instanceof Error ? err : new Error(String(err || 'Gateway request failed'));
     }
   }
 

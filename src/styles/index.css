@@ -8,6 +8,11 @@
 
 @layer base {
   :root {
+    --imp-density-factor: 1;
+    --imp-radius-scale: 1;
+    --imp-font-heading: var(--imp-font-sans);
+    --imp-surface-hue: 285.8;
+    --imp-surface-tint: 0;
     color-scheme: dark;
   }
 

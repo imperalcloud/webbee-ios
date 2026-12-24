@@ -3,7 +3,11 @@
 
 mod auth;
 mod chat_files;
+mod config;
+mod device_key;
+mod gateway;
 mod http_proxy;
+mod hub_events;
 mod keychain;
 mod mobile_bridge;
 mod rooms;
@@ -23,12 +27,18 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             http_proxy::gateway_http_request,
+            hub_events::hub_events_start,
+            hub_events::hub_events_stop,
+            hub_events::hub_events_wake,
+            hub_events::register_push_device_token,
+            hub_events::unregister_push_device_token,
             mobile_bridge::open_external_url,
             mobile_bridge::get_desktop_info,
             mobile_bridge::open_cloud_panel,
             mobile_bridge::update_live_activity,
             mobile_bridge::end_live_activity,
             mobile_bridge::send_os_notification,
+            mobile_bridge::consume_pending_notification_click,
             mobile_bridge::play_notification_sound,
             mobile_bridge::share_content,
             mobile_bridge::ios_voice_audio_start_session,
@@ -38,9 +48,17 @@ pub fn run() {
             mobile_bridge::ios_voice_audio_end_session,
             mobile_bridge::ios_get_device_key_info,
             mobile_bridge::ios_sign_device_assertion,
+            device_key::get_pq_device_bundle,
+            device_key::sign_pq_device_assertion,
             auth::check_auth_status,
+            auth::auth_login_password,
+            auth::auth_start_device_flow,
+            auth::auth_poll_device_token,
+            auth::auth_logout,
+            auth::auth_get_discovery,
+            auth::auth_approve_watch_device_code,
+            keychain::get_session_info,
             keychain::get_credentials,
-            keychain::save_credentials,
             keychain::clear_credentials,
             keychain::refresh_stored_credentials,
             settings_store::get_desktop_settings,
@@ -94,6 +112,8 @@ pub fn run() {
             rooms::act_orchestra_room,
         ])
         .setup(|app| {
+            keychain::set_app_handle(app.handle().clone());
+            mobile_bridge::set_app_handle(app.handle().clone());
             if let Ok(data_dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&data_dir);
                 keychain::set_app_data_dir(data_dir.clone());

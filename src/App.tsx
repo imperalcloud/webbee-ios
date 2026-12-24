@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
 import { AppIcon, ImperalLogo } from '@imperal/ui-kit/shell';
@@ -8,10 +8,16 @@ import { SettingsTab } from './features/settings/SettingsTab';
 import { ConversationsView } from './features/conversations/ConversationsView';
 import { AppsView } from './features/apps/AppsView';
 import { ExtAppView } from './features/apps/ExtAppView';
-import { MobileUltraShell } from './features/mobile/MobileUltraShell';
+import { MobileUltraShell, type MobileSheetKind } from './features/mobile/MobileUltraShell';
+import { useVerificationCenter } from './features/verification/useVerificationCenter';
 import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
 import { ByollmTab } from './features/byollm/ByollmTab';
-import { api, DEFAULT_PANEL_URL } from './lib/api';
+import { api } from './lib/api';
+import type { NotificationClickTarget } from './lib/notifications';
+import {
+  AUTH_TERMINAL_EVENT,
+  DEFAULT_PANEL_URL,
+} from './lib/imperalConfig';
 import { resolveBootAuthSession } from './lib/authBootstrap';
 import {
   DEFAULT_DESKTOP_SETTINGS,
@@ -22,7 +28,6 @@ import {
 } from './lib/bridge';
 import { I18nProvider, resolveLocale } from './lib/ui-helpers';
 import type {
-  ByollmConfig,
   ChatSendResponse,
   CloudByollmConfig,
   DesktopSettings,
@@ -45,18 +50,32 @@ function isLoopbackPreviewAllowed(): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
 }
 
+const PREVIEW_SHEETS: ReadonlySet<string> = new Set([
+  'security',
+  'twostep',
+  'menu',
+  'byollm',
+  'apps',
+  'settings',
+]);
+
 function getInitialQueryParams(): {
   preview: string;
   themeOverride: 'dark' | 'light' | null;
+  sheetOverride: MobileSheetKind;
 } {
   if (typeof window === 'undefined') {
-    return { preview: '', themeOverride: null };
+    return { preview: '', themeOverride: null, sheetOverride: null };
   }
   const params = new URLSearchParams(window.location.search);
   const rawPreview = isLoopbackPreviewAllowed() ? (params.get('preview') || '').trim().toLowerCase() : '';
   const rawTheme = rawPreview ? (params.get('theme') || '').trim().toLowerCase() : '';
   const themeOverride = rawTheme === 'dark' || rawTheme === 'light' ? rawTheme : null;
-  return { preview: rawPreview, themeOverride };
+  const rawSheet = rawPreview ? (params.get('sheet') || '').trim().toLowerCase() : '';
+  const sheetOverride: MobileSheetKind = PREVIEW_SHEETS.has(rawSheet)
+    ? (rawSheet as MobileSheetKind)
+    : null;
+  return { preview: rawPreview, themeOverride, sheetOverride };
 }
 
 function MarketplaceAppIcon({ appId, displayName, className }: AppIconRenderProps) {
@@ -104,17 +123,26 @@ export function App() {
   const [mobileThreadsSignal, setMobileThreadsSignal] = useState(0);
   const [mobileShareSignal, setMobileShareSignal] = useState(0);
   const [mobileThreadTitle, setMobileThreadTitle] = useState<string | null>(null);
+  const [openSecuritySignal, setOpenSecuritySignal] = useState(0);
+  const [openConversationTarget, setOpenConversationTarget] = useState<{
+    conversationId: string;
+    seq: number;
+  } | null>(null);
+  const [focusAgentId, setFocusAgentId] = useState<string | null>(null);
   const [apps, setApps] = useState<ExtensionApp[]>([]);
-  const [byollm, setByollm] = useState<ByollmConfig>({
-    provider: 'imperal_cloud',
-    base_url: 'https://auth.imperal.io',
-    model: 'imperal-auto',
-    enabled: false,
-    mode: 'imperal',
-    is_local: false,
-    status: 'ready',
-  });
   const [cloudByollm, setCloudByollm] = useState<CloudByollmConfig | null>(null);
+  const lastForegroundWakeAtRef = useRef(0);
+
+  // Single canonical Verification & Live Agents owner shared across MobileUltraShell & left sidebar
+  const vc = useVerificationCenter({
+    signedIn: Boolean(user),
+    userId: user?.user_id ?? null,
+    token: api.getToken(),
+    gatewayUrl: settings.gateway_url,
+    previewMode: isPreviewAuthenticated,
+    enabled: Boolean(user),
+    pollIntervalMs: 15_000,
+  });
 
   const [systemPrefersLight, setSystemPrefersLight] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
@@ -190,6 +218,96 @@ export function App() {
       cancelled = true;
     };
   }, [isPreviewAuthenticated, isPreviewLogin]);
+
+  // Listen for Rust terminal auth revocation / invalid_grant events (imperal-auth-v2)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void listenEvent<{ reason?: string }>(AUTH_TERMINAL_EVENT, () => {
+      if (disposed) return;
+      api.setToken(null);
+      setActiveSessionId(null);
+      setActiveExtAppId(null);
+      setApps([]);
+      setCloudByollm(null);
+      setNewChatSignal(0);
+      setUser(null);
+      setAuthChecking(false);
+    }).then((off) => {
+      if (disposed) {
+        off();
+      } else {
+        unlisten = off;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Start live account hub SSE stream (/v1/events/stream) once authenticated in Tauri
+  useEffect(() => {
+    if (!user || isPreviewAuthenticated || !isTauriEnvironment()) return;
+    void invokeCommand('hub_events_start', {
+      gateway_url: settings.gateway_url || undefined,
+    }).catch(() => {});
+    return () => {
+      void invokeCommand('hub_events_stop').catch(() => {});
+    };
+  }, [user, isPreviewAuthenticated, settings.gateway_url]);
+
+  // Instant foreground resume bridge: Rust hub_events_foreground + visibilitychange -> webbee-foreground-resume
+  useEffect(() => {
+    if (!user || isPreviewAuthenticated) return;
+    let disposed = false;
+    let unlistenFg: (() => void) | null = null;
+    const triggerForegroundResume = (callRustWake: boolean) => {
+      const now = Date.now();
+      if (now - lastForegroundWakeAtRef.current < 1500) return;
+      lastForegroundWakeAtRef.current = now;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('webbee-foreground-resume'));
+      }
+      if (callRustWake && isTauriEnvironment()) {
+        void invokeCommand('hub_events_wake').catch(() => {});
+      }
+    };
+    if (isTauriEnvironment()) {
+      void listenEvent<unknown>('hub_events_foreground', () => {
+        if (!disposed) triggerForegroundResume(false);
+      }).then((off) => {
+        if (disposed) off();
+        else unlistenFg = off;
+      });
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerForegroundResume(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      disposed = true;
+      unlistenFg?.();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [user, isPreviewAuthenticated]);
+
+  const handleOpenNotificationTarget = useCallback((target: NotificationClickTarget) => {
+    if (target.conversation_id) {
+      setOpenConversationTarget((prev) => ({
+        conversationId: target.conversation_id!,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+      return;
+    }
+    const targetAgentId = target.agent_id || target.session_id;
+    if (targetAgentId) {
+      setFocusAgentId(targetAgentId);
+      setMobileThreadsSignal((s) => s + 1);
+    }
+  }, []);
 
   // Load cloud BYOLLM & Marketplace apps once authenticated
   useEffect(() => {
@@ -526,7 +644,15 @@ export function App() {
         appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
       >
         <MobileUltraShell
+          signedIn={Boolean(user)}
+          userId={user.user_id}
           token={api.getToken()}
+          authenticated={Boolean(user)}
+          initialSheet={initialQuery.sheetOverride}
+          previewMode={isPreviewAuthenticated}
+          verificationCenter={vc}
+          openSecuritySignal={openSecuritySignal}
+          onOpenNotificationTarget={handleOpenNotificationTarget}
           gatewayUrl={settings.gateway_url}
           panelUrl={DEFAULT_PANEL_URL}
           locale={resolvedLocale}
@@ -557,12 +683,7 @@ export function App() {
             }
           }}
           renderByollm={() => (
-            <ByollmTab
-              byollm={byollm}
-              setByollm={setByollm}
-              cloudOnly
-              onCloudConfigChange={setCloudByollm}
-            />
+            <ByollmTab onCloudConfigChange={setCloudByollm} />
           )}
           renderApps={() =>
             activeExtAppId ? (
@@ -589,8 +710,6 @@ export function App() {
               user={user}
               settings={settings}
               resolvedTheme={resolvedTheme}
-              byollm={byollm}
-              setByollm={setByollm}
               mobileCompact
               onSaveSettings={handleSaveSettings}
               onResetSettings={handleResetSettings}
@@ -612,6 +731,15 @@ export function App() {
             openThreadsSignal={mobileThreadsSignal}
             shareChatSignal={mobileShareSignal}
             onActiveTitleChange={setMobileThreadTitle}
+            liveAgents={vc.agents}
+            liveAgentsRefreshing={vc.refreshing}
+            pokingAgentId={vc.pokingAgentId}
+            onRefreshLiveAgents={() => void vc.refresh()}
+            onPokeAgent={vc.pokeAgent}
+            onOpenSecurityCenter={() => setOpenSecuritySignal((s) => s + 1)}
+            openConversationTarget={openConversationTarget}
+            focusAgentId={focusAgentId}
+            onClearFocusAgent={() => setFocusAgentId(null)}
           />
         </MobileUltraShell>
       </ImperalUIProvider>

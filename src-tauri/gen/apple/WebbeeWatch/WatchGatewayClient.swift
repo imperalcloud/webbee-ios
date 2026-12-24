@@ -58,6 +58,20 @@ struct WatchUserProfile: Equatable {
     let nickname: String?
 }
 
+struct WatchRefreshPolicy: Equatable {
+    let retryableCodes: [String]
+    let terminalCodes: [String]
+    let maxAttempts: Int
+    let backoffScheduleMs: [UInt64]
+
+    static let fallback = WatchRefreshPolicy(
+        retryableCodes: ["refresh_in_progress", "claim_race_lost"],
+        terminalCodes: [],
+        maxAttempts: 4,
+        backoffScheduleMs: [180, 420, 850]
+    )
+}
+
 enum WatchGatewayError: LocalizedError {
     case missingToken
     case invalidUrl
@@ -81,11 +95,12 @@ enum WatchGatewayError: LocalizedError {
     }
 }
 
-/// Direct HTTPS client from Apple Watch to `auth.imperal.io` with canonical `ios-watch` surface.
+/// Direct HTTPS client from Apple Watch to Imperal Gateway with canonical `watch` surface.
 /// Supports standalone RFC 8628 device-code sign-in, `/v1/auth/me`, `/v1/voice/voices`,
 /// `/v1/voice/stt`, SSE streaming `/v1/chat/send` + `/v1/chat/turn/{id}/stream`, and `/v1/voice/speak/live`.
+/// Every authenticated request carries `X-Imperal-Proof` (`imperal-pop-v1`) signed by `WatchDeviceKey`.
 final class WatchGatewayClient {
-    static let canonicalSurface = "ios-watch"
+    static let canonicalSurface = WatchConfig.canonicalSurface
 
     private let session: URLSession
 
@@ -98,41 +113,21 @@ final class WatchGatewayClient {
     }
 
     private func normalizedBase(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmed.isEmpty ? "https://auth.imperal.io" : trimmed
-        return base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        WatchConfig.normalizedGatewayBase(raw)
     }
-
-    static let deviceIdDefaultsKey = "webbee_watch_device_id_v1"
 
     static func currentDeviceIdentity() -> WatchDeviceIdentity {
         let dev = WKInterfaceDevice.current()
-        let osVersion = dev.systemVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawName = dev.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let deviceName = rawName.isEmpty ? "Apple Watch" : rawName
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.2"
-        let cleanAppVersion = appVersion.isEmpty ? "0.2.2" : appVersion
-
-        let storedId = (UserDefaults.standard.string(forKey: deviceIdDefaultsKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let deviceId: String
-        if !storedId.isEmpty {
-            deviceId = storedId
-        } else {
-            let vendorId = dev.identifierForVendor?.uuidString ?? UUID().uuidString
-            let generated = "dev_watch_\(vendorId.lowercased())"
-            UserDefaults.standard.set(generated, forKey: deviceIdDefaultsKey)
-            deviceId = generated
-        }
 
         return WatchDeviceIdentity(
             deviceType: "watch",
             osName: "watchOS",
-            osVersion: osVersion.isEmpty ? "10.0" : osVersion,
+            osVersion: WatchConfig.osVersion,
             deviceName: deviceName,
-            appVersion: cleanAppVersion,
-            deviceId: deviceId
+            appVersion: WatchConfig.appVersion,
+            deviceId: WatchDeviceKey.shared.deviceId()
         )
     }
 
@@ -140,13 +135,27 @@ final class WatchGatewayClient {
         let id = currentDeviceIdentity()
         request.setValue(canonicalSurface, forHTTPHeaderField: "X-Imperal-Surface")
         request.setValue(canonicalSurface, forHTTPHeaderField: "X-Client-Surface")
+        request.setValue(WatchConfig.authProtocolVersion, forHTTPHeaderField: "X-Imperal-Auth-Protocol")
         request.setValue(id.deviceType, forHTTPHeaderField: "X-Imperal-Device-Type")
         request.setValue(id.osName, forHTTPHeaderField: "X-Imperal-OS-Name")
         request.setValue(id.osVersion, forHTTPHeaderField: "X-Imperal-OS-Version")
         request.setValue(id.deviceName, forHTTPHeaderField: "X-Imperal-Device-Name")
         request.setValue(id.appVersion, forHTTPHeaderField: "X-Imperal-App-Version")
         request.setValue(id.deviceId, forHTTPHeaderField: "X-Imperal-Device-Id")
-        request.setValue("WebbeeWatch/\(id.appVersion) (watchOS \(id.osVersion))", forHTTPHeaderField: "User-Agent")
+        request.setValue(WatchConfig.userAgent, forHTTPHeaderField: "User-Agent")
+    }
+
+    /// Single canonical owner of Bearer + device identity + `X-Imperal-Proof` headers on Apple Watch.
+    /// Call AFTER setting `request.httpBody` so the PoP body digest covers the final payload.
+    static func authorizeRequest(_ request: inout URLRequest, token: String, attachPop: Bool = true) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            request.setValue("Bearer \(trimmed)", forHTTPHeaderField: "Authorization")
+        }
+        applyDeviceIdentityHeaders(&request)
+        if attachPop {
+            WatchDeviceKey.shared.attachPopHeader(to: &request)
+        }
     }
 
     private func applySurfaceHeaders(_ request: inout URLRequest) {
@@ -155,7 +164,7 @@ final class WatchGatewayClient {
 
     // MARK: - Standalone RFC 8628 Device Flow (PKCE S256)
 
-    func startDeviceAuth(gatewayUrl: String) async throws -> WatchDeviceAuthChallenge {
+    func startDeviceAuth(gatewayUrl: String, account: String? = nil) async throws -> WatchDeviceAuthChallenge {
         let base = normalizedBase(gatewayUrl)
         guard let url = URL(string: "\(base)/v1/auth/cli/device/authorize") else {
             throw WatchGatewayError.invalidUrl
@@ -168,17 +177,25 @@ final class WatchGatewayClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        applySurfaceHeaders(&request)
         var bodyObj: [String: Any] = [
             "code_challenge": challenge,
             "code_challenge_method": "S256",
+            "client_kind": Self.canonicalSurface,
             "client_name": identity.deviceName,
             "surface": Self.canonicalSurface,
+            "auth_protocol": WatchConfig.authProtocolVersion,
         ]
+        if let rawAccount = account?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAccount.isEmpty {
+            bodyObj["account"] = String(rawAccount.prefix(254))
+        }
+        if let pk = WatchDeviceKey.shared.publicKeyB64Url() {
+            bodyObj["p256_pk_b64"] = pk
+        }
         for (k, v) in identity.bodyFields {
             bodyObj[k] = v
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
+        Self.authorizeRequest(&request, token: "")
 
         let (data, resp) = try await session.data(for: request)
         guard let http = resp as? HTTPURLResponse else {
@@ -194,7 +211,7 @@ final class WatchGatewayClient {
             throw WatchGatewayError.httpError(http.statusCode, "Invalid device code response")
         }
 
-        let verificationUri = ((json["verification_uri"] as? String) ?? "https://panel.imperal.io/device")
+        let verificationUri = ((json["verification_uri"] as? String) ?? "\(WatchConfig.defaultPanelUrl)/device")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let verificationUriComplete = (json["verification_uri_complete"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -227,16 +244,20 @@ final class WatchGatewayClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        applySurfaceHeaders(&request)
         var bodyObj: [String: Any] = [
             "device_code": deviceCode,
             "code_verifier": codeVerifier,
             "surface": Self.canonicalSurface,
+            "auth_protocol": WatchConfig.authProtocolVersion,
         ]
+        if let pk = WatchDeviceKey.shared.publicKeyB64Url() {
+            bodyObj["p256_pk_b64"] = pk
+        }
         for (k, v) in identity.bodyFields {
             bodyObj[k] = v
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
+        Self.authorizeRequest(&request, token: "")
 
         let (data, resp) = try await session.data(for: request)
         guard let http = resp as? HTTPURLResponse else {
@@ -314,12 +335,10 @@ final class WatchGatewayClient {
         let (data, http) = try await sendWithAuthRetry(
             initialToken: token,
             onRefreshToken: onRefreshToken
-        ) { authToken in
+        ) { _ in
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            self.applySurfaceHeaders(&req)
             return req
         }
         guard (200...299).contains(http.statusCode) else {
@@ -342,12 +361,10 @@ final class WatchGatewayClient {
             let (data, http) = try await sendWithAuthRetry(
                 initialToken: token,
                 onRefreshToken: onRefreshToken
-            ) { authToken in
+            ) { _ in
                 var req = URLRequest(url: url)
                 req.httpMethod = "GET"
-                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
-                self.applySurfaceHeaders(&req)
                 return req
             }
             guard (200...299).contains(http.statusCode) else { return [] }
@@ -417,13 +434,11 @@ final class WatchGatewayClient {
         let (data, http) = try await sendWithAuthRetry(
             initialToken: token,
             onRefreshToken: onRefreshToken
-        ) { authToken in
+        ) { _ in
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
-            request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-            self.applySurfaceHeaders(&request)
             request.httpBody = body
             return request
         }
@@ -447,7 +462,7 @@ final class WatchGatewayClient {
         token: String,
         gatewayUrl: String,
         onRefreshToken: (@Sendable () async -> String?)? = nil
-    ) async throws -> (ticket: String, wsUrl: String?) {
+    ) async throws -> (ticket: String, wsUrl: String?, wsPath: String?) {
         guard !token.isEmpty else { throw WatchGatewayError.missingToken }
         let base = normalizedBase(gatewayUrl)
         guard let url = URL(string: "\(base)/v1/voice/live/ticket") else {
@@ -456,12 +471,10 @@ final class WatchGatewayClient {
         let (data, http) = try await sendWithAuthRetry(
             initialToken: token,
             onRefreshToken: onRefreshToken
-        ) { authToken in
+        ) { _ in
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            self.applySurfaceHeaders(&req)
             return req
         }
         guard (200...299).contains(http.statusCode) else {
@@ -473,7 +486,9 @@ final class WatchGatewayClient {
             throw WatchGatewayError.emptyReply
         }
         let wsUrl = (json["ws_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (ticket, wsUrl)
+        let wsPath = ((json["ws_path"] as? String) ?? (json["path"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (ticket, wsUrl, wsPath)
     }
 
     /// Parallel read-only SSE observer for `/v1/chat/turn/{id}/stream` used alongside `WS /v1/voice/live`
@@ -537,10 +552,8 @@ final class WatchGatewayClient {
             activeToken = authToken
             var req = URLRequest(url: sendUrl)
             req.httpMethod = "POST"
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            self.applySurfaceHeaders(&req)
             req.httpBody = bodyData
             return req
         }
@@ -566,10 +579,8 @@ final class WatchGatewayClient {
                 activeToken = authToken
                 var req = URLRequest(url: sendUrl)
                 req.httpMethod = "POST"
-                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.setValue("application/json", forHTTPHeaderField: "Accept")
-                self.applySurfaceHeaders(&req)
                 req.httpBody = bodyData
                 return req
             }
@@ -660,9 +671,7 @@ final class WatchGatewayClient {
                 activeToken = authToken
                 var liveReq = URLRequest(url: liveUrl)
                 liveReq.httpMethod = "GET"
-                liveReq.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
                 liveReq.setValue("application/json", forHTTPHeaderField: "Accept")
-                self.applySurfaceHeaders(&liveReq)
                 return liveReq
             }
 
@@ -813,13 +822,11 @@ final class WatchGatewayClient {
             let (data, http) = try await sendWithAuthRetry(
                 initialToken: token,
                 onRefreshToken: onRefreshToken
-            ) { authToken in
+            ) { _ in
                 var req = URLRequest(url: url)
                 req.httpMethod = "POST"
-                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.setValue("audio/mpeg, audio/*, application/json", forHTTPHeaderField: "Accept")
-                self.applySurfaceHeaders(&req)
                 req.httpBody = candidate.body
                 return req
             }
@@ -873,10 +880,9 @@ final class WatchGatewayClient {
 
             var req = URLRequest(url: streamUrl)
             req.httpMethod = "GET"
-            req.setValue("Bearer \(currentToken)", forHTTPHeaderField: "Authorization")
             req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-            applySurfaceHeaders(&req)
+            Self.authorizeRequest(&req, token: currentToken)
 
             let (bytes, resp): (URLSession.AsyncBytes, URLResponse)
             do {
@@ -1171,9 +1177,8 @@ final class WatchGatewayClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        applySurfaceHeaders(&req)
+        Self.authorizeRequest(&req, token: token)
 
         guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse,
@@ -1217,7 +1222,8 @@ final class WatchGatewayClient {
         onRefreshToken: (@Sendable () async -> String?)?,
         buildRequest: (String) -> URLRequest
     ) async throws -> (Data, HTTPURLResponse) {
-        let req1 = buildRequest(initialToken)
+        var req1 = buildRequest(initialToken)
+        Self.authorizeRequest(&req1, token: initialToken)
         let (data1, resp1) = try await session.data(for: req1)
         guard let http1 = resp1 as? HTTPURLResponse else {
             throw WatchGatewayError.httpError(0, "No response")
@@ -1226,7 +1232,8 @@ final class WatchGatewayClient {
            let refreshed = await onRefreshToken?(),
            !refreshed.isEmpty,
            refreshed != initialToken {
-            let req2 = buildRequest(refreshed)
+            var req2 = buildRequest(refreshed)
+            Self.authorizeRequest(&req2, token: refreshed)
             let (data2, resp2) = try await session.data(for: req2)
             guard let http2 = resp2 as? HTTPURLResponse else {
                 throw WatchGatewayError.httpError(0, "No response")
@@ -1234,6 +1241,59 @@ final class WatchGatewayClient {
             return (data2, http2)
         }
         return (data1, http1)
+    }
+
+    private static var cachedRefreshPolicy: (base: String, fetchedAt: Date, policy: WatchRefreshPolicy)?
+
+    /// Fetches and caches dynamic refresh policy from `GET /v1/auth/.well-known/auth-config` (5-min TTL).
+    /// Falls back safely to `WatchRefreshPolicy.fallback` on network errors so refresh never blocks.
+    func fetchRefreshPolicy(gatewayUrl: String) async -> WatchRefreshPolicy {
+        let base = normalizedBase(gatewayUrl)
+        if let cached = Self.cachedRefreshPolicy,
+           cached.base == base,
+           Date().timeIntervalSince(cached.fetchedAt) < 300 {
+            return cached.policy
+        }
+        guard let url = URL(string: "\(base)/v1/auth/.well-known/auth-config") else {
+            return .fallback
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        Self.applyDeviceIdentityHeaders(&req)
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let refresh = json["refresh"] as? [String: Any] else {
+            return Self.cachedRefreshPolicy?.policy ?? .fallback
+        }
+
+        let retryable = (refresh["retryable_codes"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let terminal = (refresh["terminal_codes"] as? [String] ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let rawRetries = (refresh["max_conflict_retries"] as? Int)
+            ?? (refresh["max_conflict_retries"] as? Double).map(Int.init)
+            ?? 3
+        let clampedRetries = max(1, min(6, rawRetries))
+        let rawBackoff = (refresh["conflict_backoff_ms"] as? [NSNumber] ?? [])
+            .map { $0.uint64Value }
+            .filter { $0 >= 25 && $0 <= 10_000 }
+        let backoff = rawBackoff.isEmpty ? [UInt64(180), 420, 850] : Array(rawBackoff.prefix(6))
+
+        let policy = WatchRefreshPolicy(
+            retryableCodes: retryable,
+            terminalCodes: terminal,
+            maxAttempts: clampedRetries + 1,
+            backoffScheduleMs: backoff
+        )
+        Self.cachedRefreshPolicy = (base: base, fetchedAt: Date(), policy: policy)
+        return policy
     }
 
     private func extractErrorMessage(from data: Data) -> String {

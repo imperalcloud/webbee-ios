@@ -1,8 +1,9 @@
 /**
  * Full-duplex WebSocket Live Voice client for Imperal Gateway (`WS /v1/voice/live`).
  *
- * Protocol (verified against live gateway `app/voice/live_ws.py`):
- * - Auth: short-lived single-use ticket via `POST /v1/voice/live/ticket`, passed as `?ticket=...`.
+ * Protocol (verified against live gateway `app/voice/live_ws.py` & `imperal-auth-v2`):
+ * - Auth: short-lived single-use ticket via `POST /v1/voice/live/ticket`, passed in
+ *   `Sec-WebSocket-Protocol: imperal.voice.v1, imperal.ticket.<ticket>` (or first-frame `{type:"auth", ticket}` fallback; NEVER in query string).
  * - Client -> Server:
  *   - binary: raw PCM16 mono 16 kHz little-endian audio frames streamed continuously while speaking
  *   - JSON: `hello`, `utterance_end`, `text`, `barge_in`, `bye`
@@ -12,10 +13,17 @@
  */
 
 import { parseStage2BinaryAudioFrame } from './liveVoicePipeline';
+import {
+  CANONICAL_SURFACE_IOS,
+  DEFAULT_GATEWAY_URL,
+  VOICE_WS_SUBPROTOCOL_VERSION,
+  VOICE_WS_TICKET_SUBPROTOCOL_PREFIX,
+} from '../../lib/imperalConfig';
 
 export interface VoiceLiveTicketInfo {
   ticket: string;
   ws_url?: string;
+  path?: string;
   expires_in?: number;
   gateway_url?: string;
 }
@@ -56,13 +64,41 @@ export interface LiveVoiceWsTurnDoneEvent {
   error?: string;
 }
 
+export interface LiveVoiceWsSttFinalMeta {
+  steered?: boolean;
+}
+
+export interface LiveVoiceWsProgressEvent {
+  turnSeq: number;
+  phase?: string;
+  step?: string;
+  text?: string;
+  tool?: string;
+  status?: string;
+}
+
+export interface LiveVoiceWsHeartbeatEvent {
+  turnSeq: number;
+  phase?: string;
+  elapsedMs?: number;
+  ts?: number;
+}
+
+export interface LiveVoiceWsSteerAckEvent {
+  turnSeq: number;
+  text: string;
+}
+
 export interface LiveVoiceWsCallbacks {
   onReady?: (evt: LiveVoiceWsReadyEvent) => void;
   onSttPartial?: (text: string, turnSeq: number) => void;
-  onSttFinal?: (text: string, turnSeq: number) => void;
+  onSttFinal?: (text: string, turnSeq: number, meta?: LiveVoiceWsSttFinalMeta) => void;
   onTurnStart?: (evt: LiveVoiceWsTurnStartEvent) => void;
   onPhase?: (phase: string, turnSeq: number) => void;
   onSay?: (text: string, turnSeq: number) => void;
+  onProgress?: (evt: LiveVoiceWsProgressEvent) => void;
+  onHeartbeat?: (evt: LiveVoiceWsHeartbeatEvent) => void;
+  onSteerAck?: (evt: LiveVoiceWsSteerAckEvent) => void;
   onTextDelta?: (delta: string, turnSeq: number) => void;
   onTtsStart?: (evt: LiveVoiceWsTtsStartEvent) => void;
   onAudioFrame?: (evt: LiveVoiceWsAudioFrameEvent) => void;
@@ -76,20 +112,34 @@ export interface LiveVoiceWsConnectOptions {
   conversationId?: string | null;
   voice?: string;
   surface?: string;
+  /** Marathon execution mode ('marathon' keeps running turns alive across follow-up voice steers). */
+  mode?: 'marathon' | 'live' | 'standard';
+  /** Barge-in behavior during active marathon turn ('steer' injects follow-up without cancelling). */
+  bargeInMode?: 'steer' | 'cancel';
+  /** Optional coding-remote / marathon session id for steer & streamdown binding. */
+  sessionId?: string | null;
+  /**
+   * Ticket transport:
+   * - `'subprotocol'` (default, canonical): `Sec-WebSocket-Protocol: imperal.voice.v1, imperal.ticket.<ticket>`
+   * - `'first_frame'`: `Sec-WebSocket-Protocol: imperal.voice.v1` + first JSON frame `{"type":"auth","ticket":"..."}`
+   * Tickets are NEVER placed in the WebSocket URL query string.
+   */
+  authMode?: 'subprotocol' | 'first_frame';
   connectTimeoutMs?: number;
   callbacks?: LiveVoiceWsCallbacks;
 }
 
 /**
- * Resolves the exact WebSocket URL (`wss://` or `ws://`) for `/v1/voice/live?ticket=...`.
+ * Resolves the canonical WebSocket URL (`wss://` or `ws://`) for `/v1/voice/live`.
+ * Never places single-use auth tickets in the URL query string.
  */
 export function buildLiveVoiceWsUrl(
   gatewayUrl: string | undefined,
-  ticket: string,
-  wsUrlFromTicket?: string
+  wsUrlFromTicket?: string,
+  wsPath?: string,
+  sessionId?: string | null
 ): string {
-  const cleanTicket = ticket.trim();
-  const baseRaw = (wsUrlFromTicket || gatewayUrl || 'https://auth.imperal.io')
+  const baseRaw = (wsUrlFromTicket || gatewayUrl || DEFAULT_GATEWAY_URL)
     .trim()
     .replace(/\/+$/, '');
 
@@ -102,14 +152,37 @@ export function buildLiveVoiceWsUrl(
     wsBase = `wss://${wsBase}`;
   }
 
+  const normalizedPath = (wsPath || '/v1/voice/live').startsWith('/')
+    ? wsPath || '/v1/voice/live'
+    : `/${wsPath}`;
   const url = wsBase.includes('/v1/voice/live')
     ? new URL(wsBase)
-    : new URL(`${wsBase}/v1/voice/live`);
+    : new URL(`${wsBase}${normalizedPath}`);
 
-  if (cleanTicket) {
-    url.searchParams.set('ticket', cleanTicket);
+  // Strip any legacy query ticket so tokens never leak into proxy/gateway access logs.
+  url.searchParams.delete('ticket');
+  const cleanSid = (sessionId || '').trim();
+  if (cleanSid) {
+    url.searchParams.set('session_id', cleanSid);
   }
   return url.toString();
+}
+
+/**
+ * Builds canonical Sec-WebSocket-Protocol array for `/v1/voice/live`.
+ */
+export function buildLiveVoiceWsProtocols(
+  ticket: string,
+  authMode: 'subprotocol' | 'first_frame' = 'subprotocol'
+): string[] {
+  const cleanTicket = ticket.trim();
+  if (authMode === 'first_frame' || !cleanTicket) {
+    return [VOICE_WS_SUBPROTOCOL_VERSION];
+  }
+  return [
+    VOICE_WS_SUBPROTOCOL_VERSION,
+    `${VOICE_WS_TICKET_SUBPROTOCOL_PREFIX}${cleanTicket}`,
+  ];
 }
 
 export class LiveVoiceWsClient {
@@ -122,6 +195,7 @@ export class LiveVoiceWsClient {
   private readyResolve: ((evt: LiveVoiceWsReadyEvent) => void) | null = null;
   private readyReject: ((err: Error) => void) | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
 
   get isConnected(): boolean {
     return this.ready && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
@@ -146,7 +220,14 @@ export class LiveVoiceWsClient {
       throw new Error('Gateway did not return a live voice ticket');
     }
 
-    const url = buildLiveVoiceWsUrl(ticketInfo.gateway_url, ticket, ticketInfo.ws_url);
+    const authMode = options.authMode ?? 'subprotocol';
+    const url = buildLiveVoiceWsUrl(
+      ticketInfo.gateway_url,
+      ticketInfo.ws_url,
+      ticketInfo.path,
+      options.sessionId
+    );
+    const protocols = buildLiveVoiceWsProtocols(ticket, authMode);
     const timeoutMs = options.connectTimeoutMs ?? 6_000;
 
     return await new Promise<LiveVoiceWsReadyEvent>((resolve, reject) => {
@@ -163,7 +244,7 @@ export class LiveVoiceWsClient {
 
       let ws: WebSocket;
       try {
-        ws = new WebSocket(url);
+        ws = new WebSocket(url, protocols);
       } catch (err) {
         this.clearConnectTimer();
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -177,16 +258,29 @@ export class LiveVoiceWsClient {
         if (this.closed || this.ws !== ws) return;
         const hello: Record<string, unknown> = {
           type: 'hello',
-          surface: options.surface || 'ios-phone',
+          surface: options.surface || CANONICAL_SURFACE_IOS,
           voice_mode: 'live',
         };
+        if (options.mode) {
+          hello.mode = options.mode;
+        }
+        if (options.bargeInMode) {
+          hello.barge_in_mode = options.bargeInMode;
+        }
         if (options.conversationId) {
           hello.conversation_id = options.conversationId;
         }
         if (options.voice) {
           hello.voice = options.voice;
         }
+        const cleanSid = (options.sessionId || '').trim();
+        if (cleanSid) {
+          hello.session_id = cleanSid;
+        }
         try {
+          if (authMode === 'first_frame') {
+            ws.send(JSON.stringify({ type: 'auth', ticket }));
+          }
           ws.send(JSON.stringify(hello));
         } catch (err) {
           this.failPendingReady(err instanceof Error ? err : new Error(String(err)));
@@ -222,15 +316,24 @@ export class LiveVoiceWsClient {
 
       ws.onclose = (ev) => {
         this.clearConnectTimer();
+        this.clearPingTimer();
         const wasReady = this.ready;
         this.ready = false;
         if (this.ws === ws) {
           this.ws = null;
         }
         if (!wasReady) {
-          this.failPendingReady(
-            new Error(`Live voice WebSocket closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`)
-          );
+          const reasonMsg =
+            ev.code === 4401
+              ? 'Live voice session unauthorized or revoked (4401)'
+              : ev.code === 4403
+                ? 'Live voice access forbidden (4403)'
+                : ev.code === 4429
+                  ? 'Too many active voice sessions (4429)'
+                  : ev.code === 4503
+                    ? 'Voice service temporarily busy (4503)'
+                    : `Live voice WebSocket closed (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`;
+          this.failPendingReady(new Error(reasonMsg));
         }
         if (!this.closed) {
           this.callbacks.onClose?.(ev.code, ev.reason || '');
@@ -259,6 +362,20 @@ export class LiveVoiceWsClient {
     return this.sendJson({ type: 'text', text: clean });
   }
 
+  /** Injects a non-cancelling follow-up/steer into an active marathon turn. */
+  sendSteer(text: string): boolean {
+    const clean = text.trim();
+    if (!clean) return false;
+    return this.sendJson({ type: 'steer', text: clean });
+  }
+
+  /** Binds the active WS voice session to a running coding-remote/marathon session_id. */
+  sendSessionHello(sessionId: string): boolean {
+    const clean = sessionId.trim();
+    if (!clean) return false;
+    return this.sendJson({ type: 'session_hello', session_id: clean });
+  }
+
   sendBargeIn(): boolean {
     return this.sendJson({ type: 'barge_in' });
   }
@@ -267,6 +384,7 @@ export class LiveVoiceWsClient {
     this.closed = true;
     this.ready = false;
     this.clearConnectTimer();
+    this.clearPingTimer();
     this.failPendingReady(new Error('Live voice WebSocket closed'));
     const ws = this.ws;
     this.ws = null;
@@ -307,6 +425,22 @@ export class LiveVoiceWsClient {
     }
   }
 
+  private startPingTimer(): void {
+    this.clearPingTimer();
+    this.pingTimer = setInterval(() => {
+      if (this.isConnected) {
+        this.sendJson({ type: 'ping' });
+      }
+    }, 25_000);
+  }
+
+  private clearPingTimer(): void {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+  }
+
   private failPendingReady(err: Error): void {
     const reject = this.readyReject;
     this.readyResolve = null;
@@ -328,6 +462,7 @@ export class LiveVoiceWsClient {
       case 'ready': {
         this.clearConnectTimer();
         this.ready = true;
+        this.startPingTimer();
         this.currentCodec = String(msg.tts_codec || 'pcm16');
         this.currentSampleRate = Number(msg.tts_sample_rate || 24_000) || 24_000;
         const readyEvt: LiveVoiceWsReadyEvent = {
@@ -351,7 +486,17 @@ export class LiveVoiceWsClient {
       }
       case 'stt_final': {
         const text = String(msg.text || '').trim();
-        this.callbacks.onSttFinal?.(text, turnSeq);
+        const steered = Boolean(msg.steered);
+        this.callbacks.onSttFinal?.(text, turnSeq, steered ? { steered: true } : undefined);
+        if (steered && text) {
+          this.callbacks.onSteerAck?.({ turnSeq, text });
+        }
+        break;
+      }
+      case 'steer_ack':
+      case 'steered': {
+        const text = String(msg.text || msg.message || '').trim();
+        this.callbacks.onSteerAck?.({ turnSeq, text });
         break;
       }
       case 'turn_start': {
@@ -368,6 +513,28 @@ export class LiveVoiceWsClient {
         if (phase) this.callbacks.onPhase?.(phase, turnSeq);
         break;
       }
+      case 'progress': {
+        const phase = msg.phase ? String(msg.phase) : undefined;
+        const step = msg.step ? String(msg.step) : undefined;
+        const text = String(msg.text || msg.message || msg.summary || '').trim() || undefined;
+        const tool = msg.tool ? String(msg.tool) : undefined;
+        const status = msg.status ? String(msg.status) : undefined;
+        if (phase) this.callbacks.onPhase?.(phase, turnSeq);
+        this.callbacks.onProgress?.({ turnSeq, phase, step, text, tool, status });
+        break;
+      }
+      case 'heartbeat': {
+        const phase = msg.phase ? String(msg.phase) : undefined;
+        const elapsedMs =
+          typeof msg.elapsed_ms === 'number' && Number.isFinite(msg.elapsed_ms)
+            ? msg.elapsed_ms
+            : undefined;
+        const ts = typeof msg.ts === 'number' && Number.isFinite(msg.ts) ? msg.ts : Date.now();
+        if (phase) this.callbacks.onPhase?.(phase, turnSeq);
+        this.callbacks.onHeartbeat?.({ turnSeq, phase, elapsedMs, ts });
+        break;
+      }
+      case 'guide':
       case 'say': {
         const text = String(msg.text || msg.delta || msg.content || msg.message || '').trim();
         if (text) this.callbacks.onSay?.(text, turnSeq);

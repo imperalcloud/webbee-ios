@@ -11,7 +11,8 @@ import {
 import { HiveAtmosphere } from '@imperal/ui-kit';
 import { ImperalLogo } from '@imperal/ui-kit/shell';
 import { Button, Input } from '@imperal/ui-kit/controls';
-import { api, DEFAULT_PANEL_URL, DeviceAuthResponse } from '../../lib/api';
+import { api, DeviceAuthResponse } from '../../lib/api';
+import { DEFAULT_PANEL_URL } from '../../lib/imperalConfig';
 import { openExternalUrl } from '../../lib/bridge';
 import { usePlatformCapabilities } from '../mobile/platform';
 import { UserAccount } from '../../types';
@@ -54,7 +55,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     setLoading(true);
     setError(null);
     try {
-      const auth = await api.startDeviceFlow();
+      const auth = await api.startDeviceFlow(email.trim() || undefined);
       if (cancelledRef.current) return;
       setDeviceFlow(auth);
 
@@ -68,7 +69,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
           if (res.tokens) {
             let userEmail = email;
             try {
-              api.setToken(res.tokens.access_token);
+              if (res.tokens.access_token) {
+                api.setToken(res.tokens.access_token);
+              }
               const me = await api.getMe();
               if (me && me.email) {
                 userEmail = me.email;
@@ -78,23 +81,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
                 me.id ||
                 (me as unknown as { imperal_id?: string }).imperal_id ||
                 '';
-              await api.saveCredentialsLocally(
-                res.tokens.access_token,
-                res.tokens.refresh_token,
-                res.tokens.expires_in,
-                userEmail,
-                userId
-              );
+              if (res.tokens.access_token) {
+                await api.saveCredentialsLocally(
+                  res.tokens.access_token,
+                  res.tokens.refresh_token,
+                  res.tokens.expires_in,
+                  userEmail,
+                  userId
+                );
+              }
               onSuccess(me);
             } catch (err) {
               console.warn('Profile fetch fallback:', err);
-              await api.saveCredentialsLocally(
-                res.tokens.access_token,
-                res.tokens.refresh_token,
-                res.tokens.expires_in,
-                userEmail || 'user@imperal.io',
-                ''
-              );
+              if (res.tokens.access_token) {
+                await api.saveCredentialsLocally(
+                  res.tokens.access_token,
+                  res.tokens.refresh_token,
+                  res.tokens.expires_in,
+                  userEmail || 'user@imperal.io',
+                  ''
+                );
+              }
               onSuccess({
                 signed_in: true,
                 email: userEmail || 'user@imperal.io',
@@ -149,20 +156,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
 
     try {
       const tokens = await api.loginPassword(email.trim(), password);
-      api.setToken(tokens.access_token);
+      if (tokens.access_token) {
+        api.setToken(tokens.access_token);
+      }
       const me = await api.getMe();
       const userId =
         me.user_id ||
         (me as unknown as { imperal_id?: string }).imperal_id ||
         me.id ||
         '';
-      await api.saveCredentialsLocally(
-        tokens.access_token,
-        tokens.refresh_token,
-        tokens.expires_in,
-        email.trim(),
-        userId
-      );
+      if (tokens.access_token) {
+        await api.saveCredentialsLocally(
+          tokens.access_token,
+          tokens.refresh_token,
+          tokens.expires_in,
+          email.trim(),
+          userId
+        );
+      }
       onSuccess(me);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Login failed');
@@ -178,10 +189,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
     setError(null);
     try {
       const creds = await api.getStoredCredentials();
-      if (!creds || !creds.token) {
-        throw new Error('No saved credentials found in ~/.imperal/credentials.json or OS Keychain');
+      if (!creds || (!creds.token && !creds.signed_in)) {
+        throw new Error('No saved credentials found in OS Keychain');
       }
-      api.setToken(creds.token);
+      if (creds.token) {
+        api.setToken(creds.token);
+      }
       const me = await api.getMe();
       onSuccess(me);
     } catch (err: unknown) {

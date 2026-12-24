@@ -11,7 +11,7 @@
 // (`receive_files`) when talking to a gateway build where `/v1/files` is not mounted yet (404/405/501).
 
 import { api, DEFAULT_GATEWAY_URL } from './api';
-import { gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
+import { applyBrowserAuthHeader, gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
 import type { ChatAttachmentRef, ChatFileUploadResult, FileRef } from '../types';
 
 export const MAX_UNIFIED_FILE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB on /v1/files
@@ -33,6 +33,33 @@ export interface UnifiedFileUploadOptions {
   token?: string | null;
   preferLegacy?: boolean;
   forceProbe?: boolean;
+  onProgress?: (percent: number) => void;
+}
+
+/**
+ * Creates a safe local preview URL for image attachments immediately upon selection.
+ */
+export function createAttachmentPreviewUrl(file: Blob | File | null | undefined): string | undefined {
+  if (!file || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return undefined;
+  }
+  const mime = (file.type || '').toLowerCase();
+  if (!mime.startsWith('image/')) return undefined;
+  try {
+    return URL.createObjectURL(file);
+  } catch {
+    return undefined;
+  }
+}
+
+export function revokeAttachmentPreviewUrl(url?: string | null): void {
+  if (!url || !url.startsWith('blob:')) return;
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore cleanup errors
+  }
 }
 
 export interface UnifiedFileUploadOutcome {
@@ -91,9 +118,7 @@ function resolveToken(override?: string | null): string | null {
 
 function authHeaders(token: string | null, extra: Record<string, string> = {}): Record<string, string> {
   const headers: Record<string, string> = { ...extra };
-  if (token && !headers['Authorization']) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
+  applyBrowserAuthHeader(headers, token);
   return headers;
 }
 
@@ -279,6 +304,7 @@ export async function uploadFile(
           : null);
 
       if (blob) {
+        options.onProgress?.(25);
         const form = new FormData();
         form.append('file', blob, name);
         form.append('filename', name);
@@ -291,6 +317,7 @@ export async function uploadFile(
           headers: authHeaders(token, { Accept: 'application/json' }),
           body: form,
         });
+        options.onProgress?.(85);
 
         if (isUnsupportedRouteStatus(resp.status)) {
           filesV1SupportByOrigin.set(baseUrl, 'unsupported');
@@ -363,6 +390,7 @@ export async function uploadFile(
   }
 
   let legacyRes: ChatFileUploadResult;
+  options.onProgress?.(40);
   if (isTauriEnvironment() && !options.baseUrl && options.token === undefined) {
     legacyRes = await invokeCommand<ChatFileUploadResult>('chat_upload_file', {
       name,
@@ -398,6 +426,7 @@ export async function uploadFile(
       size_bytes: fallbackSize,
     });
     if (fileRef) {
+      options.onProgress?.(100);
       return {
         ok: true,
         status: legacyRes.status || 200,
@@ -569,3 +598,43 @@ export async function deleteFile(
   }
   return { ok: true, status: resp.status, file_id: id };
 }
+
+/**
+ * Builds canonical extension-action parameters for passing a stored FileRef into an extension action.
+ */
+export function buildExtensionFileTransferParams(
+  file: FileRef,
+  extraParams: Record<string, unknown> = {},
+  signedUrl?: string | null
+): Record<string, unknown> {
+  const normalized = normalizeFileRef(file) || file;
+  const raw = normalized as FileRef & { url?: string | null; scope?: string };
+  const resolvedUrl = signedUrl || raw.url || undefined;
+  const name = normalized.filename || normalized.name || 'file';
+  const mime = normalized.mime_type || 'application/octet-stream';
+  const size = normalized.size_bytes ?? normalized.size ?? 0;
+  const params: Record<string, unknown> = {
+    ...extraParams,
+    file_id: normalized.file_id,
+    filename: name,
+    name,
+    mime_type: mime,
+    mime,
+    size,
+    file_ref: {
+      file_id: normalized.file_id,
+      name,
+      mime,
+      size,
+      sha256: normalized.sha256 ?? null,
+      scope: raw.scope ?? 'extension',
+      url: resolvedUrl ?? null,
+    },
+  };
+  if (resolvedUrl) {
+    params.file_url = resolvedUrl;
+    params.signed_url = resolvedUrl;
+  }
+  return params;
+}
+

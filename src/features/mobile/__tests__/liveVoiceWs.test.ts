@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { buildLiveVoiceWsUrl, LiveVoiceWsClient } from '../liveVoiceWs';
+import {
+  buildLiveVoiceWsProtocols,
+  buildLiveVoiceWsUrl,
+  LiveVoiceWsClient,
+} from '../liveVoiceWs';
 import { streamBrowserLiveVoiceTurn } from '../liveVoicePipeline';
 
 class MockWebSocket {
@@ -10,6 +14,7 @@ class MockWebSocket {
   static instances: MockWebSocket[] = [];
 
   readonly url: string;
+  readonly protocols: string | string[] | undefined;
   readyState = MockWebSocket.CONNECTING;
   binaryType: BinaryType = 'blob';
   sent: Array<string | ArrayBuffer> = [];
@@ -19,8 +24,9 @@ class MockWebSocket {
   onerror: ((ev: Event) => void) | null = null;
   onclose: ((ev: CloseEvent) => void) | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, protocols?: string | string[]) {
     this.url = url;
+    this.protocols = protocols;
     MockWebSocket.instances.push(this);
   }
 
@@ -44,6 +50,11 @@ class MockWebSocket {
   emitBinary(buf: ArrayBuffer): void {
     this.onmessage?.({ data: buf } as MessageEvent);
   }
+
+  emitClose(code: number, reason = ''): void {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code, reason } as CloseEvent);
+  }
 }
 
 describe('LiveVoiceWsClient & Guide SSE hooks', () => {
@@ -60,19 +71,26 @@ describe('LiveVoiceWsClient & Guide SSE hooks', () => {
     vi.restoreAllMocks();
   });
 
-  it('builds canonical wss:// /v1/voice/live URL with ticket query parameter', () => {
-    expect(buildLiveVoiceWsUrl('https://auth.imperal.io/', 'tk_abc123')).toBe(
-      'wss://auth.imperal.io/v1/voice/live?ticket=tk_abc123'
+  it('builds canonical wss:// /v1/voice/live URL without leaking ticket in query string', () => {
+    expect(buildLiveVoiceWsUrl('https://auth.imperal.io/')).toBe(
+      'wss://auth.imperal.io/v1/voice/live'
     );
-    expect(buildLiveVoiceWsUrl('http://127.0.0.1:8080', 'tk_local')).toBe(
-      'ws://127.0.0.1:8080/v1/voice/live?ticket=tk_local'
+    expect(buildLiveVoiceWsUrl('http://127.0.0.1:8080')).toBe(
+      'ws://127.0.0.1:8080/v1/voice/live'
     );
     expect(
-      buildLiveVoiceWsUrl('https://auth.imperal.io', 'tk_override', 'wss://edge.imperal.io/v1/voice/live')
-    ).toBe('wss://edge.imperal.io/v1/voice/live?ticket=tk_override');
+      buildLiveVoiceWsUrl('https://auth.imperal.io', 'wss://edge.imperal.io/v1/voice/live?ticket=leak')
+    ).toBe('wss://edge.imperal.io/v1/voice/live');
+    expect(buildLiveVoiceWsProtocols('tk_abc123', 'subprotocol')).toEqual([
+      'imperal.voice.v1',
+      'imperal.ticket.tk_abc123',
+    ]);
+    expect(buildLiveVoiceWsProtocols('tk_abc123', 'first_frame')).toEqual([
+      'imperal.voice.v1',
+    ]);
   });
 
-  it('performs full-duplex handshake, streams PCM16, and dispatches stt_partial, turn_start, binary TTS, and turn_done', async () => {
+  it('performs full-duplex handshake via Sec-WebSocket-Protocol, streams PCM16, and dispatches events', async () => {
     const events: string[] = [];
     const client = new LiveVoiceWsClient();
 
@@ -83,7 +101,6 @@ describe('LiveVoiceWsClient & Guide SSE hooks', () => {
       }),
       conversationId: 'conv_123',
       voice: 'alloy',
-      surface: 'ios-phone',
       callbacks: {
         onSttPartial: (text) => events.push(`partial:${text}`),
         onSttFinal: (text) => events.push(`final:${text}`),
@@ -99,13 +116,14 @@ describe('LiveVoiceWsClient & Guide SSE hooks', () => {
 
     const ws = MockWebSocket.instances[0];
     expect(ws).toBeDefined();
-    expect(ws.url).toBe('wss://auth.imperal.io/v1/voice/live?ticket=tk_live_1');
+    expect(ws.url).toBe('wss://auth.imperal.io/v1/voice/live');
+    expect(ws.protocols).toEqual(['imperal.voice.v1', 'imperal.ticket.tk_live_1']);
 
     ws.emitOpen();
     expect(ws.sent).toHaveLength(1);
     expect(JSON.parse(ws.sent[0] as string)).toEqual({
       type: 'hello',
-      surface: 'ios-phone',
+      surface: 'ios',
       voice_mode: 'live',
       conversation_id: 'conv_123',
       voice: 'alloy',
@@ -168,6 +186,36 @@ describe('LiveVoiceWsClient & Guide SSE hooks', () => {
     expect(client.isConnected).toBe(false);
   });
 
+  it('supports first_frame auth fallback and surfaces 4401 unauthorized close cleanly', async () => {
+    const client = new LiveVoiceWsClient();
+    const connectPromise = client.connect({
+      fetchTicket: async () => ({
+        ticket: 'tk_first_frame',
+        gateway_url: 'https://auth.imperal.io',
+      }),
+      authMode: 'first_frame',
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const ws = MockWebSocket.instances[0];
+    expect(ws.url).toBe('wss://auth.imperal.io/v1/voice/live');
+    expect(ws.protocols).toEqual(['imperal.voice.v1']);
+
+    ws.emitOpen();
+    expect(ws.sent).toHaveLength(2);
+    expect(JSON.parse(ws.sent[0] as string)).toEqual({ type: 'auth', ticket: 'tk_first_frame' });
+    expect(JSON.parse(ws.sent[1] as string)).toEqual({
+      type: 'hello',
+      surface: 'ios',
+      voice_mode: 'live',
+    });
+
+    ws.emitClose(4401, 'revoked');
+    await expect(connectPromise).rejects.toThrow(/4401/);
+  });
+
   it('delivers live SSE guide & tool activity hooks during streamBrowserLiveVoiceTurn', async () => {
     const guides: Array<{ text: string; phase?: string }> = [];
     const activityEvents: string[] = [];
@@ -204,5 +252,73 @@ describe('LiveVoiceWsClient & Guide SSE hooks', () => {
     expect(reply).toBe('Сервер работает без ошибок.');
     expect(guides).toEqual([{ text: 'Уже смотрю логи сервера.', phase: 'opening' }]);
     expect(activityEvents).toEqual(['guide', 'tool_call']);
+  });
+
+  it('supports marathon mode (mode="marathon", barge_in_mode="steer", session_id), non-cancelling steered stt_final, progress & heartbeat', async () => {
+    const events: string[] = [];
+    const client = new LiveVoiceWsClient();
+
+    const connectPromise = client.connect({
+      fetchTicket: async () => ({
+        ticket: 'tk_marathon_1',
+        gateway_url: 'https://auth.imperal.io',
+      }),
+      conversationId: 'conv_m1',
+      sessionId: 'sess_remote_42',
+      mode: 'marathon',
+      bargeInMode: 'steer',
+      callbacks: {
+        onSttFinal: (text, seq, meta) =>
+          events.push(`final:${seq}:${meta?.steered ? 'steered' : 'new'}:${text}`),
+        onSteerAck: (evt) => events.push(`steer_ack:${evt.turnSeq}:${evt.text}`),
+        onProgress: (evt) => events.push(`progress:${evt.turnSeq}:${evt.step || evt.text || ''}`),
+        onHeartbeat: (evt) => events.push(`hb:${evt.turnSeq}:${evt.phase || ''}`),
+        onSay: (text, seq) => events.push(`say:${seq}:${text}`),
+      },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const ws = MockWebSocket.instances[0];
+    expect(ws.url).toBe('wss://auth.imperal.io/v1/voice/live?session_id=sess_remote_42');
+    ws.emitOpen();
+    expect(JSON.parse(ws.sent[0] as string)).toEqual({
+      type: 'hello',
+      surface: 'ios',
+      voice_mode: 'live',
+      mode: 'marathon',
+      barge_in_mode: 'steer',
+      conversation_id: 'conv_m1',
+      session_id: 'sess_remote_42',
+    });
+
+    ws.emitJson({ type: 'ready', session_id: 'sess_remote_42', conversation_id: 'conv_m1' });
+    await connectPromise;
+
+    ws.emitJson({ type: 'progress', turn_seq: 3, step: 'Running cargo test', phase: 'working' });
+    ws.emitJson({ type: 'heartbeat', turn_seq: 3, phase: 'working', elapsed_ms: 12000 });
+    ws.emitJson({ type: 'guide', turn_seq: 3, text: 'Тесты почти готовы.' });
+    ws.emitJson({
+      type: 'stt_final',
+      turn_seq: 3,
+      text: 'Проверь заодно watchOS',
+      steered: true,
+    });
+    expect(client.sendSteer('И проверь подпись')).toBe(true);
+    expect(JSON.parse(ws.sent[ws.sent.length - 1] as string)).toEqual({
+      type: 'steer',
+      text: 'И проверь подпись',
+    });
+
+    expect(events).toEqual([
+      'progress:3:Running cargo test',
+      'hb:3:working',
+      'say:3:Тесты почти готовы.',
+      'final:3:steered:Проверь заодно watchOS',
+      'steer_ack:3:Проверь заодно watchOS',
+    ]);
+
+    client.close();
   });
 });

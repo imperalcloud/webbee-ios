@@ -1,9 +1,11 @@
-// Webbee — Cross-platform external URL opener & mobile runtime commands
+// Webbee — Cross-platform external URL opener, iOS Keychain FFI & mobile runtime commands
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
+
+use crate::config::{APP_VERSION, DEFAULT_PANEL_URL};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MobileRuntimeInfo {
@@ -38,7 +40,7 @@ mod ios_live_activity_hooks {
         *const c_char,
     );
     pub type EndLiveActivityFn = unsafe extern "C" fn();
-    pub type SendNotificationFn = unsafe extern "C" fn(*const c_char, *const c_char);
+    pub type SendNotificationFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char);
     pub type PlayNotificationSoundFn = unsafe extern "C" fn() -> bool;
     pub type ShareContentFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
     pub type VoiceAudioStartFn = unsafe extern "C" fn();
@@ -48,6 +50,9 @@ mod ios_live_activity_hooks {
     pub type VoiceAudioEndFn = unsafe extern "C" fn();
     pub type DeviceGetKeyInfoFn = unsafe extern "C" fn() -> *mut c_char;
     pub type DeviceSignAssertionFn = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_char;
+    pub type KeychainGetOrCreateSecretFn =
+        unsafe extern "C" fn(*const c_char, *const c_char, usize) -> *mut c_char;
+    pub type KeychainDeleteSecretFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
     pub type FreeStringFn = unsafe extern "C" fn(*mut c_char);
 
     #[derive(Copy, Clone)]
@@ -72,12 +77,20 @@ mod ios_live_activity_hooks {
         pub free_str: FreeStringFn,
     }
 
+    #[derive(Copy, Clone)]
+    pub struct KeychainHooks {
+        pub get_or_create_secret: KeychainGetOrCreateSecretFn,
+        pub delete_secret: KeychainDeleteSecretFn,
+        pub free_str: FreeStringFn,
+    }
+
     static HOOKS: OnceLock<Hooks> = OnceLock::new();
     static NOTIFY_HOOK: OnceLock<SendNotificationFn> = OnceLock::new();
     static SOUND_HOOK: OnceLock<PlayNotificationSoundFn> = OnceLock::new();
     static SHARE_HOOK: OnceLock<ShareContentFn> = OnceLock::new();
     static VOICE_AUDIO_HOOKS: OnceLock<VoiceAudioHooks> = OnceLock::new();
     static DEVICE_AUTH_HOOKS: OnceLock<DeviceAuthHooks> = OnceLock::new();
+    static KEYCHAIN_HOOKS: OnceLock<KeychainHooks> = OnceLock::new();
 
     pub fn register(update: UpdateLiveActivityFn, end: EndLiveActivityFn) {
         let _ = HOOKS.set(Hooks { update, end });
@@ -103,6 +116,10 @@ mod ios_live_activity_hooks {
         let _ = DEVICE_AUTH_HOOKS.set(hooks);
     }
 
+    pub fn register_keychain(hooks: KeychainHooks) {
+        let _ = KEYCHAIN_HOOKS.set(hooks);
+    }
+
     pub fn get() -> Option<Hooks> {
         HOOKS.get().copied()
     }
@@ -125,6 +142,10 @@ mod ios_live_activity_hooks {
 
     pub fn get_device_auth() -> Option<DeviceAuthHooks> {
         DEVICE_AUTH_HOOKS.get().copied()
+    }
+
+    pub fn get_keychain() -> Option<KeychainHooks> {
+        KEYCHAIN_HOOKS.get().copied()
     }
 }
 
@@ -181,6 +202,119 @@ pub extern "C" fn webbee_register_ios_device_auth_hooks(
         sign_assertion: sign_assertion_fn,
         free_str: free_str_fn,
     });
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_register_ios_keychain_hooks(
+    get_or_create_secret_fn: ios_live_activity_hooks::KeychainGetOrCreateSecretFn,
+    delete_secret_fn: ios_live_activity_hooks::KeychainDeleteSecretFn,
+    free_str_fn: ios_live_activity_hooks::FreeStringFn,
+) {
+    ios_live_activity_hooks::register_keychain(ios_live_activity_hooks::KeychainHooks {
+        get_or_create_secret: get_or_create_secret_fn,
+        delete_secret: delete_secret_fn,
+        free_str: free_str_fn,
+    });
+}
+
+/// Returns base64-encoded random secret bytes persisted in iOS Keychain
+/// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+#[cfg(target_os = "ios")]
+pub fn ios_keychain_get_or_create_secret(
+    service: &str,
+    account: &str,
+    byte_len: usize,
+) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    let hooks = ios_live_activity_hooks::get_keychain()?;
+    let c_service = CString::new(service.replace('\0', "")).ok()?;
+    let c_account = CString::new(account.replace('\0', "")).ok()?;
+    let ptr = unsafe { (hooks.get_or_create_secret)(c_service.as_ptr(), c_account.as_ptr(), byte_len) };
+    if ptr.is_null() {
+        return None;
+    }
+    let val = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+    unsafe {
+        (hooks.free_str)(ptr);
+    }
+    let clean = val.trim().to_string();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Deletes a secret entry from iOS Keychain.
+#[cfg(target_os = "ios")]
+pub fn ios_keychain_delete_secret(service: &str, account: &str) -> bool {
+    use std::ffi::CString;
+    let Some(hooks) = ios_live_activity_hooks::get_keychain() else {
+        return false;
+    };
+    let Ok(c_service) = CString::new(service.replace('\0', "")) else {
+        return false;
+    };
+    let Ok(c_account) = CString::new(account.replace('\0', "")) else {
+        return false;
+    };
+    unsafe { (hooks.delete_secret)(c_service.as_ptr(), c_account.as_ptr()) }
+}
+
+/// Called from Swift `WebbeeIOSBridge` when a paired Apple Watch initiates RFC 8628
+/// device-code pairing and sends ONLY its `user_code` over WatchConnectivity (zero token sharing).
+/// Rust approves the code via `POST /v1/auth/cli/device/approve` using iPhone's own single-owner session
+/// and returns a C JSON string `{"ok": true/false, ...}` (freed via `webbee_rust_free_string`).
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_approve_watch_device_code(
+    user_code: *const std::ffi::c_char,
+    device_name: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    use std::ffi::{CStr, CString};
+    let code = if user_code.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(user_code).to_string_lossy().trim().to_string() }
+    };
+    let _device_name = if device_name.is_null() {
+        "Apple Watch".to_string()
+    } else {
+        unsafe { CStr::from_ptr(device_name).to_string_lossy().trim().to_string() }
+    };
+
+    let json_str = if code.is_empty() {
+        r#"{"ok":false,"error":"empty_user_code"}"#.to_string()
+    } else {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("runtime_init_failed: {}", e))
+            .and_then(|rt| {
+                // Watch pairing passes only `user_code` (not a gateway `request_id`).
+                rt.block_on(crate::gateway::approve_watch_device_code(&code, None))
+            });
+        match result {
+            Ok(val) => serde_json::to_string(&val)
+                .unwrap_or_else(|_| r#"{"ok":true}"#.to_string()),
+            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+        }
+    };
+
+    CString::new(json_str)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_free_string(ptr: *mut std::ffi::c_char) {
+    if !ptr.is_null() {
+        unsafe {
+            let _ = std::ffi::CString::from_raw(ptr);
+        }
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -243,7 +377,22 @@ pub fn end_live_activity() -> Result<bool, String> {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn send_os_notification(title: String, body: String) -> Result<bool, String> {
+pub fn send_os_notification(
+    title: String,
+    body: String,
+    kind: Option<String>,
+    conversation_id: Option<String>,
+    agent_id: Option<String>,
+    request_id: Option<String>,
+    confirmation_id: Option<String>,
+) -> Result<bool, String> {
+    let meta = serde_json::json!({
+        "kind": kind.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "conversation_id": conversation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "agent_id": agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "request_id": request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        "confirmation_id": confirmation_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    });
     #[cfg(target_os = "ios")]
     {
         use std::ffi::CString;
@@ -259,16 +408,59 @@ pub fn send_os_notification(title: String, body: String) -> Result<bool, String>
         })
         .unwrap_or_else(|_| CString::new("Webbee").unwrap());
         let c_body = CString::new(clean_body).unwrap_or_else(|_| CString::new("").unwrap());
+        let c_meta = CString::new(meta.to_string()).unwrap_or_else(|_| CString::new("{}").unwrap());
         unsafe {
-            send_fn(c_title.as_ptr(), c_body.as_ptr());
+            send_fn(c_title.as_ptr(), c_body.as_ptr(), c_meta.as_ptr());
         }
         return Ok(true);
     }
     #[cfg(not(target_os = "ios"))]
     {
-        let _ = (title, body);
+        let _ = (title, body, meta);
         Ok(false)
     }
+}
+
+static BRIDGE_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+static PENDING_NOTIFICATION_CLICK: std::sync::OnceLock<std::sync::Mutex<Option<serde_json::Value>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_app_handle(app: AppHandle) {
+    let _ = BRIDGE_APP_HANDLE.set(app);
+}
+
+pub fn app_handle() -> Option<&'static AppHandle> {
+    BRIDGE_APP_HANDLE.get()
+}
+
+fn pending_click_slot() -> &'static std::sync::Mutex<Option<serde_json::Value>> {
+    PENDING_NOTIFICATION_CLICK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Called from Swift `WebbeeIOSBridge` when the user taps a native iOS notification.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_on_notification_clicked(payload_json: *const std::ffi::c_char) {
+    use std::ffi::CStr;
+    use tauri::Emitter;
+    if payload_json.is_null() {
+        return;
+    }
+    let raw = unsafe { CStr::from_ptr(payload_json).to_string_lossy().into_owned() };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    if let Ok(mut slot) = pending_click_slot().lock() {
+        *slot = Some(val.clone());
+    }
+    if let Some(app) = BRIDGE_APP_HANDLE.get() {
+        let _ = app.emit("webbee-notification-clicked", val);
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn consume_pending_notification_click() -> Option<serde_json::Value> {
+    pending_click_slot().lock().ok().and_then(|mut slot| slot.take())
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -427,16 +619,16 @@ pub fn ios_voice_audio_end_session() -> Result<bool, String> {
 pub fn get_desktop_info() -> MobileRuntimeInfo {
     MobileRuntimeInfo {
         app_name: "Webbee Mobile".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: APP_VERSION.to_string(),
         platform: std::env::consts::OS.to_string(),
-        panel_url: "https://panel.imperal.io".to_string(),
+        panel_url: DEFAULT_PANEL_URL.to_string(),
         mode: "native_mobile".to_string(),
     }
 }
 
 #[tauri::command]
 pub fn open_cloud_panel(app: AppHandle) -> Result<(), String> {
-    open_external_url(app, "https://panel.imperal.io".to_string())
+    open_external_url(app, DEFAULT_PANEL_URL.to_string())
 }
 
 #[tauri::command(rename_all = "snake_case")]

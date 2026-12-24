@@ -244,27 +244,47 @@ struct WatchLiveVoiceTurnDone: Sendable {
     let error: String?
 }
 
+struct WatchLiveVoiceProgressEvent: Sendable {
+    let turnSeq: Int
+    let phase: String?
+    let step: String?
+    let text: String?
+    let tool: String?
+    let status: String?
+}
+
+struct WatchLiveVoiceHeartbeatEvent: Sendable {
+    let turnSeq: Int
+    let phase: String?
+    let elapsedMs: Int?
+}
+
 /// Native `URLSessionWebSocketTask` client for Imperal Gateway's full-duplex `WS /v1/voice/live`.
 /// Supports streaming 16 kHz mono PCM16 input, real-time `stt_partial`, `turn_start`, `text_delta`,
-/// binary PCM16/MP3 TTS frames (`[uint32 BE turn_seq][audio]`), and instant `barge_in`.
+/// binary PCM16/MP3 TTS frames (`[uint32 BE turn_seq][audio]`), marathon `steer`/`progress`/`heartbeat`,
+/// and instant `barge_in`.
 @MainActor
 final class WatchLiveVoiceWS {
     var onReady: ((WatchLiveVoiceReady) -> Void)?
     var onSttPartial: ((String, Int) -> Void)?
-    var onSttFinal: ((String, Int) -> Void)?
+    var onSttFinal: ((String, Int, Bool) -> Void)?
     var onTurnStart: ((WatchLiveVoiceTurnStart) -> Void)?
     var onPhase: ((String, Int) -> Void)?
     var onSay: ((String, Int) -> Void)?
+    var onProgress: ((WatchLiveVoiceProgressEvent) -> Void)?
+    var onHeartbeat: ((WatchLiveVoiceHeartbeatEvent) -> Void)?
+    var onSteerAck: ((String, Int) -> Void)?
     var onTextDelta: ((String, Int) -> Void)?
     var onTtsStart: ((WatchLiveVoiceTtsStart) -> Void)?
     var onAudioFrame: ((WatchLiveVoiceAudioFrame) -> Void)?
     var onTurnDone: ((WatchLiveVoiceTurnDone) -> Void)?
     var onError: ((String, String) -> Void)?
-    var onDisconnect: ((String?) -> Void)?
+    var onDisconnect: ((Int?, String?) -> Void)?
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
     private var receiveLoopTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
     private var readyContinuation: CheckedContinuation<WatchLiveVoiceReady, Error>?
     private var readyTimeoutTask: Task<Void, Never>?
 
@@ -277,28 +297,37 @@ final class WatchLiveVoiceWS {
         token: String,
         ticket: String? = nil,
         wsUrlOverride: String? = nil,
+        wsPathOverride: String? = nil,
         conversationId: String?,
         voice: String?,
+        mode: String? = "marathon",
+        bargeInMode: String? = "steer",
+        sessionId: String? = nil,
         timeoutSeconds: TimeInterval = 5.0
     ) async throws -> WatchLiveVoiceReady {
         disconnect(sendBye: false)
 
         guard let wsUrl = Self.buildWebSocketUrl(
             gatewayUrl: gatewayUrl,
-            ticket: ticket,
-            wsUrlOverride: wsUrlOverride
+            wsUrlOverride: wsUrlOverride,
+            wsPathOverride: wsPathOverride,
+            sessionId: sessionId
         ) else {
             throw WatchGatewayError.invalidUrl
         }
 
+        let cleanTicket = (ticket ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         var req = URLRequest(url: wsUrl)
         req.timeoutInterval = 20
-        if (ticket ?? "").isEmpty, !token.isEmpty {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if !cleanTicket.isEmpty {
+            // Canonical imperal-auth-v2 Live Voice WS auth: ticket in Sec-WebSocket-Protocol (NEVER in query string).
+            let subprotocolHeader = "\(WatchConfig.voiceWsSubprotocolVersion), \(WatchConfig.voiceWsTicketSubprotocolPrefix)\(cleanTicket)"
+            req.setValue(subprotocolHeader, forHTTPHeaderField: "Sec-WebSocket-Protocol")
+            WatchGatewayClient.applyDeviceIdentityHeaders(&req)
+        } else {
+            req.setValue(WatchConfig.voiceWsSubprotocolVersion, forHTTPHeaderField: "Sec-WebSocket-Protocol")
+            WatchGatewayClient.authorizeRequest(&req, token: token)
         }
-        req.setValue(WatchGatewayClient.canonicalSurface, forHTTPHeaderField: "X-Imperal-Surface")
-        req.setValue(WatchGatewayClient.canonicalSurface, forHTTPHeaderField: "X-Client-Surface")
-        req.setValue("WebbeeWatch/0.2.2", forHTTPHeaderField: "User-Agent")
 
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
@@ -310,14 +339,23 @@ final class WatchLiveVoiceWS {
 
         var hello: [String: Any] = [
             "type": "hello",
-            "surface": WatchGatewayClient.canonicalSurface,
+            "surface": WatchConfig.canonicalSurface,
             "voice_mode": "live",
         ]
+        if let mode, !mode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hello["mode"] = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let bargeInMode, !bargeInMode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hello["barge_in_mode"] = bargeInMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if let cid = conversationId, !cid.isEmpty {
             hello["conversation_id"] = cid
         }
         if let voice, !voice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             hello["voice"] = voice.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            hello["session_id"] = sid
         }
         if let data = try? JSONSerialization.data(withJSONObject: hello),
            let str = String(data: data, encoding: .utf8) {
@@ -356,9 +394,17 @@ final class WatchLiveVoiceWS {
         sendJson(["type": "text", "text": clean])
     }
 
+    func sendSteer(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        sendJson(["type": "steer", "text": clean])
+    }
+
     func disconnect(sendBye: Bool = true) {
         readyTimeoutTask?.cancel()
         readyTimeoutTask = nil
+        pingTask?.cancel()
+        pingTask = nil
         failReady(CancellationError())
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
@@ -412,16 +458,39 @@ final class WatchLiveVoiceWS {
                 } catch {
                     if self.task === wsTask {
                         let wasConnected = self.isConnected
+                        let rawCloseCode = wsTask.closeCode.rawValue
+                        let closeCode: Int? = rawCloseCode != 0 ? rawCloseCode : nil
+                        let closeReasonStr: String? = wsTask.closeReason.flatMap {
+                            String(data: $0, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        let detail = (closeReasonStr?.isEmpty == false ? closeReasonStr : nil) ?? error.localizedDescription
                         self.isConnected = false
                         self.task = nil
                         if !wasConnected {
-                            self.failReady(error)
+                            if closeCode == 4401 {
+                                self.failReady(WatchGatewayError.httpError(401, detail))
+                            } else if closeCode == 4403 {
+                                self.failReady(WatchGatewayError.httpError(403, detail))
+                            } else {
+                                self.failReady(error)
+                            }
                         } else if !Task.isCancelled {
-                            self.onDisconnect?(error.localizedDescription)
+                            self.onDisconnect?(closeCode, detail)
                         }
                     }
                     break
                 }
+            }
+        }
+    }
+
+    private func startPingLoop() {
+        pingTask?.cancel()
+        pingTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
+                guard !Task.isCancelled, let self, self.isConnected else { break }
+                self.sendJson(["type": "ping"])
             }
         }
     }
@@ -439,6 +508,7 @@ final class WatchLiveVoiceWS {
             readyTimeoutTask?.cancel()
             readyTimeoutTask = nil
             isConnected = true
+            startPingLoop()
             currentCodec = (msg["tts_codec"] as? String) ?? "pcm16"
             currentSampleRate = (msg["tts_sample_rate"] as? Int) ?? 24_000
             let readyEvt = WatchLiveVoiceReady(
@@ -461,7 +531,16 @@ final class WatchLiveVoiceWS {
 
         case "stt_final":
             let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            onSttFinal?(text, turnSeq)
+            let steered = (msg["steered"] as? Bool) ?? false
+            onSttFinal?(text, turnSeq, steered)
+            if steered && !text.isEmpty {
+                onSteerAck?(text, turnSeq)
+            }
+
+        case "steer_ack", "steered":
+            let text = ((msg["text"] as? String) ?? (msg["message"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            onSteerAck?(text, turnSeq)
 
         case "turn_start":
             let evt = WatchLiveVoiceTurnStart(
@@ -477,7 +556,41 @@ final class WatchLiveVoiceWS {
                 onPhase?(phase, turnSeq)
             }
 
-        case "say":
+        case "progress":
+            let phase = (msg["phase"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let step = (msg["step"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawText = (msg["text"] as? String)
+                ?? (msg["message"] as? String)
+                ?? (msg["summary"] as? String)
+                ?? ""
+            let cleanText = WatchTurnTextFormatter.cleanHumanCommentary(rawText)
+            let tool = (msg["tool"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = (msg["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let phase, !phase.isEmpty {
+                onPhase?(phase, turnSeq)
+            }
+            onProgress?(WatchLiveVoiceProgressEvent(
+                turnSeq: turnSeq,
+                phase: phase?.isEmpty == false ? phase : nil,
+                step: step?.isEmpty == false ? step : nil,
+                text: cleanText.isEmpty ? nil : cleanText,
+                tool: tool?.isEmpty == false ? tool : nil,
+                status: status?.isEmpty == false ? status : nil
+            ))
+
+        case "heartbeat":
+            let phase = (msg["phase"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let elapsedMs = (msg["elapsed_ms"] as? Int) ?? (msg["elapsed_ms"] as? Double).map { Int($0) }
+            if let phase, !phase.isEmpty {
+                onPhase?(phase, turnSeq)
+            }
+            onHeartbeat?(WatchLiveVoiceHeartbeatEvent(
+                turnSeq: turnSeq,
+                phase: phase?.isEmpty == false ? phase : nil,
+                elapsedMs: elapsedMs
+            ))
+
+        case "guide", "say":
             let rawSay = (msg["text"] as? String)
                 ?? (msg["delta"] as? String)
                 ?? (msg["content"] as? String)
@@ -543,13 +656,19 @@ final class WatchLiveVoiceWS {
 
     static func buildWebSocketUrl(
         gatewayUrl: String,
-        ticket: String?,
-        wsUrlOverride: String?
+        wsUrlOverride: String? = nil,
+        wsPathOverride: String? = nil,
+        sessionId: String? = nil
     ) -> URL? {
-        let raw = (wsUrlOverride ?? gatewayUrl)
+        let rawOverride = (wsUrlOverride ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let base = raw.isEmpty ? "https://auth.imperal.io" : raw
+        let baseRaw: String
+        if !rawOverride.isEmpty {
+            baseRaw = rawOverride
+        } else {
+            baseRaw = WatchConfig.normalizedGatewayBase(gatewayUrl)
+        }
+        let base = baseRaw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let wsBase: String
         if base.hasPrefix("https://") {
             wsBase = "wss://" + base.dropFirst("https://".count)
@@ -560,13 +679,28 @@ final class WatchLiveVoiceWS {
         } else {
             wsBase = "wss://" + base
         }
-        let target = wsBase.contains("/v1/voice/live") ? wsBase : "\(wsBase)/v1/voice/live"
-        guard var comps = URLComponents(string: target) else { return nil }
-        if let ticket, !ticket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            var items = comps.queryItems ?? []
-            items.append(URLQueryItem(name: "ticket", value: ticket.trimmingCharacters(in: .whitespacesAndNewlines)))
-            comps.queryItems = items
+
+        let cleanPath: String
+        if let p = wsPathOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            cleanPath = p.hasPrefix("/") ? p : "/\(p)"
+        } else {
+            cleanPath = "/v1/voice/live"
         }
+
+        let target: String
+        if wsBase.contains("/v1/voice/live") {
+            target = wsBase
+        } else {
+            target = "\(wsBase)\(cleanPath)"
+        }
+        guard var comps = URLComponents(string: target) else { return nil }
+        // Strip any legacy `ticket` query parameter so secrets never appear in URLs or server logs.
+        var queryItems = (comps.queryItems ?? []).filter { $0.name.lowercased() != "ticket" }
+        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            queryItems.removeAll { $0.name == "session_id" }
+            queryItems.append(URLQueryItem(name: "session_id", value: sid))
+        }
+        comps.queryItems = queryItems.isEmpty ? nil : queryItems
         return comps.url
     }
 }

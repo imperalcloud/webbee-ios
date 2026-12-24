@@ -7,6 +7,47 @@ import { isPreviewRuntime } from './ui-helpers';
  */
 export const WEBBEE_NOTIFICATION_SOUND_URL = '/sounds/webbee-uh-oh-playful-soft.wav';
 
+export const WEBBEE_NOTIFICATION_CLICK_EVENT = 'webbee-notification-clicked';
+
+export interface NotificationClickTarget {
+  conversation_id?: string | null;
+  session_id?: string | null;
+  agent_id?: string | null;
+  kind?: string | null;
+  request_id?: string | null;
+  confirmation_id?: string | null;
+}
+
+let pendingNotificationClickTarget: NotificationClickTarget | null = null;
+
+export function consumePendingNotificationTarget(): NotificationClickTarget | null {
+  const next = pendingNotificationClickTarget;
+  pendingNotificationClickTarget = null;
+  return next;
+}
+
+export function dispatchWebbeeNotificationClick(target: NotificationClickTarget): void {
+  const normalized: NotificationClickTarget = {
+    conversation_id: target.conversation_id?.trim() || null,
+    session_id: target.session_id?.trim() || null,
+    agent_id: target.agent_id?.trim() || null,
+    kind: target.kind?.trim() || null,
+    request_id: target.request_id?.trim() || null,
+    confirmation_id: target.confirmation_id?.trim() || null,
+  };
+  pendingNotificationClickTarget = normalized;
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent<NotificationClickTarget>(WEBBEE_NOTIFICATION_CLICK_EVENT, {
+        detail: normalized,
+      })
+    );
+  } catch {
+    // ignore in restricted environments
+  }
+}
+
 let sharedAudioEl: HTMLAudioElement | null = null;
 let lastSoundPlayedAt = 0;
 let lastOsNotifAt = 0;
@@ -105,7 +146,14 @@ export async function playWebbeeNotificationSound(opts?: { force?: boolean }): P
 export async function sendWebbeeOsNotification(
   title: string,
   body: string,
-  opts?: { force?: boolean }
+  opts?: {
+    force?: boolean;
+    conversationId?: string | null;
+    agentId?: string | null;
+    kind?: string;
+    requestId?: string | null;
+    confirmationId?: string | null;
+  }
 ): Promise<boolean> {
   const now = Date.now();
   if (!opts?.force && now - lastOsNotifAt < OS_NOTIF_MIN_GAP_MS) {
@@ -121,6 +169,11 @@ export async function sendWebbeeOsNotification(
       const ok = await invokeCommand<boolean>('send_os_notification', {
         title: cleanTitle,
         body: cleanBody,
+        kind: opts?.kind?.trim() || null,
+        conversation_id: opts?.conversationId?.trim() || null,
+        agent_id: opts?.agentId?.trim() || null,
+        request_id: opts?.requestId?.trim() || null,
+        confirmation_id: opts?.confirmationId?.trim() || null,
       });
       return Boolean(ok);
     } catch {

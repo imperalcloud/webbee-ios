@@ -68,11 +68,11 @@ describe('Bridge Subsystem', () => {
     expect(boards.error).toBe('недоступно');
   });
 
-  it('handles native desktop host bridge commands in browser/test mode', async () => {
+  it('handles native mobile host bridge commands in browser/test mode', async () => {
     const info = await invokeCommand<{ app_name: string; panel_url: string; mode: string }>('get_desktop_info');
-    expect(info.app_name).toBe('Webbee Desktop');
+    expect(info.app_name).toBe('Webbee Mobile');
     expect(info.panel_url).toBe('https://panel.imperal.io');
-    expect(info.mode).toBe('native-desktop');
+    expect(info.mode).toBe('native-mobile');
 
     const openRes = await invokeCommand<{ ok: boolean }>('open_desktop_tools', { tab: 'terminal' });
     expect(openRes.ok).toBe(true);
@@ -157,5 +157,18 @@ describe('Bridge Subsystem', () => {
     expect(typeof payload.req.body_base64).toBe('string');
     const hdrs = payload.req.headers as Record<string, string>;
     expect(hdrs['Content-Type']).toMatch(/^multipart\/form-data; boundary=/);
+  });
+
+  it('surfaces Rust proxy errors in Tauri instead of falling back to unauthenticated browser fetch', async () => {
+    const mockInvoke = vi.fn().mockRejectedValue(new Error('Gateway 400: header too large'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    (globalThis as unknown as { window: { __TAURI_INTERNALS__: { invoke: typeof mockInvoke } } }).window = {
+      __TAURI_INTERNALS__: { invoke: mockInvoke },
+    };
+
+    await expect(
+      gatewayFetch('https://auth.imperal.io/v1/confirmations/active', { method: 'GET' })
+    ).rejects.toThrow('Gateway 400: header too large');
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

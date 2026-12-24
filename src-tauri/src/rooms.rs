@@ -1,8 +1,7 @@
-// Webbee Code Desktop — Imperal Rooms, Conversations & Cloud Ecosystem Sync
-// Proxies authenticated requests to auth.imperal.io directly from Rust (bypassing WebView CORS)
-// using credentials stored in OS Keychain / ~/.imperal/credentials.json.
+// Webbee Mobile — Imperal Rooms, Conversations & Cloud Ecosystem Sync
+// Proxies authenticated requests to the configured Imperal Gateway through `crate::gateway`
+// (single token holder in `crate::keychain`, single pooled HTTP transport, zero direct bearer_auth).
 
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -11,8 +10,14 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::task::JoinHandle;
 
+use crate::config::canonical_surface;
+use crate::gateway::{
+    http_client, proxy_http_client, resolve_gateway_url, send_authed_opt, send_authed_raw,
+    stream_http_client, voice_http_client,
+};
 use crate::keychain;
-use crate::settings_store;
+
+pub(crate) use crate::gateway::{b64_decode, b64_encode};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ConversationSummary {
@@ -112,89 +117,6 @@ pub struct ConversationMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<Vec<String>>,
     pub metadata: Option<Value>,
-}
-
-fn build_voice_http_client() -> Result<Client, String> {
-    static VOICE_CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(c) = VOICE_CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let built = Client::builder()
-        .timeout(Duration::from_secs(45))
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(8)
-        .tcp_nodelay(true)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let _ = VOICE_CLIENT.set(built.clone());
-    Ok(VOICE_CLIENT.get().cloned().unwrap_or(built))
-}
-
-fn build_http_client() -> Result<Client, String> {
-    static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(c) = SHARED_CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let created = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(25))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(8)
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(SHARED_CLIENT.get_or_init(|| created).clone())
-}
-
-fn build_sse_http_client() -> Result<Client, String> {
-    static SHARED_SSE_CLIENT: OnceLock<Client> = OnceLock::new();
-    if let Some(c) = SHARED_SSE_CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let created = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(4)
-        .tcp_keepalive(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(SHARED_SSE_CLIENT.get_or_init(|| created).clone())
-}
-
-async fn resolve_gateway_and_token(
-    gateway_override: Option<String>,
-) -> Result<(String, String), String> {
-    let settings = settings_store::load_settings_sync();
-    let gw = gateway_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&settings.gateway_url)
-        .trim_end_matches('/')
-        .to_string();
-    let creds = match keychain::refresh_credentials_if_needed(&gw, false).await {
-        Ok(c) => c,
-        Err(refresh_err) => {
-            let fallback = keychain::get_credentials().await?;
-            if fallback.access_token.trim().is_empty() {
-                return Err(refresh_err);
-            }
-            fallback
-        }
-    };
-    if creds.access_token.trim().is_empty() {
-        return Err("Not authenticated".to_string());
-    }
-    Ok((gw, creds.access_token))
-}
-
-async fn force_refresh_token(gw: &str) -> Option<String> {
-    keychain::refresh_credentials_if_needed(gw, true)
-        .await
-        .ok()
-        .map(|c| c.access_token)
-        .filter(|t| !t.trim().is_empty())
 }
 
 fn first_non_empty_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -351,7 +273,7 @@ pub fn group_conversations_into_rooms(conversations: Vec<ConversationSummary>) -
                         "Telegram".to_string(),
                         "telegram".to_string(),
                     ),
-                    "ios-phone" | "ios-pad" | "ios" | "android" | "mobile" | "watchos" => (
+                    "ios-phone" | "ios-pad" | "ios" | "watch" | "android" | "mobile" | "watchos" => (
                         "room_mobile".to_string(),
                         "Mobile".to_string(),
                         "mobile".to_string(),
@@ -385,18 +307,14 @@ pub async fn list_rooms_and_conversations(
     gateway_url: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<RoomGroup>, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
     let lim = limit.unwrap_or(50).clamp(1, 200);
-    let url = format!("{}/v1/conversations?limit={}", gw, lim);
-
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch conversations: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations?limit={}", gw, lim);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch conversations: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading conversations", resp.status()));
@@ -421,21 +339,17 @@ pub async fn get_conversation_messages(
     gateway_url: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<ConversationMessage>, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
     let lim = limit.unwrap_or(80).clamp(1, 250);
-    let url = format!(
-        "{}/v1/conversations/{}/messages?limit={}",
-        gw, conversation_id, lim
-    );
-
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch conversation messages: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!(
+            "{}/v1/conversations/{}/messages?limit={}",
+            gw, conversation_id, lim
+        );
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch conversation messages: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!(
@@ -549,31 +463,7 @@ pub fn validate_safe_id(value: &str, field: &str) -> Result<(), String> {
 }
 
 fn runtime_chat_surface() -> &'static str {
-    #[cfg(target_os = "ios")]
-    {
-        "ios"
-    }
-    #[cfg(target_os = "android")]
-    {
-        "android-phone"
-    }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    {
-        "desktop"
-    }
-}
-
-fn is_unsupported_surface_400(status: u16, payload: &Value) -> bool {
-    if status != 400 {
-        return false;
-    }
-    let msg = payload
-        .get("detail")
-        .and_then(|v| v.as_str())
-        .or_else(|| payload.get("error").and_then(|v| v.as_str()))
-        .or_else(|| payload.get("message").and_then(|v| v.as_str()))
-        .unwrap_or("");
-    msg.to_ascii_lowercase().contains("surface")
+    canonical_surface()
 }
 
 pub fn build_desktop_create_conversation_payload(title: &str) -> Value {
@@ -589,9 +479,6 @@ pub async fn create_conversation_with_status(
     project_id: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<(u16, ConversationSummary), String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/conversations", gw);
     let mut body = build_desktop_create_conversation_payload(&title);
     if let Some(pid) = project_id
         .as_deref()
@@ -603,13 +490,13 @@ pub async fn create_conversation_with_status(
         }
     }
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to create conversation: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations", gw);
+        Ok(client.post(&url).json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to create conversation: {}", e))?;
 
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
@@ -725,18 +612,12 @@ pub async fn chat_send_message(
             return Err("At most 20 attachments are allowed per message".to_string());
         }
     }
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/chat/send", gw);
-    let body = build_desktop_chat_send_payload(
+    let mut active_body = build_desktop_chat_send_payload(
         &text,
         conversation_id.as_deref(),
         ext_id.as_deref(),
         attachments,
     );
-
-    let mut active_token = token;
-    let mut active_body = body;
     if let Some(vm) = voice_mode
         .as_deref()
         .map(str::trim)
@@ -747,51 +628,19 @@ pub async fn chat_send_message(
         }
     }
 
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .json(&active_body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to send chat message: {}", e))?;
-
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .post(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .json(&active_body)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to send chat message: {}", e))?;
-        }
-    }
-
-    let mut status = resp.status().as_u16();
-    let mut payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-
-    // Safe rollout fallback: if gateway has not rolled out canonical "ios" in _ALLOWED_SURFACES yet,
-    // retry once with "ios-phone" strictly on HTTP 400 unsupported surface.
-    if is_unsupported_surface_400(status, &payload)
-        && active_body.get("surface").and_then(|v| v.as_str()) == Some("ios")
-    {
-        if let Some(obj) = active_body.as_object_mut() {
-            obj.insert("surface".to_string(), Value::String("ios-phone".to_string()));
-        }
-        let retry_resp = client
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/chat/send", gw);
+        Ok(client
             .post(&url)
-            .bearer_auth(&active_token)
             .header("Accept", "application/json")
-            .json(&active_body)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to send chat message: {}", e))?;
-        status = retry_resp.status().as_u16();
-        payload = retry_resp.json().await.unwrap_or_else(|_| json!({}));
-    }
+            .json(&active_body))
+    })
+    .await
+    .map_err(|e| format!("Failed to send chat message: {}", e))?;
+
+    let status = resp.status().as_u16();
+    let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
 
     if (200..300).contains(&status) {
         return Ok(ChatSendResponse {
@@ -860,34 +709,16 @@ pub async fn chat_poll_turn_live(
     if !is_valid_sse_after(&cursor) {
         return Err("Invalid live after cursor: expected <digits>-<digits>".to_string());
     }
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!(
-        "{}/v1/chat/turn/{}/live?after={}",
-        gw, assistant_message_id, cursor
-    );
-
-    let mut resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .send()
-        .await
-        .map_err(|e| format!("Failed to poll live turn: {}", e))?;
-
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .get(&url)
-                .bearer_auth(&fresh)
-                .header("Accept", "application/json")
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .send()
-                .await
-                .map_err(|e| format!("Failed to poll live turn: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!(
+            "{}/v1/chat/turn/{}/live?after={}",
+            gw, assistant_message_id, cursor
+        );
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to poll live turn: {}", e))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -904,9 +735,6 @@ pub async fn chat_stop_turn(
     conversation_id: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/chat/stop", gw);
     let mut body = serde_json::Map::new();
     if let Some(mid) = assistant_message_id.filter(|s| !s.trim().is_empty()) {
         body.insert("assistant_message_id".to_string(), Value::String(mid));
@@ -917,15 +745,18 @@ pub async fn chat_stop_turn(
     if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
         body.insert("conversation_id".to_string(), Value::String(cid));
     }
+    let body_val = Value::Object(body);
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .json(&Value::Object(body))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to stop chat turn: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/chat/stop", gw);
+        Ok(client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&body_val))
+    })
+    .await
+    .map_err(|e| format!("Failed to stop chat turn: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} stopping chat turn", resp.status()));
@@ -938,18 +769,14 @@ pub async fn chat_get_messages(
     limit: Option<u32>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
     let lim = limit.unwrap_or(50).clamp(1, 250);
-    let url = format!("{}/v1/chat/messages?limit={}", gw, lim);
-
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch /v1/chat/messages: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/chat/messages?limit={}", gw, lim);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch /v1/chat/messages: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading /v1/chat/messages", resp.status()));
@@ -1000,7 +827,6 @@ pub fn is_valid_sse_after(after: &str) -> bool {
 
 pub async fn consume_chat_turn_sse<F>(
     gw: &str,
-    token: &str,
     assistant_message_id: &str,
     initial_after: Option<&str>,
     mut on_frame: F,
@@ -1018,7 +844,7 @@ where
         return Err("Invalid SSE after cursor: expected <digits>-<digits>".to_string());
     }
 
-    let client = build_sse_http_client()?;
+    let client = stream_http_client()?;
 
     let started = Instant::now();
     let mut first_status_ms: Option<u64> = None;
@@ -1027,35 +853,17 @@ where
     let mut reopened_count: u32 = 0;
     let mut first_status: u16 = 0;
     let mut closed_by_eof = false;
-    let mut active_token = token.to_string();
 
     loop {
         let url = format!(
             "{}/v1/chat/turn/{}/stream?after={}",
             gw, assistant_message_id, after
         );
-        let mut resp = client
-            .get(&url)
-            .bearer_auth(&active_token)
-            .header("Accept", "text/event-stream")
-            .header("X-Imperal-Surface", runtime_chat_surface())
-            .send()
-            .await
-            .map_err(|e| format!("Failed to open /v1/chat/turn/{}/stream: {}", assistant_message_id, e))?;
-
-        if resp.status().as_u16() == 401 {
-            if let Some(fresh) = force_refresh_token(gw).await {
-                active_token = fresh;
-                resp = client
-                    .get(&url)
-                    .bearer_auth(&active_token)
-                    .header("Accept", "text/event-stream")
-                    .header("X-Imperal-Surface", runtime_chat_surface())
-                    .send()
-                    .await
-                    .map_err(|e| format!("Failed to open /v1/chat/turn/{}/stream: {}", assistant_message_id, e))?;
-            }
-        }
+        let mut resp = send_authed_raw(gw, || {
+            Ok(client.get(&url).header("Accept", "text/event-stream"))
+        })
+        .await
+        .map_err(|e| format!("Failed to open /v1/chat/turn/{}/stream: {}", assistant_message_id, e))?;
 
         let status = resp.status().as_u16();
         if first_status == 0 {
@@ -1227,7 +1035,7 @@ pub async fn chat_start_turn_stream(
             return Err("Invalid SSE after cursor".to_string());
         }
     }
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
 
     if let Ok(mut map) = active_chat_streams().lock() {
         for (_id, handle) in map.drain() {
@@ -1238,7 +1046,7 @@ pub async fn chat_start_turn_stream(
     let msg_id = assistant_message_id.clone();
     let app_clone = app.clone();
     let handle = tokio::spawn(async move {
-        let res = consume_chat_turn_sse(&gw, &token, &msg_id, after.as_deref(), |frame| {
+        let res = consume_chat_turn_sse(&gw, &msg_id, after.as_deref(), |frame| {
             let _ = app_clone.emit(
                 "chat_stream_event",
                 json!({
@@ -1305,16 +1113,13 @@ pub async fn chat_stop_turn_stream(assistant_message_id: Option<String>) -> Resu
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_cloud_user_settings(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/me/settings", gw);
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch /v1/me/settings: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/me/settings", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch /v1/me/settings: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} reading cloud settings", resp.status()));
     }
@@ -1326,16 +1131,13 @@ pub async fn update_cloud_user_settings(
     patch: Value,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/me/settings", gw);
-    let resp = client
-        .patch(&url)
-        .bearer_auth(&token)
-        .json(&patch)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to update /v1/me/settings: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/me/settings", gw);
+        Ok(client.patch(&url).json(&patch))
+    })
+    .await
+    .map_err(|e| format!("Failed to update /v1/me/settings: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} saving cloud settings", resp.status()));
     }
@@ -1355,17 +1157,13 @@ pub struct AgentsRoomBoardSaveResult {
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_agents_room(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/agents", gw);
-
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch /v1/agents: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/agents", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch /v1/agents: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading agents room", resp.status()));
@@ -1375,17 +1173,13 @@ pub async fn get_agents_room(gateway_url: Option<String>) -> Result<Value, Strin
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_agents_boards(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/agents/boards", gw);
-
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch /v1/agents/boards: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/agents/boards", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch /v1/agents/boards: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading agents boards", resp.status()));
@@ -1399,18 +1193,17 @@ pub async fn save_agents_boards(
     doc: Value,
     gateway_url: Option<String>,
 ) -> Result<AgentsRoomBoardSaveResult, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/agents/boards", gw);
-
-    let resp = client
-        .put(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .json(&json!({ "version": version, "doc": doc }))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to save /v1/agents/boards: {}", e))?;
+    let payload_body = json!({ "version": version, "doc": doc });
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/agents/boards", gw);
+        Ok(client
+            .put(&url)
+            .header("Accept", "application/json")
+            .json(&payload_body))
+    })
+    .await
+    .map_err(|e| format!("Failed to save /v1/agents/boards: {}", e))?;
 
     let status = resp.status().as_u16();
     let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -1458,71 +1251,18 @@ pub async fn save_agents_boards(
     })
 }
 
-pub(crate) fn b64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() || byte == b'=' {
-            continue;
-        }
-        let val = match byte {
-            b'A'..=b'Z' => (byte - b'A') as u32,
-            b'a'..=b'z' => (byte - b'a' + 26) as u32,
-            b'0'..=b'9' => (byte - b'0' + 52) as u32,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return Err("Invalid base64 audio data".to_string()),
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
-}
-
 #[tauri::command(rename_all = "snake_case")]
 pub async fn activate_conversation(
     conversation_id: String,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/conversations/{}/activate", gw, conversation_id);
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to activate conversation: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations/{}/activate", gw, conversation_id);
+        Ok(client.post(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to activate conversation: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} activating conversation", resp.status()));
     }
@@ -1558,9 +1298,6 @@ pub async fn update_conversation(
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
     validate_safe_id(&conversation_id, "conversation_id")?;
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/conversations/{}", gw, conversation_id);
     // Gateway contract: PATCH /v1/conversations/{id} accepts {title, pinned, archived, project_id}.
     let mut payload = serde_json::Map::new();
     if let Some(t) = title {
@@ -1584,27 +1321,16 @@ pub async fn update_conversation(
     }
     let body = Value::Object(payload);
 
-    let mut resp = client
-        .patch(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to update conversation: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .patch(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to update conversation: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations/{}", gw, conversation_id);
+        Ok(client
+            .patch(&url)
+            .header("Accept", "application/json")
+            .json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to update conversation: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!(
             "Gateway HTTP {} updating conversation",
@@ -1628,34 +1354,18 @@ pub async fn list_chat_projects(
     include_archived: Option<bool>,
     gateway_url: Option<String>,
 ) -> Result<ChatProjectsListResponse, String> {
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
     let include = include_archived.unwrap_or(false);
-    let url = if include {
-        format!("{}/v1/chat/projects?include_archived=true", gw)
-    } else {
-        format!("{}/v1/chat/projects", gw)
-    };
-
-    let mut resp = client
-        .get(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to list chat projects: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .get(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to list chat projects: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = if include {
+            format!("{}/v1/chat/projects?include_archived=true", gw)
+        } else {
+            format!("{}/v1/chat/projects", gw)
+        };
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to list chat projects: {}", e))?;
 
     let status = resp.status().as_u16();
     let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -1712,9 +1422,6 @@ pub async fn create_chat_project(
     if trimmed.is_empty() {
         return Err("Project name must not be empty".to_string());
     }
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/chat/projects", gw);
 
     let mut body = serde_json::Map::new();
     body.insert("name".to_string(), Value::String(trimmed.to_string()));
@@ -1729,27 +1436,16 @@ pub async fn create_chat_project(
     }
     let body_val = Value::Object(body);
 
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .json(&body_val)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to create chat project: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .post(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .json(&body_val)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to create chat project: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/chat/projects", gw);
+        Ok(client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&body_val))
+    })
+    .await
+    .map_err(|e| format!("Failed to create chat project: {}", e))?;
 
     let status = resp.status().as_u16();
     let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -1794,9 +1490,6 @@ pub async fn update_chat_project(
     gateway_url: Option<String>,
 ) -> Result<ChatProjectMutationResponse, String> {
     validate_safe_id(&project_id, "project_id")?;
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/chat/projects/{}", gw, project_id);
 
     let mut body = serde_json::Map::new();
     if let Some(n) = name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1816,27 +1509,16 @@ pub async fn update_chat_project(
     }
     let body_val = Value::Object(body);
 
-    let mut resp = client
-        .patch(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .json(&body_val)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to update chat project: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .patch(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .json(&body_val)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to update chat project: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/chat/projects/{}", gw, project_id);
+        Ok(client
+            .patch(&url)
+            .header("Accept", "application/json")
+            .json(&body_val))
+    })
+    .await
+    .map_err(|e| format!("Failed to update chat project: {}", e))?;
 
     let status = resp.status().as_u16();
     let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -1876,29 +1558,13 @@ pub async fn delete_chat_project(
     gateway_url: Option<String>,
 ) -> Result<ChatProjectDeleteResponse, String> {
     validate_safe_id(&project_id, "project_id")?;
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/chat/projects/{}", gw, project_id);
-
-    let mut resp = client
-        .delete(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to delete chat project: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .delete(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to delete chat project: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/chat/projects/{}", gw, project_id);
+        Ok(client.delete(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to delete chat project: {}", e))?;
 
     let status = resp.status().as_u16();
     let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -1940,15 +1606,13 @@ pub async fn delete_conversation(
     conversation_id: String,
     gateway_url: Option<String>,
 ) -> Result<bool, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/conversations/{}", gw, conversation_id);
-    let resp = client
-        .delete(&url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to delete conversation: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations/{}", gw, conversation_id);
+        Ok(client.delete(&url))
+    })
+    .await
+    .map_err(|e| format!("Failed to delete conversation: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} deleting conversation", resp.status()));
     }
@@ -1957,29 +1621,13 @@ pub async fn delete_conversation(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn voice_list_voices(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/voice/voices", gw);
-    let mut resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .send()
-        .await
-        .map_err(|e| format!("Failed to load voices: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .get(&url)
-                .bearer_auth(&fresh)
-                .header("Accept", "application/json")
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .send()
-                .await
-                .map_err(|e| format!("Failed to load voices: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/voice/voices", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to load voices: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading voices", resp.status()));
     }
@@ -1988,29 +1636,13 @@ pub async fn voice_list_voices(gateway_url: Option<String>) -> Result<Value, Str
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn voice_get_reply_pref(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/voice/reply-pref", gw);
-    let mut resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .send()
-        .await
-        .map_err(|e| format!("Failed to load voice reply preference: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .get(&url)
-                .bearer_auth(&fresh)
-                .header("Accept", "application/json")
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .send()
-                .await
-                .map_err(|e| format!("Failed to load voice reply preference: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/voice/reply-pref", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to load voice reply preference: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading voice preference", resp.status()));
     }
@@ -2023,9 +1655,6 @@ pub async fn voice_set_reply_pref(
     voice: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/voice/reply-pref", gw);
     let mut body = json!({ "reply_mode": reply_mode });
     if let (Some(obj), Some(v)) = (body.as_object_mut(), voice) {
         let trimmed = v.trim();
@@ -2034,26 +1663,13 @@ pub async fn voice_set_reply_pref(
             obj.insert("voice".to_string(), Value::String(safe_voice));
         }
     }
-    let mut resp = client
-        .put(&url)
-        .bearer_auth(&token)
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to update voice preference: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .put(&url)
-                .bearer_auth(&fresh)
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("Failed to update voice preference: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/voice/reply-pref", gw);
+        Ok(client.put(&url).json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to update voice preference: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} updating voice preference", resp.status()));
     }
@@ -2067,7 +1683,6 @@ pub async fn voice_transcribe_audio(
     filename: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
     let bytes = b64_decode(&audio_base64)?;
     if bytes.len() < 1024 {
         return Err("Recorded audio is too short to transcribe".to_string());
@@ -2106,41 +1721,18 @@ pub async fn voice_transcribe_audio(
     body.extend_from_slice(&bytes);
     body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let url = format!("{}/v1/voice/stt", gw);
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header(
-            "Content-Type",
-            format!("multipart/form-data; boundary={}", boundary),
-        )
-        .header("Accept", "application/json")
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .body(body.clone())
-        .send()
-        .await
-        .map_err(|e| format!("Voice transcription request failed: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .post(&url)
-                .bearer_auth(&fresh)
-                .header(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={}", boundary),
-                )
-                .header("Accept", "application/json")
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| format!("Voice transcription request failed: {}", e))?;
-        }
-    }
+    let content_type_header = format!("multipart/form-data; boundary={}", boundary);
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = voice_http_client()?;
+        let url = format!("{}/v1/voice/stt", gw);
+        Ok(client
+            .post(&url)
+            .header("Content-Type", &content_type_header)
+            .header("Accept", "application/json")
+            .body(body.clone()))
+    })
+    .await
+    .map_err(|e| format!("Voice transcription request failed: {}", e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let err_txt = resp.text().await.unwrap_or_default();
@@ -2195,8 +1787,8 @@ pub async fn voice_speak(
     turn_id: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_voice_http_client()?;
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let client = voice_http_client()?;
     let normalized_mode = mode
         .as_deref()
         .map(str::trim)
@@ -2248,27 +1840,10 @@ pub async fn voice_speak(
     };
 
     let mut active_url = primary_url;
-    let mut resp = client
-        .post(&active_url)
-        .bearer_auth(&active_token)
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .json(&primary_payload_val)
-        .send()
+    let mut resp = send_authed_raw(&gw, || Ok(client.post(&active_url).json(&primary_payload_val)))
         .await
         .map_err(|e| format!("Voice speak request failed: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .post(&active_url)
-                .bearer_auth(&active_token)
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .json(&primary_payload_val)
-                .send()
-                .await
-                .map_err(|e| format!("Voice speak request failed: {}", e))?;
-        }
-    }
+
     // Resilient fallback to standard /v1/voice/speak (WITHOUT mode=live/turn_id, so gateway does
     // not re-enter _speak_live) on 404/405 or transient 5xx (e.g. live Redis ACL error).
     let primary_status = resp.status().as_u16();
@@ -2281,27 +1856,11 @@ pub async fn voice_speak(
             };
             mark_speak_live_temporarily_disabled(ttl);
             active_url = fb_url;
-            resp = client
-                .post(&active_url)
-                .bearer_auth(&active_token)
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .json(&standard_payload_val)
-                .send()
-                .await
-                .map_err(|e| format!("Voice speak fallback request failed: {}", e))?;
-            if resp.status().as_u16() == 401 {
-                if let Some(fresh) = force_refresh_token(&gw).await {
-                    active_token = fresh;
-                    resp = client
-                        .post(&active_url)
-                        .bearer_auth(&active_token)
-                        .header("X-Imperal-Surface", runtime_chat_surface())
-                        .json(&standard_payload_val)
-                        .send()
-                        .await
-                        .map_err(|e| format!("Voice speak fallback request failed: {}", e))?;
-                }
-            }
+            resp = send_authed_raw(&gw, || {
+                Ok(client.post(&active_url).json(&standard_payload_val))
+            })
+            .await
+            .map_err(|e| format!("Voice speak fallback request failed: {}", e))?;
         }
     }
     if !resp.status().is_success() {
@@ -2325,31 +1884,12 @@ pub async fn voice_speak(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn voice_live_ticket(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, mut active_token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_voice_http_client()?;
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let client = voice_http_client()?;
     let url = format!("{}/v1/voice/live/ticket", gw.trim_end_matches('/'));
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(&active_token)
-        .header("Accept", "application/json")
-        .header("X-Imperal-Surface", runtime_chat_surface())
-        .send()
+    let resp = send_authed_raw(&gw, || Ok(client.post(&url).header("Accept", "application/json")))
         .await
         .map_err(|e| format!("Voice live ticket request failed: {}", e))?;
-
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            active_token = fresh;
-            resp = client
-                .post(&url)
-                .bearer_auth(&active_token)
-                .header("Accept", "application/json")
-                .header("X-Imperal-Surface", runtime_chat_surface())
-                .send()
-                .await
-                .map_err(|e| format!("Voice live ticket request failed: {}", e))?;
-        }
-    }
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -2373,16 +1913,13 @@ pub async fn voice_live_ticket(gateway_url: Option<String>) -> Result<Value, Str
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_automations(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/automations", gw);
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch automations: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/automations", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch automations: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading automations", resp.status()));
     }
@@ -2394,15 +1931,13 @@ pub async fn pause_automation(
     automation_id: String,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/automations/{}/pause", gw, automation_id);
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to pause automation: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/automations/{}/pause", gw, automation_id);
+        Ok(client.post(&url))
+    })
+    .await
+    .map_err(|e| format!("Failed to pause automation: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} pausing automation", resp.status()));
     }
@@ -2414,15 +1949,13 @@ pub async fn resume_automation(
     automation_id: String,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/automations/{}/resume", gw, automation_id);
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to resume automation: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/automations/{}/resume", gw, automation_id);
+        Ok(client.post(&url))
+    })
+    .await
+    .map_err(|e| format!("Failed to resume automation: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} resuming automation", resp.status()));
     }
@@ -2434,15 +1967,13 @@ pub async fn delete_automation(
     automation_id: String,
     gateway_url: Option<String>,
 ) -> Result<bool, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/automations/{}", gw, automation_id);
-    let resp = client
-        .delete(&url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to delete automation: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/automations/{}", gw, automation_id);
+        Ok(client.delete(&url))
+    })
+    .await
+    .map_err(|e| format!("Failed to delete automation: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} deleting automation", resp.status()));
     }
@@ -2451,16 +1982,13 @@ pub async fn delete_automation(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn list_installed_extensions(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/me/extensions", gw);
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch installed apps: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/me/extensions", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch installed apps: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading installed apps", resp.status()));
     }
@@ -2473,26 +2001,24 @@ pub async fn toggle_extension_enabled(
     enabled: bool,
     gateway_url: Option<String>,
 ) -> Result<bool, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let resp = if enabled {
-        let url = format!("{}/v1/me/extensions/disable/{}", gw, app_id);
-        client
-            .delete(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| format!("Failed to enable extension: {}", e))?
-    } else {
-        let url = format!("{}/v1/me/extensions/disable", gw);
-        client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&json!({ "app_id": app_id }))
-            .send()
-            .await
-            .map_err(|e| format!("Failed to disable extension: {}", e))?
-    };
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        if enabled {
+            let url = format!("{}/v1/me/extensions/disable/{}", gw, app_id);
+            Ok(client.delete(&url))
+        } else {
+            let url = format!("{}/v1/me/extensions/disable", gw);
+            Ok(client.post(&url).json(&json!({ "app_id": app_id })))
+        }
+    })
+    .await
+    .map_err(|e| {
+        if enabled {
+            format!("Failed to enable extension: {}", e)
+        } else {
+            format!("Failed to disable extension: {}", e)
+        }
+    })?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} toggling app state", resp.status()));
     }
@@ -2508,8 +2034,6 @@ pub async fn list_marketplace_apps(
     sort: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
     let p = page.unwrap_or(1).max(1);
     let pp = per_page.unwrap_or(50).clamp(1, 500);
     let sort_val = sort
@@ -2528,15 +2052,16 @@ pub async fn list_marketplace_apps(
     if let Some(q) = search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         query.push(("search", q.to_string()));
     }
-    let url = format!("{}/v1/marketplace/apps", gw);
-    let resp = client
-        .get(&url)
-        .query(&query)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to load marketplace: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/marketplace/apps", gw);
+        Ok(client
+            .get(&url)
+            .query(&query)
+            .header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to load marketplace: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading marketplace", resp.status()));
     }
@@ -2548,15 +2073,13 @@ pub async fn install_marketplace_app(
     app_id: String,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/marketplace/apps/{}/install", gw, app_id);
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to install app: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/marketplace/apps/{}/install", gw, app_id);
+        Ok(client.post(&url))
+    })
+    .await
+    .map_err(|e| format!("Failed to install app: {}", e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let detail = resp
@@ -2584,15 +2107,13 @@ pub async fn uninstall_marketplace_app(
     app_id: String,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/marketplace/apps/{}/install", gw, app_id);
-    let resp = client
-        .delete(&url)
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to uninstall app: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/marketplace/apps/{}/install", gw, app_id);
+        Ok(client.delete(&url))
+    })
+    .await
+    .map_err(|e| format!("Failed to uninstall app: {}", e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let detail = resp
@@ -2622,23 +2143,21 @@ pub async fn call_extension_action(
     params: Option<Value>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let user_id = resolve_user_id_for_gateway(&gw, &token).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/extensions/{}/call", gw, app_id);
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let user_id = resolve_user_id_for_gateway(&gw).await?;
     let body = json!({
         "user_id": user_id,
         "function": function,
         "action": function,
         "params": params.unwrap_or_else(|| json!({})),
     });
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to call extension {}: {}", app_id, e))?;
+    let resp = send_authed_raw(&gw, || {
+        let client = http_client()?;
+        let url = format!("{}/v1/extensions/{}/call", gw, app_id);
+        Ok(client.post(&url).json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to call extension {}: {}", app_id, e))?;
     let status = resp.status();
     if !status.is_success() {
         let raw_text = resp.text().await.unwrap_or_default();
@@ -2681,13 +2200,6 @@ pub struct ChatFileUploadResult {
     pub error: Option<String>,
 }
 
-fn build_upload_http_client() -> Result<Client, String> {
-    Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| e.to_string())
-}
-
 pub fn extract_user_id_from_jwt(token: &str) -> Option<String> {
     let payload_b64 = token.split('.').nth(1)?;
     let decoded = b64_decode(payload_b64).ok()?;
@@ -2702,23 +2214,23 @@ pub fn extract_user_id_from_jwt(token: &str) -> Option<String> {
         .map(String::from)
 }
 
-async fn resolve_user_id_for_gateway(gw: &str, token: &str) -> Result<String, String> {
-    if let Ok(creds) = keychain::get_credentials().await {
+async fn resolve_user_id_for_gateway(gw: &str) -> Result<String, String> {
+    if let Some(creds) = keychain::load_stored_credentials_sync() {
         if let Some(uid) = creds.user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(uid.to_string());
         }
+        if let Some(uid) = extract_user_id_from_jwt(&creds.access_token) {
+            return Ok(uid);
+        }
     }
-    if let Some(uid) = extract_user_id_from_jwt(token) {
-        return Ok(uid);
-    }
-    let client = build_http_client()?;
-    let resp = client
-        .get(format!("{}/v1/auth/me", gw))
-        .bearer_auth(token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to resolve user_id via /v1/auth/me: {}", e))?;
+    let resp = send_authed_raw(gw, || {
+        let client = http_client()?;
+        Ok(client
+            .get(format!("{}/v1/auth/me", gw))
+            .header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to resolve user_id via /v1/auth/me: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} resolving user_id", resp.status()));
     }
@@ -2899,8 +2411,8 @@ pub async fn chat_upload_file(
         });
     }
 
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let user_id = resolve_user_id_for_gateway(&gw, &token).await?;
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let user_id = resolve_user_id_for_gateway(&gw).await?;
     let mime = mime_type
         .as_deref()
         .map(str::trim)
@@ -2908,16 +2420,16 @@ pub async fn chat_upload_file(
         .unwrap_or("application/octet-stream");
     let body = build_file_reader_receive_payload(&user_id, &name, mime, size, &data_base64);
 
-    let client = build_upload_http_client()?;
-    let url = format!("{}/v1/extensions/file-reader/call", gw);
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to upload file {}: {}", name, e))?;
+    let resp = send_authed_raw(&gw, || {
+        let client = proxy_http_client()?;
+        let url = format!("{}/v1/extensions/file-reader/call", gw);
+        Ok(client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to upload file {}: {}", name, e))?;
 
     let status = resp.status().as_u16();
     let payload: Value = resp.json().await.unwrap_or_else(|_| json!({}));
@@ -3067,16 +2579,13 @@ pub fn build_orchestra_room_act_payload(req: &OrchestraRoomActRequest) -> Result
 pub async fn get_orchestra_rooms(
     gateway_url: Option<String>,
 ) -> Result<OrchestraRoomsHttpResult, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/agents/rooms", gw);
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch /v1/agents/rooms: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/agents/rooms", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch /v1/agents/rooms: {}", e))?;
 
     let status = resp.status().as_u16();
     let val = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
@@ -3126,16 +2635,13 @@ pub async fn get_orchestra_session_rooms(
         });
     }
     validate_safe_id(sid, "session_id")?;
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/agents/rooms/of/{}", gw, sid);
-    let resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch /v1/agents/rooms/of/{}: {}", sid, e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/agents/rooms/of/{}", gw, sid);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch /v1/agents/rooms/of/{}: {}", sid, e))?;
 
     let status = resp.status().as_u16();
     let val = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
@@ -3172,17 +2678,16 @@ pub async fn act_orchestra_room(
     gateway_url: Option<String>,
 ) -> Result<OrchestraRoomsHttpResult, String> {
     let body = build_orchestra_room_act_payload(&request)?;
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/agents/rooms/act", gw);
-    let resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to call /v1/agents/rooms/act: {}", e))?;
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/agents/rooms/act", gw);
+        Ok(client
+            .post(&url)
+            .header("Accept", "application/json")
+            .json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to call /v1/agents/rooms/act: {}", e))?;
 
     let status = resp.status().as_u16();
     let val = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
@@ -3244,27 +2749,13 @@ pub async fn act_orchestra_room(
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn telegram_connector_status(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/connectors/telegram/status", gw);
-    let mut resp = client
-        .get(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to check Telegram status: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .get(&url)
-                .bearer_auth(&fresh)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to check Telegram status: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/connectors/telegram/status", gw);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to check Telegram status: {}", e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -3275,27 +2766,13 @@ pub async fn telegram_connector_status(gateway_url: Option<String>) -> Result<Va
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn telegram_connector_link(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/connectors/telegram/link", gw);
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to create Telegram link: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .post(&url)
-                .bearer_auth(&fresh)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to create Telegram link: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/connectors/telegram/link", gw);
+        Ok(client.post(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to create Telegram link: {}", e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -3306,27 +2783,13 @@ pub async fn telegram_connector_link(gateway_url: Option<String>) -> Result<Valu
 
 #[tauri::command(rename_all = "snake_case")]
 pub async fn telegram_connector_unlink(gateway_url: Option<String>) -> Result<Value, String> {
-    let (gw, token) = resolve_gateway_and_token(gateway_url).await?;
-    let client = build_http_client()?;
-    let url = format!("{}/v1/connectors/telegram/unlink", gw);
-    let mut resp = client
-        .post(&url)
-        .bearer_auth(&token)
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("Failed to unlink Telegram: {}", e))?;
-    if resp.status().as_u16() == 401 {
-        if let Some(fresh) = force_refresh_token(&gw).await {
-            resp = client
-                .post(&url)
-                .bearer_auth(&fresh)
-                .header("Accept", "application/json")
-                .send()
-                .await
-                .map_err(|e| format!("Failed to unlink Telegram: {}", e))?;
-        }
-    }
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/connectors/telegram/unlink", gw);
+        Ok(client.post(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| format!("Failed to unlink Telegram: {}", e))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -3575,14 +3038,12 @@ mod tests {
             send_res.error
         );
 
-        let (gw, token) = resolve_gateway_and_token(None)
-            .await
-            .expect("resolve gateway/token");
+        let gw = resolve_gateway_url(None).await;
 
         let sse_report = if let Some(assistant_id) = send_res.assistant_message_id.clone() {
             tokio::time::timeout(
                 Duration::from_secs(120),
-                consume_chat_turn_sse(&gw, &token, &assistant_id, Some("0-0"), |_| {}),
+                consume_chat_turn_sse(&gw, &assistant_id, Some("0-0"), |_| {}),
             )
             .await
             .expect("SSE stream timed out before self-closing")
@@ -3771,18 +3232,18 @@ mod tests {
         );
 
         // (3a) Extra field on POST /v1/conversations -> 422
-        let client = build_http_client().expect("build http client");
-        let extra_field_resp = client
-            .post(format!("{}/v1/conversations", gw))
-            .bearer_auth(&token)
-            .json(&json!({
-                "title": "Desktop Extra Field Check",
-                "primary_surface": "desktop",
-                "surface": "desktop"
-            }))
-            .send()
-            .await
-            .expect("POST /v1/conversations extra-field request error");
+        let extra_field_resp = send_authed_raw(&gw, || {
+            let client = http_client()?;
+            Ok(client
+                .post(format!("{}/v1/conversations", gw))
+                .json(&json!({
+                    "title": "Desktop Extra Field Check",
+                    "primary_surface": "desktop",
+                    "surface": "desktop"
+                })))
+        })
+        .await
+        .expect("POST /v1/conversations extra-field request error");
         let extra_field_status = extra_field_resp.status().as_u16();
         let extra_field_body = extra_field_resp.text().await.unwrap_or_default();
         println!(
@@ -4091,14 +3552,12 @@ mod tests {
         .expect("POST /v1/chat/send with attachments failed");
         println!("SEND_RES={:?}", send_res);
 
-        let (gw, token) = resolve_gateway_and_token(None)
-            .await
-            .expect("resolve gateway/token");
+        let gw = resolve_gateway_url(None).await;
 
         let sse_res = if let Some(asst_id) = send_res.assistant_message_id.clone() {
             tokio::time::timeout(
                 Duration::from_secs(120),
-                consume_chat_turn_sse(&gw, &token, &asst_id, Some("0-0"), |_| {}),
+                consume_chat_turn_sse(&gw, &asst_id, Some("0-0"), |_| {}),
             )
             .await
             .expect("SSE stream timed out")

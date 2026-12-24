@@ -1,18 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ChevronLeft,
-  ChevronRight,
-  Download,
-  Info,
-  Play,
-  RefreshCw,
-  Search,
-  ShoppingBag,
-  Star,
-  Trash2,
-  Wrench,
-  X,
-} from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, Info, Play, Trash2, X } from 'lucide-react';
 import {
   DAppIcon,
   DSlideOver,
@@ -22,18 +9,27 @@ import {
 } from '@imperal/ui-kit';
 import { ApiRequestError, api } from '../../lib/api';
 import { invokeCommand, isTauriRuntime } from '../../lib/bridge';
+import { extractDeclarativeUiNode, filterMarketplaceCatalogApps, filterMarketplaceCategories, mergeMarketplaceCatalogApps } from '@imperal/ui-kit/shell';
+import { UiAlert, UiEmpty, formatIsoShort, useI18n } from '../../lib/ui-helpers';
 import {
-  extractDeclarativeUiNode,
-  filterMarketplaceCatalogApps,
-  filterMarketplaceCategories,
-  mergeMarketplaceCatalogApps,
-} from '@imperal/ui-kit/shell';
-import { UiAlert, UiBadge, UiEmpty, formatIsoShort, useI18n } from '../../lib/ui-helpers';
-import type {
-  ExtensionApp,
-  MarketplaceCategoryCount,
-  MarketplaceReview,
-} from '../../types';
+  AppCard,
+  AppCardButton,
+  AppCardConfirmButton,
+  formatInstalls,
+  humanizeCategory,
+  pricingLabel,
+} from '../../components/AppCard';
+import {
+  CatalogChips,
+  CatalogGrid,
+  CatalogPage,
+  CatalogSelect,
+  CatalogSkeleton,
+  CatalogToolbar,
+} from '../../components/CatalogPage';
+import type { ExtensionApp, MarketplaceCategoryCount, MarketplaceReview } from '@imperal/ui-kit/work';
+import { tx } from '../../lib/i18n';
+import { Button } from '@imperal/ui-kit/controls';
 
 interface MarketplaceTabProps {
   apps: ExtensionApp[];
@@ -60,11 +56,6 @@ function isAppInstalled(app: ExtensionApp): boolean {
   return Boolean(app.is_installed ?? app.installed);
 }
 
-function formatInstalls(count: number): string {
-  if (!Number.isFinite(count) || count <= 0) return '0';
-  if (count >= 1000) return `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k`;
-  return String(count);
-}
 
 function formatErrorMessage(err: unknown, fallback404: string): string {
   if (err instanceof ApiRequestError && err.status === 404) {
@@ -108,6 +99,27 @@ export function MarketplaceTab({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailReviews, setDetailReviews] = useState<MarketplaceReview[]>([]);
   const [detailError, setDetailError] = useState<string | null>(null);
+  // Uninstall in the drawer asks twice: first click arms it for 5 s, second click uninstalls
+  const [detailConfirmUninstall, setDetailConfirmUninstall] = useState(false);
+  const detailConfirmRef = useRef(false);
+  const detailConfirmTimer = useRef<number | null>(null);
+  const armDetailConfirm = useCallback((armed: boolean) => {
+    detailConfirmRef.current = armed;
+    setDetailConfirmUninstall(armed);
+    if (detailConfirmTimer.current) window.clearTimeout(detailConfirmTimer.current);
+    detailConfirmTimer.current = armed
+      ? window.setTimeout(() => {
+          detailConfirmRef.current = false;
+          setDetailConfirmUninstall(false);
+        }, 5000)
+      : null;
+  }, []);
+  useEffect(
+    () => () => {
+      if (detailConfirmTimer.current) window.clearTimeout(detailConfirmTimer.current);
+    },
+    []
+  );
 
   // Active Extension Running via DeclarativeRenderer
   const [activeApp, setActiveApp] = useState<ExtensionApp | null>(null);
@@ -279,6 +291,7 @@ export function MarketplaceTab({
   };
 
   const handleOpenDetails = async (app: ExtensionApp) => {
+    armDetailConfirm(false);
     setDetailApp(app);
     setDetailLoading(true);
     setDetailError(null);
@@ -347,7 +360,7 @@ export function MarketplaceTab({
       } else {
         setActiveUINode(null);
         setStatusMessage({
-          text: `${title}: ${locale === 'ru' ? 'нет декларативного UI-экрана.' : 'returned no declarative UI payload.'}`,
+          text: `${title}: ${tx('marketplaceTab.returned_no_declarative_ui_payload')}`,
           isError: true,
         });
       }
@@ -432,8 +445,7 @@ export function MarketplaceTab({
       detailApp.developer_nickname ||
       detailApp.developer_id ||
       'Imperal';
-    const pricingLabel =
-      detailApp.pricing_model === 'free' ? t('apps.free') : detailApp.pricing_model || t('apps.paid');
+    const priceText = pricingLabel(detailApp.pricing_model);
     const children: UINode[] = [];
 
     if (detailError) {
@@ -524,7 +536,7 @@ export function MarketplaceTab({
                   id: 'badge-price',
                   type: 'badge',
                   props: {
-                    label: pricingLabel,
+                    label: priceText,
                     color: detailApp.pricing_model === 'free' ? 'green' : 'purple',
                     size: 'sm',
                   },
@@ -565,7 +577,11 @@ export function MarketplaceTab({
                   id: 'detail-btn-install',
                   type: 'button',
                   props: {
-                    label: detailInstalled ? t('apps.uninstall') : t('apps.install'),
+                    label: detailInstalled
+                      ? detailConfirmUninstall
+                        ? tx('marketplaceTab.confirm_uninstall')
+                        : t('apps.uninstall')
+                      : t('apps.install'),
                     variant: detailInstalled ? 'danger' : 'primary',
                     size: 'sm',
                     loading: installingId === detailApp.app_id,
@@ -634,7 +650,7 @@ export function MarketplaceTab({
     }
     if (detailApp.updated_at || detailApp.created_at) {
       kvItems.push({
-        key: locale === 'ru' ? 'Обновлено' : 'Updated',
+        key: tx('marketplaceTab.updated'),
         value: formatIsoShort(detailApp.updated_at || detailApp.created_at),
       });
     }
@@ -774,6 +790,7 @@ export function MarketplaceTab({
     };
   }, [
     detailApp,
+    detailConfirmUninstall,
     detailError,
     detailInstalled,
     detailLoading,
@@ -787,10 +804,17 @@ export function MarketplaceTab({
     (action: UIAction) => {
       if (!detailApp) return;
       if (action.function === 'close_detail') {
+        armDetailConfirm(false);
         setDetailApp(null);
         return;
       }
       if (action.function === 'toggle_install') {
+        const installedNow = installedIds.has(detailApp.app_id) || isAppInstalled(detailApp);
+        if (installedNow && !detailConfirmRef.current) {
+          armDetailConfirm(true);
+          return;
+        }
+        armDetailConfirm(false);
         void handleInstallToggle(detailApp);
         return;
       }
@@ -812,85 +836,60 @@ export function MarketplaceTab({
         }
       }
     },
-    [detailApp]
+    [detailApp, installedIds, armDetailConfirm]
   );
 
   return (
-    <div className="max-w-6xl mx-auto flex flex-col gap-5">
-      {/* Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="h-9 w-9 rounded-xl bg-[var(--imp-color-primary)]/14 border border-[var(--imp-color-primary)]/30 flex items-center justify-center text-primary shrink-0">
-            <ShoppingBag className="h-4 w-4" />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-base font-semibold tracking-tight text-body">
-                {t('apps.tab_marketplace')}
-              </h2>
-              <UiBadge label={`${total} ${t('apps.catalog_count')}`} variant="default" />
-            </div>
-            <p className="text-xs text-muted truncate">
-              {locale === 'ru'
-                ? 'Официальный каталог расширений и коннекторов Imperal'
-                : 'Official Imperal catalog of extensions and system connectors'}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 sm:flex-none sm:w-64 min-w-[180px]">
-            <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-muted pointer-events-none" />
-            <input
-              type="text"
-              placeholder={t('apps.search')}
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              className="w-full rounded-lg border border-hair bg-panel py-1.5 pl-9 pr-8 text-xs text-body placeholder:text-muted focus:border-[var(--imp-color-primary)] focus:outline-none"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => setSearchInput('')}
-                aria-label={t('apps.close')}
-                className="absolute right-2.5 top-2 text-muted hover:text-body"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-
-          <label className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-panel px-2.5 py-1.5 text-xs text-muted">
-            <span className="shrink-0">{t('apps.sort_label')}:</span>
-            <select
+    <CatalogPage
+      testId="apps-marketplace"
+      toolbar={
+        <CatalogToolbar
+          search={searchInput}
+          onSearch={setSearchInput}
+          placeholder={t('apps.search')}
+          clearLabel={t('apps.close')}
+          filters={
+            <CatalogSelect<MarketplaceSort>
+              label={t('apps.sort_label')}
               value={sort}
-              onChange={(e) => {
+              onChange={(next) => {
                 setPage(1);
-                setSort(e.target.value as MarketplaceSort);
+                setSort(next);
               }}
-              aria-label={t('apps.sort_label')}
-              className="bg-transparent text-xs font-medium text-body focus:outline-none cursor-pointer"
-            >
-              <option value="installs">{t('apps.sort_installs')}</option>
-              <option value="actions">{t('apps.sort_actions')}</option>
-              <option value="rating">{t('apps.sort_rating')}</option>
-              <option value="newest">{t('apps.sort_newest')}</option>
-              <option value="name">{t('apps.sort_name')}</option>
-            </select>
-          </label>
-
-          <button
-            type="button"
-            onClick={() => void loadCatalogPage()}
-            disabled={loadingCatalog}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-panel px-3 py-1.5 text-xs text-muted hover:text-body transition-colors disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
-            <span>{t('apps.refresh')}</span>
-          </button>
-        </div>
-      </div>
-
+              options={[
+                { value: 'installs', label: t('apps.sort_installs') },
+                { value: 'actions', label: t('apps.sort_actions') },
+                { value: 'rating', label: t('apps.sort_rating') },
+                { value: 'newest', label: t('apps.sort_newest') },
+                { value: 'name', label: t('apps.sort_name') },
+              ]}
+            />
+          }
+          onRefresh={() => void loadCatalogPage()}
+          refreshing={loadingCatalog}
+          refreshLabel={t('apps.refresh')}
+        />
+      }
+      chips={
+        <CatalogChips
+          active={activeCategory}
+          onChange={(id) => {
+            setPage(1);
+            setActiveCategory(id);
+          }}
+          items={[
+            { id: 'all', label: t('apps.all_categories'), count: activeCategory === 'all' ? total : undefined },
+            ...categories.map((cat) => ({
+              id: cat.category,
+              label: cat.name || humanizeCategory(cat.category),
+              count: cat.count,
+              icon: cat.icon,
+              title: cat.description || cat.name || cat.category,
+            })),
+          ]}
+        />
+      }
+    >
       {statusMessage && (
         <UiAlert
           variant={statusMessage.isError ? 'error' : 'info'}
@@ -901,8 +900,8 @@ export function MarketplaceTab({
 
       {/* Active Declarative Extension Runner */}
       {activeApp && (
-        <div className="rounded-2xl border border-hair bg-panel p-5 flex flex-col gap-4 shadow-lg">
-          <div className="flex items-center justify-between gap-3 border-b border-hair pb-3">
+        <div className="surface-overlay border p-5 flex flex-col gap-4">
+          <div className="flex items-center justify-between gap-3 border-b divide-hairline pb-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <DAppIcon
                 node={{
@@ -918,25 +917,22 @@ export function MarketplaceTab({
                 <div className="text-sm font-semibold text-body truncate">
                   {getAppTitle(activeApp)}
                 </div>
-                <div className="text-[11px] font-mono text-muted truncate">
-                  {activeApp.app_id}
-                </div>
+                <div className="text-xs text-muted truncate">{activeApp.app_id}</div>
               </div>
             </div>
-            <button
-              type="button"
+            <Button
               onClick={() => {
                 setActiveApp(null);
                 setActiveUINode(null);
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-hair bg-app px-2.5 py-1 text-xs text-muted hover:text-body"
+              size="xs"
             >
               <X className="h-3.5 w-3.5" />
               <span>{t('apps.close')}</span>
-            </button>
+            </Button>
           </div>
 
-          <div className="min-h-[150px] p-4 bg-app rounded-xl border border-hair">
+          <div className="min-h-[150px] p-4 surface border">
             {appLoading ? (
               <div className="flex items-center justify-center h-32 text-xs text-muted">
                 {t('apps.loading_details')}
@@ -945,233 +941,129 @@ export function MarketplaceTab({
               <DeclarativeRenderer node={activeUINode} onAction={handleAppAction} />
             ) : (
               <div className="text-xs text-muted">
-                {locale === 'ru' ? 'Нет декларативного экрана.' : 'No UI schema returned.'}
+                {tx('marketplaceTab.no_ui_schema_returned')}
               </div>
             )}
           </div>
         </div>
       )}
 
-      {/* Category Pills */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar border-b border-hair">
-        <button
-          type="button"
-          onClick={() => {
-            setPage(1);
-            setActiveCategory('all');
-          }}
-          className={`shrink-0 inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors mb-1.5 ${
-            activeCategory === 'all'
-              ? 'bg-primary text-[var(--imp-color-text-on-primary)] font-semibold'
-              : 'bg-panel border border-hair text-muted hover:text-body'
-          }`}
-        >
-          <span>{t('apps.all_categories')}</span>
-          <span className="text-[10px] font-mono opacity-80">{total}</span>
-        </button>
-
-        {categories.map((cat) => {
-          const active = activeCategory === cat.category;
-          return (
-            <button
-              key={cat.category}
-              type="button"
-              onClick={() => {
-                setPage(1);
-                setActiveCategory(cat.category);
-              }}
-              title={cat.description || cat.name || cat.category}
-              className={`shrink-0 inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors mb-1.5 ${
-                active
-                  ? 'bg-primary text-[var(--imp-color-text-on-primary)] font-semibold'
-                  : 'bg-panel border border-hair text-muted hover:text-body'
-              }`}
-            >
-              {cat.icon && <span aria-hidden="true">{cat.icon}</span>}
-              <span>{cat.name || cat.category}</span>
-              <span className="text-[10px] font-mono opacity-75">{cat.count}</span>
-            </button>
-          );
-        })}
-      </div>
-
       {/* Catalog Grid */}
       {loadingCatalog && catalogApps.length === 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {Array.from({ length: 6 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="h-44 rounded-xl border border-hair bg-panel/70 animate-pulse p-4"
-            />
-          ))}
-        </div>
+        <CatalogSkeleton />
       ) : catalogApps.length === 0 ? (
         <UiEmpty
           title={t('apps.empty_marketplace')}
           description={
-            locale === 'ru'
-              ? 'Попробуйте изменить поисковый запрос или выбрать другую категорию.'
-              : 'Try adjusting your search query or switching category filters.'
+            tx('marketplaceTab.try_adjusting_your_search_query')
           }
         />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <CatalogGrid>
           {catalogApps.map((app) => {
             const title = getAppTitle(app);
-            const summary = getAppSummary(app);
             const installed = installedIds.has(app.app_id) || isAppInstalled(app);
             const isFree = (app.pricing_model || 'free') === 'free';
             const devName = app.developer_name || app.developer_nickname || '';
+            const busy = installingId === app.app_id;
 
             return (
-              <div
+              <AppCard
                 key={app.app_id}
-                className="group relative flex flex-col justify-between rounded-xl border border-hair bg-panel p-4 transition-all hover:border-[var(--imp-color-primary)]/45"
-              >
-                <div className="flex flex-col gap-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenDetails(app)}
-                      className="flex items-start gap-2.5 min-w-0 text-left focus:outline-none"
-                    >
-                      <DAppIcon
-                        node={{
-                          id: `mp-icon-${app.app_id}`,
-                          type: 'appicon',
-                          props: {
-                            app_id: app.app_id,
-                            display_name: title,
-                          },
-                        }}
-                      />
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-body truncate group-hover:text-primary transition-colors">
-                          {title}
-                        </div>
-                        <div className="text-[11px] font-mono text-muted truncate mt-0.5">
-                          {devName ? `${devName} · ${app.app_id}` : app.app_id}
-                        </div>
-                      </div>
-                    </button>
-
-                    {installed ? (
-                      <UiBadge label={t('apps.installed_badge')} variant="primary" />
-                    ) : (
-                      <UiBadge
-                        label={isFree ? t('apps.free') : app.pricing_model}
-                        variant={isFree ? 'success' : 'info'}
-                      />
-                    )}
-                  </div>
-
-                  <p className="text-xs text-muted line-clamp-2 leading-relaxed min-h-[2.25rem]">
-                    {summary || (locale === 'ru' ? 'Описание отсутствует' : 'No description provided')}
-                  </p>
-
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-subtle">
-                    <span className="inline-flex items-center gap-1 rounded bg-app px-2 py-0.5 border border-hair text-muted">
-                      {app.category_icon && <span aria-hidden="true">{app.category_icon}</span>}
-                      <span>{app.category_name || app.category || 'tool'}</span>
-                    </span>
-                    <span className="inline-flex items-center gap-1 font-mono">
-                      <Download className="h-3 w-3" />
-                      {formatInstalls(app.install_count)}
-                    </span>
-                    {app.avg_rating > 0 && (
-                      <span className="inline-flex items-center gap-0.5 font-mono text-body">
-                        <Star className="h-3 w-3 text-amber-400 fill-amber-400" />
-                        {app.avg_rating.toFixed(1)}
-                      </span>
-                    )}
-                    {typeof app.tool_count === 'number' && app.tool_count > 0 && (
-                      <span className="inline-flex items-center gap-1 font-mono">
-                        <Wrench className="h-3 w-3" />
-                        {app.tool_count}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="mt-4 flex items-center justify-between gap-2 border-t border-hair pt-3">
-                  <button
-                    type="button"
+                icon={
+                  <DAppIcon
+                    node={{
+                      id: `mp-icon-${app.app_id}`,
+                      type: 'appicon',
+                      props: { app_id: app.app_id, display_name: title },
+                    }}
+                  />
+                }
+                title={title}
+                subtitle={devName ? `${devName} · ${app.app_id}` : app.app_id}
+                onHeaderClick={() => void handleOpenDetails(app)}
+                status={
+                  installed
+                    ? { label: t('apps.installed_badge'), tone: 'primary' }
+                    : { label: pricingLabel(app.pricing_model), tone: isFree ? 'success' : 'info' }
+                }
+                description={getAppSummary(app)}
+                descriptionFallback={tx('marketplaceTab.no_description_provided')}
+                meta={{
+                  category: {
+                    label: app.category_name || humanizeCategory(app.category || 'tool'),
+                    icon: app.category_icon,
+                  },
+                  installs: formatInstalls(app.install_count),
+                  installsTitle: t('apps.installs_count'),
+                  rating: app.avg_rating,
+                  ratingTitle: app.review_count ? `${app.review_count} ${t('apps.reviews')}` : undefined,
+                  tools: typeof app.tool_count === 'number' ? app.tool_count : undefined,
+                  toolsTitle: t('apps.tools'),
+                }}
+                secondary={
+                  <AppCardButton
+                    label={t('apps.details')}
+                    icon={<Info className="h-3 w-3 text-primary" />}
                     onClick={() => void handleOpenDetails(app)}
-                    className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2.5 py-1 text-xs font-medium text-muted hover:text-body transition-colors"
-                  >
-                    <Info className="h-3 w-3 text-primary" />
-                    <span>{t('apps.details')}</span>
-                  </button>
-
-                  <div className="flex items-center gap-1.5">
-                    {installed && (
-                      <button
-                        type="button"
+                  />
+                }
+                primary={
+                  installed ? (
+                    <>
+                      <AppCardConfirmButton
+                        label={t('apps.uninstall')}
+                        confirmLabel={tx('marketplaceTab.confirm_uninstall')}
+                        icon={<Trash2 className="h-3 w-3" />}
+                        onConfirm={() => void handleInstallToggle(app)}
+                        busy={busy}
+                      />
+                      <AppCardButton
+                        variant="primary"
+                        label={t('apps.open')}
+                        icon={<Play className="h-3 w-3" />}
                         onClick={() => void handleOpenApp(app)}
-                        className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2.5 py-1 text-xs font-medium text-body hover:border-[var(--imp-color-primary)] transition-colors"
-                      >
-                        <Play className="h-3 w-3 text-primary" />
-                        <span>{t('apps.open')}</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
+                      />
+                    </>
+                  ) : (
+                    <AppCardButton
+                      variant="primary"
+                      label={t('apps.install')}
+                      icon={<Download className="h-3 w-3" />}
                       onClick={() => void handleInstallToggle(app)}
-                      disabled={installingId === app.app_id}
-                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
-                        installed
-                          ? 'border border-hair bg-app text-[var(--imp-color-danger)] hover:bg-[var(--imp-color-danger)]/10'
-                          : 'bg-primary text-[var(--imp-color-text-on-primary)] font-semibold hover:opacity-90'
-                      }`}
-                    >
-                      {installingId === app.app_id ? (
-                        <RefreshCw className="h-3 w-3 animate-spin" />
-                      ) : installed ? (
-                        <>
-                          <Trash2 className="h-3 w-3" />
-                          <span>{t('apps.uninstall')}</span>
-                        </>
-                      ) : (
-                        <>
-                          <Download className="h-3 w-3" />
-                          <span>{t('apps.install')}</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
+                      busy={busy}
+                    />
+                  )
+                }
+              />
             );
           })}
-        </div>
+        </CatalogGrid>
       )}
 
       {/* Pagination */}
       {pages > 1 && (
-        <div className="flex items-center justify-between gap-3 border-t border-hair pt-4">
-          <div className="text-xs text-muted font-mono">
+        <div className="flex items-center justify-between gap-3 border-t divide-hairline pt-4">
+          <div className="text-xs text-muted tabular-nums">
             {t('apps.page_of')} {page} / {pages} · {total} {t('apps.catalog_count')}
           </div>
           <div className="flex items-center gap-2">
-            <button
-              type="button"
+            <Button
               disabled={page <= 1 || loadingCatalog}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
-              className="inline-flex items-center gap-1 rounded-lg border border-hair bg-panel px-3 py-1.5 text-xs font-medium text-body hover:border-[var(--imp-color-primary)] disabled:opacity-40 transition-colors"
+              size="xs"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
               <span>{t('apps.prev_page')}</span>
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
               disabled={page >= pages || loadingCatalog}
               onClick={() => setPage((p) => Math.min(pages, p + 1))}
-              className="inline-flex items-center gap-1 rounded-lg border border-hair bg-panel px-3 py-1.5 text-xs font-medium text-body hover:border-[var(--imp-color-primary)] disabled:opacity-40 transition-colors"
+              size="xs"
             >
               <span>{t('apps.next_page')}</span>
               <ChevronRight className="h-3.5 w-3.5" />
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -1180,6 +1072,6 @@ export function MarketplaceTab({
       {detailSlideOverNode && (
         <DSlideOver node={detailSlideOverNode} onAction={handleDetailSlideOverAction} />
       )}
-    </div>
+    </CatalogPage>
   );
 }

@@ -1,4 +1,4 @@
-import { gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
+import { applyBrowserAuthHeader, gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
 import { getClientSurface } from '../features/mobile/platform';
 import {
   buildDeviceIdentityHeaders,
@@ -27,10 +27,79 @@ import {
 import {
   filterMarketplaceCatalogApps,
   filterMarketplaceCategories,
+  type BellNotification,
 } from '@imperal/ui-kit/shell';
 
-export const DEFAULT_GATEWAY_URL = 'https://auth.imperal.io';
-export const DEFAULT_PANEL_URL = 'https://panel.imperal.io';
+export type { BellNotification };
+
+function isDoorMissing(err: ApiRequestError): boolean {
+  return err.status === 404 || err.status === 405 || err.status === 501;
+}
+
+export function normalizeBellNotification(raw: unknown): BellNotification | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+  const title = str(r.title);
+  const body = str(r.body);
+  const message = title ? (body && body !== title ? `${title} - ${body}` : title) : str(r.message);
+  if (!message) return null;
+  const target = r.target && typeof r.target === 'object' ? (r.target as Record<string, unknown>) : {};
+  const meta = r.meta && typeof r.meta === 'object' ? (r.meta as Record<string, unknown>) : {};
+  if (title) {
+    const t: Record<string, unknown> = {};
+    if (str(target.app_id)) t.app_id = str(target.app_id);
+    if (str(target.url)) t.url = str(target.url);
+    if (target.share && typeof target.share === 'object') t.share = target.share;
+    if (typeof target.rule_id === 'number') t.rule_id = target.rule_id;
+    return {
+      ...(typeof r.seq === 'number' ? { seq: r.seq } : {}),
+      ...(str(r.id) || typeof r.id === 'number' ? { id: String(r.id) } : {}),
+      ...(str(r.kind) ? { kind: str(r.kind) } : {}),
+      title,
+      ...(body ? { body } : {}),
+      ...(Object.keys(t).length ? { target: t as BellNotification['target'] } : {}),
+      seen: r.seen_at != null,
+      message,
+      timestamp: str(r.created_at) || str(r.timestamp),
+      extension_id: str(target.app_id) || str(r.extension_id),
+      channel: str(r.kind) || str(r.channel),
+      chips: (Array.isArray(r.chips) ? r.chips : Array.isArray(meta.chips) ? meta.chips : [])
+        .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
+        .filter((c) => typeof c.label === 'string' && c.label)
+        .map((c) => ({
+          label: String(c.label),
+          kind: typeof c.kind === 'string' ? c.kind : '',
+          ...(typeof c.value === 'number' ? { value: c.value } : {}),
+        })),
+      ...(str(r.status) ? { status: str(r.status) } : typeof meta.status === 'string' ? { status: meta.status } : {}),
+    };
+  }
+  const chips = (Array.isArray(meta.chips) ? meta.chips : [])
+    .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
+    .filter((c) => typeof c.label === 'string' && c.label)
+    .map((c) => ({
+      label: String(c.label),
+      kind: typeof c.kind === 'string' ? c.kind : '',
+      ...(typeof c.value === 'number' ? { value: c.value } : {}),
+    }));
+  return {
+    message,
+    timestamp: typeof r.timestamp === 'string' ? r.timestamp : '',
+    extension_id: typeof r.extension_id === 'string' ? r.extension_id : '',
+    channel: typeof r.channel === 'string' ? r.channel : '',
+    chips,
+    ...(typeof meta.status === 'string' ? { status: meta.status } : {}),
+  };
+}
+
+import {
+  DEFAULT_GATEWAY_URL,
+  DEFAULT_PANEL_URL,
+  normalizeGatewayBaseUrl,
+} from './imperalConfig';
+
+export { DEFAULT_GATEWAY_URL, DEFAULT_PANEL_URL };
 
 export class ApiRequestError extends Error {
   status: number;
@@ -95,16 +164,7 @@ class ApiClient {
   setBaseUrl(url: string) {
     const trimmed = url.trim().replace(/\/+$/, '');
     if (!trimmed) return;
-    const parsed = new URL(trimmed);
-    const isHttps = parsed.protocol === 'https:';
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-    const isLoopbackHttp =
-      parsed.protocol === 'http:' &&
-      (host === 'localhost' || host === '127.0.0.1' || host === '::1');
-    if (!isHttps && !isLoopbackHttp) {
-      throw new Error('Gateway URL must use HTTPS (or HTTP only for localhost)');
-    }
-    this.baseUrl = trimmed;
+    this.baseUrl = normalizeGatewayBaseUrl(trimmed);
   }
 
   getBaseUrl(): string {
@@ -133,23 +193,25 @@ class ApiClient {
     return null;
   }
 
-  private async request<T = unknown>(path: string, options: RequestInit = {}): Promise<T> {
+  private async request<T = unknown>(
+    path: string,
+    options: RequestInit & { silent?: boolean } = {}
+  ): Promise<T> {
+    const { silent: _silent, ...fetchOptions } = options;
     const deviceHeaders = buildDeviceIdentityHeaders();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       'X-Imperal-Surface': getClientSurface(),
       ...deviceHeaders,
-      ...((options.headers as Record<string, string>) || {}),
+      ...((fetchOptions.headers as Record<string, string>) || {}),
     };
 
-    if (this.token && !headers['Authorization']) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
+    applyBrowserAuthHeader(headers, this.token);
 
     const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
     const response = await gatewayFetch(url, {
-      ...options,
+      ...fetchOptions,
       headers,
     });
 
@@ -196,6 +258,16 @@ class ApiClient {
   }
 
   async loginWithPassword(email: string, password: string): Promise<AuthTokenResponse> {
+    if (isTauriEnvironment()) {
+      // Zero-trust: login executes in Rust (`auth.rs`), sealing tokens directly in OS Keychain.
+      await invokeCommand('auth_login_password', {
+        email,
+        password,
+        gateway_url: this.baseUrl,
+      });
+      this.setToken(null);
+      return { access_token: '', refresh_token: '' };
+    }
     const identity: DeviceIdentityPayload = getDeviceIdentitySync();
     const kind = clientKindOf(identity);
     return this.request<AuthTokenResponse>('/v1/auth/login', {
@@ -220,7 +292,15 @@ class ApiClient {
     return this.loginWithPassword(email, password);
   }
 
-  async startDeviceFlow(): Promise<DeviceAuthResponse> {
+  async startDeviceFlow(account?: string): Promise<DeviceAuthResponse> {
+    const cleanAccount = (account || '').trim().slice(0, 254);
+    if (isTauriEnvironment()) {
+      // Zero-trust: PKCE verifier stays in Rust (`auth.rs`).
+      return invokeCommand<DeviceAuthResponse>('auth_start_device_flow', {
+        gateway_url: this.baseUrl,
+        ...(cleanAccount ? { account: cleanAccount } : {}),
+      });
+    }
     const { verifier, challenge } = await this.generatePkce();
     const identity: DeviceIdentityPayload = getDeviceIdentitySync();
     const kind = clientKindOf(identity);
@@ -230,6 +310,7 @@ class ApiClient {
         code_challenge: challenge,
         code_challenge_method: 'S256',
         ...(kind ? { client_kind: kind } : {}),
+        ...(cleanAccount ? { account: cleanAccount } : {}),
         surface: getClientSurface(),
         client_name: identity.device_name,
         device_type: identity.device_type,
@@ -245,6 +326,24 @@ class ApiClient {
   }
 
   async pollDeviceToken(deviceCode: string, codeVerifier: string): Promise<{ pending: boolean; tokens?: AuthTokenResponse; error?: string }> {
+    if (isTauriEnvironment()) {
+      const res = await invokeCommand<{
+        pending: boolean;
+        signed_in: boolean;
+        error?: string | null;
+      }>('auth_poll_device_token', {
+        device_code: deviceCode,
+        gateway_url: this.baseUrl,
+      });
+      if (res.signed_in) {
+        this.setToken(null);
+        return { pending: false, tokens: { access_token: '', refresh_token: '' } };
+      }
+      if (res.pending) {
+        return { pending: true, error: res.error || undefined };
+      }
+      return { pending: false, error: res.error || 'Device flow failed' };
+    }
     const url = `${this.baseUrl}/v1/auth/cli/device/token`;
     const identity: DeviceIdentityPayload = getDeviceIdentitySync();
     const response = await gatewayFetch(url, {
@@ -379,8 +478,10 @@ class ApiClient {
     };
   }
 
-  async getWallet(): Promise<{ balance: number; plan: string; status: string; cap: number; included_tokens: number; balance_tokens?: number }> {
-    const res = await this.request<Record<string, unknown>>('/v1/billing/wallet');
+  async getWallet(opts?: { silent?: boolean }): Promise<{ balance: number; plan: string; status: string; cap: number; included_tokens: number; balance_tokens?: number }> {
+    const res = await this.request<Record<string, unknown>>('/v1/billing/wallet', {
+      silent: opts?.silent,
+    });
     const balance = typeof res.balance === 'number' ? res.balance : (typeof res.balance_tokens === 'number' ? res.balance_tokens : 0);
     return {
       balance,
@@ -390,6 +491,33 @@ class ApiClient {
       included_tokens: (res.included_tokens as number) || 500000,
       balance_tokens: balance,
     };
+  }
+
+  async createBillingCheckoutSession(
+    plan: string,
+    period: string = 'monthly'
+  ): Promise<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }> {
+    const payload = { plan: plan.trim().toLowerCase(), period: period.trim().toLowerCase() || 'monthly' };
+    try {
+      return await this.request<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }>(
+        '/v1/billing/checkout',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      );
+    } catch (err) {
+      if (err instanceof ApiRequestError && (err.status === 404 || err.status === 405)) {
+        return await this.request<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }>(
+          '/v1/billing/subscribe',
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        );
+      }
+      throw err;
+    }
   }
 
   async getActiveSessions(): Promise<Array<{ id: string; slot_id: string; repo_key: string; title: string; kind?: string; status?: 'active' | 'idle' | 'stopped' | 'running' | 'completed' | 'paused'; started?: string; terminal_online?: boolean }>> {
@@ -566,9 +694,7 @@ class ApiClient {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     };
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
+    applyBrowserAuthHeader(headers, this.token);
 
     const resp = await gatewayFetch(`${this.baseUrl}/v1/extensions/file-reader/call`, {
       method: 'POST',
@@ -731,9 +857,7 @@ class ApiClient {
     const headers: Record<string, string> = {
       Accept: 'text/event-stream',
     };
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
+    applyBrowserAuthHeader(headers, this.token);
 
     try {
       while (true) {
@@ -748,7 +872,7 @@ class ApiClient {
         if (response.status === 401) {
           const fresh = await this.refreshTokenOnUnauthorized();
           if (fresh) {
-            headers['Authorization'] = `Bearer ${fresh}`;
+            applyBrowserAuthHeader(headers, fresh, { overwrite: true });
             response = await fetch(url, {
               method: 'GET',
               headers,
@@ -914,9 +1038,7 @@ class ApiClient {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream, application/json',
     };
-    if (this.token) {
-      headers['Authorization'] = `Bearer ${this.token}`;
-    }
+    applyBrowserAuthHeader(headers, this.token);
 
     try {
       let response = await fetch(url, {
@@ -929,7 +1051,7 @@ class ApiClient {
       if (response.status === 401) {
         const fresh = await this.refreshTokenOnUnauthorized();
         if (fresh) {
-          headers['Authorization'] = `Bearer ${fresh}`;
+          applyBrowserAuthHeader(headers, fresh, { overwrite: true });
           response = await fetch(url, {
             method: 'POST',
             headers,
@@ -1302,6 +1424,61 @@ class ApiClient {
     return { ok: true };
   }
 
+  async getMySettings(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/v1/me/settings', { method: 'GET' });
+  }
+
+  async updateMySettings(patch: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/v1/me/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  /**
+   * Canonical one-bell notification feed (`GET /v1/me/notifications`), shared with Panel & Desktop.
+   */
+  async listMyNotifications(
+    limit = 30,
+    options?: { before?: number }
+  ): Promise<{ available: boolean; items: BellNotification[]; unseen: number }> {
+    try {
+      const before = typeof options?.before === 'number' ? `&before=${options.before}` : '';
+      const body = await this.request<{ items?: unknown[]; unseen?: number }>(
+        `/v1/me/notifications?limit=${Math.max(1, Math.min(limit, 200))}${before}`
+      );
+      const items = (Array.isArray(body?.items) ? body.items : [])
+        .map(normalizeBellNotification)
+        .filter((n): n is BellNotification => n !== null);
+      return { available: true, items, unseen: Math.max(0, Number(body?.unseen) || 0) };
+    } catch (err) {
+      if (err instanceof ApiRequestError && isDoorMissing(err)) {
+        return { available: false, items: [], unseen: 0 };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Marks the account notification bell seen (`POST /v1/me/notifications/seen`).
+   */
+  async markMyNotificationsSeen(): Promise<void> {
+    try {
+      await this.request('/v1/me/notifications/seen', { method: 'POST' });
+    } catch (err) {
+      if (err instanceof ApiRequestError && isDoorMissing(err)) return;
+      throw err;
+    }
+  }
+
+  async gateway<T = unknown>(
+    path: string,
+    options: RequestInit & { silent?: boolean } = {}
+  ): Promise<T> {
+    const { silent: _silent, ...init } = options;
+    return this.request<T>(path, init);
+  }
+
   async listVoices(): Promise<unknown> {
     return this.request('/v1/voice/voices');
   }
@@ -1326,19 +1503,19 @@ class ApiClient {
     const form = new FormData();
     form.append('audio', blob, filename);
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-    let response = await fetch(`${this.baseUrl}/v1/voice/stt`, {
+    applyBrowserAuthHeader(headers, this.token);
+    let response = await gatewayFetch(`${this.baseUrl}/v1/voice/stt`, {
       method: 'POST',
       headers,
       body: form,
     });
-    if (response.status === 401) {
+    if (!isTauriEnvironment() && response.status === 401) {
       const fresh = await this.refreshTokenOnUnauthorized();
       if (fresh) {
-        headers['Authorization'] = `Bearer ${fresh}`;
+        applyBrowserAuthHeader(headers, fresh, { overwrite: true });
         const retryForm = new FormData();
         retryForm.append('audio', blob, filename);
-        response = await fetch(`${this.baseUrl}/v1/voice/stt`, {
+        response = await gatewayFetch(`${this.baseUrl}/v1/voice/stt`, {
           method: 'POST',
           headers,
           body: retryForm,
@@ -1364,7 +1541,7 @@ class ApiClient {
       'Content-Type': 'application/json',
       'X-Imperal-Surface': getClientSurface(),
     };
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    applyBrowserAuthHeader(headers, this.token);
 
     const isLive = params.mode === 'live';
     const basePayload: Record<string, unknown> = {};
@@ -1415,6 +1592,21 @@ class ApiClient {
     expires_in?: number;
     gateway_url?: string;
   }> {
+    if (isTauriEnvironment()) {
+      const res = await invokeCommand<{
+        ticket?: string;
+        ws_url?: string;
+        path?: string;
+        expires_in?: number;
+        gateway_url?: string;
+      }>('voice_live_ticket', { gateway_url: this.baseUrl });
+      return {
+        ticket: String(res?.ticket || ''),
+        ws_url: typeof res?.ws_url === 'string' ? res.ws_url : undefined,
+        expires_in: typeof res?.expires_in === 'number' ? res.expires_in : undefined,
+        gateway_url: res?.gateway_url || this.baseUrl,
+      };
+    }
     const res = await this.request<{
       ticket?: string;
       ws_url?: string;
@@ -1668,7 +1860,7 @@ class ApiClient {
     error?: string | null;
   }> {
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    applyBrowserAuthHeader(headers, this.token);
     const response = await gatewayFetch(`${this.baseUrl}/v1/agents/rooms`, {
       method: 'GET',
       headers,
@@ -1719,7 +1911,7 @@ class ApiClient {
       return { status: 200, ok: true, version: 0, in: [], error: null };
     }
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    applyBrowserAuthHeader(headers, this.token);
     const response = await gatewayFetch(
       `${this.baseUrl}/v1/agents/rooms/of/${encodeURIComponent(sid)}`,
       {
@@ -1795,7 +1987,7 @@ class ApiClient {
       'Content-Type': 'application/json',
       Accept: 'application/json',
     };
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    applyBrowserAuthHeader(headers, this.token);
     const response = await gatewayFetch(`${this.baseUrl}/v1/agents/rooms/act`, {
       method: 'POST',
       headers,
@@ -1864,7 +2056,13 @@ class ApiClient {
     email?: string,
     userId?: string
   ): Promise<void> {
-    this.setToken(accessToken);
+    if (isTauriEnvironment()) {
+      // Zero-trust: tokens are sealed directly by Rust `auth_login_password` / `auth_poll_device_token`.
+      this.setToken(null);
+      if (!accessToken) return;
+    } else {
+      this.setToken(accessToken);
+    }
     const expiresAt = expiresIn ? Math.floor(Date.now() / 1000) + expiresIn : undefined;
     const { invokeCommand } = await import('./bridge');
     await invokeCommand('save_credentials', {
@@ -1878,8 +2076,33 @@ class ApiClient {
     });
   }
 
-  async getStoredCredentials(): Promise<{ token: string; email: string; nickname?: string; plan?: string; plan_status?: string; user_id?: string } | null> {
+  async getStoredCredentials(): Promise<{ token: string; signed_in?: boolean; email: string; nickname?: string; plan?: string; plan_status?: string; user_id?: string } | null> {
     const { invokeCommand } = await import('./bridge');
+    if (isTauriEnvironment()) {
+      // Zero-trust: never pull raw access_token into WKWebView JS memory.
+      const info = await invokeCommand<{
+        signed_in?: boolean;
+        email?: string;
+        nickname?: string;
+        plan?: string;
+        plan_status?: string;
+        user_id?: string;
+      }>('get_session_info');
+      if (info?.signed_in) {
+        this.setToken(null);
+        return {
+          token: '',
+          signed_in: true,
+          email: info.email || '',
+          nickname: info.nickname,
+          plan: info.plan,
+          plan_status: info.plan_status,
+          user_id: info.user_id,
+        };
+      }
+      return null;
+    }
+
     const creds = await invokeCommand<{
       access_token?: string;
       token?: string;
@@ -1895,6 +2118,7 @@ class ApiClient {
       this.setToken(token);
       return {
         token,
+        signed_in: true,
         email: creds.email || '',
         nickname: creds.nickname,
         plan: creds.plan,
@@ -1908,6 +2132,14 @@ class ApiClient {
   async clearStoredCredentials(): Promise<void> {
     this.setToken(null);
     const { invokeCommand } = await import('./bridge');
+    if (isTauriEnvironment()) {
+      try {
+        await invokeCommand('auth_logout', { gateway_url: this.baseUrl });
+        return;
+      } catch {
+        // Fallback to local Keychain clear if gateway is unreachable
+      }
+    }
     await invokeCommand('clear_credentials');
   }
 

@@ -1,0 +1,757 @@
+//! Account hub event stream (`GET /v1/events/stream`), instant foreground wakeup,
+//! efficient iOS `BGAppRefreshTask` one-shot alert sync, and APNs push device registration
+//! (`/v1/me/notifications/push/devices`) for real-time cross-device updates:
+//! - `usage_charged` (`hub_usage_charged`): final turn credit breakdown
+//! - `sign_in_request` / `sign_in_request_closed` (`hub_sign_in_request`): instant cross-device sign-in alerts
+//! - `device_key_pending` / `device_key_pending_closed` (`hub_device_key`): pending device-key approvals
+//! - `notifications` (`added` / `seen` -> `hub_notifications`): canonical one-bell sync across all surfaces
+//! - `agents` (`poke` / `agents.poke` -> `hub_agents_poke`): instant live-agents sidebar refresh
+//! - `coding_remote` (`mirror_frame` -> `hub_coding_remote_mirror`): live coding session stream on iOS
+//! After every reconnect, emits `hub_events_reconnect` so the UI refreshes any missed frames.
+
+use crate::config::{canonical_surface, validate_gateway_url, APP_VERSION};
+use crate::gateway::{
+    http_client, resolve_gateway_url, send_authed, send_authed_raw,
+    stream_http_client as build_sse_http_client,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use url::Url;
+
+fn running() -> &'static Mutex<Option<JoinHandle<()>>> {
+    static RUNNING: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+    RUNNING.get_or_init(|| Mutex::new(None))
+}
+
+fn wake_notify() -> &'static Notify {
+    static WAKE: OnceLock<Notify> = OnceLock::new();
+    WAKE.get_or_init(Notify::new)
+}
+
+fn seen_bg_alerts() -> &'static Mutex<HashSet<String>> {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushDeviceRegistration {
+    pub token: String,
+    pub platform: String,
+    pub environment: String,
+    pub bundle_id: Option<String>,
+}
+
+fn cached_push_registration() -> &'static Mutex<Option<PushDeviceRegistration>> {
+    static REG: OnceLock<Mutex<Option<PushDeviceRegistration>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(None))
+}
+
+fn mark_alert_seen(key: &str) -> bool {
+    let Ok(mut set) = seen_bg_alerts().lock() else {
+        return false;
+    };
+    if set.len() > 256 {
+        set.clear();
+    }
+    set.insert(key.to_string())
+}
+
+/// Immediately wakes any sleeping SSE reconnect loop and notifies the webview to refresh.
+pub fn notify_foreground_resume() {
+    wake_notify().notify_waiters();
+    if let Some(app) = crate::mobile_bridge::app_handle() {
+        let _ = app.emit("hub_events_foreground", ());
+    }
+}
+
+/// The frame the window cares about: action `usage_charged` with a `msg_id`.
+pub(crate) fn usage_charged_of(frame: &Value) -> Option<&Value> {
+    if frame.get("action").and_then(Value::as_str) != Some("usage_charged") {
+        return None;
+    }
+    let data = frame.get("data")?;
+    data.get("msg_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some(data)
+}
+
+/// A sign-in on a new device addressed to this account (gateway contract v1.1):
+/// action `sign_in_request` or `sign_in_request_closed`, both with a `request_id`.
+pub(crate) fn sign_in_request_of(frame: &Value) -> Option<(&str, &Value)> {
+    let action = frame.get("action").and_then(Value::as_str)?;
+    if action != "sign_in_request" && action != "sign_in_request_closed" {
+        return None;
+    }
+    let data = frame.get("data")?;
+    data.get("request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some((action, data))
+}
+
+/// Another device's key waiting for approval, or closed (`device_key_pending` / `device_key_pending_closed`).
+pub(crate) fn device_key_pending_of(frame: &Value) -> Option<(&str, &Value)> {
+    let action = frame.get("action").and_then(Value::as_str)?;
+    if action != "device_key_pending" && action != "device_key_pending_closed" {
+        return None;
+    }
+    let data = frame.get("data")?;
+    data.get("pending_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    Some((action, data))
+}
+
+/// Canonical one-bell sync: scope `notifications`, action `added` or `seen`.
+pub(crate) fn notifications_of(frame: &Value) -> Option<(&str, &Value)> {
+    if frame.get("scope").and_then(Value::as_str) != Some("notifications") {
+        return None;
+    }
+    let action = frame.get("action").and_then(Value::as_str)?;
+    if action != "added" && action != "seen" {
+        return None;
+    }
+    Some((action, frame.get("data").unwrap_or(&Value::Null)))
+}
+
+/// Live-agents poke/wake SSE event (`agents.poke`, or scope `agents` with action `poke` / `wake` / `updated`).
+pub(crate) fn agents_poke_of(frame: &Value) -> Option<(&str, &Value)> {
+    let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
+    let action = frame.get("action").and_then(Value::as_str)?;
+    if action == "agents.poke"
+        || (scope == "agents" && matches!(action, "poke" | "wake" | "updated" | "status"))
+    {
+        return Some((action, frame.get("data").unwrap_or(&Value::Null)));
+    }
+    None
+}
+
+/// Live coding-remote mirror frame (`scope == "coding_remote"` and `action == "mirror_frame"`).
+pub(crate) fn coding_remote_mirror_of(frame: &Value) -> Option<(Option<&str>, &Value)> {
+    let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
+    let action = frame.get("action").and_then(Value::as_str)?;
+    if (scope == "coding_remote" && action == "mirror_frame")
+        || action == "coding_remote.mirror_frame"
+    {
+        let data = frame.get("data")?;
+        let sid = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                data.get("session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        return Some((sid, data));
+    }
+    None
+}
+
+/// Builds the canonical `POST /v1/me/notifications/push/devices` JSON payload
+/// matching `imperal-sdk` (`steering.py::push_device_register_request`).
+pub(crate) fn build_push_register_body(
+    device_id: &str,
+    reg: &PushDeviceRegistration,
+) -> Result<Value, String> {
+    let did = device_id.trim();
+    let tok = reg.token.trim();
+    if did.is_empty() {
+        return Err("device_id is required".to_string());
+    }
+    if tok.is_empty() {
+        return Err("token is required".to_string());
+    }
+    let plat = reg.platform.trim().to_ascii_lowercase();
+    let plat = match plat.as_str() {
+        "ios" | "watch" | "macos" | "android" => plat,
+        "watchos" => "watch".to_string(),
+        _ => "ios".to_string(),
+    };
+    let env = reg.environment.trim().to_ascii_lowercase();
+    let env = if env == "sandbox" {
+        "sandbox"
+    } else {
+        "production"
+    };
+    let mut obj = serde_json::json!({
+        "device_id": did,
+        "platform": plat,
+        "token": tok,
+        "environment": env,
+        "surface": if plat == "watch" { "watch" } else { canonical_surface() },
+        "app_version": APP_VERSION,
+    });
+    if let Some(bid) = reg
+        .bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj["bundle_id"] = Value::String(bid.to_string());
+    }
+    Ok(obj)
+}
+
+/// Builds the canonical `DELETE /v1/me/notifications/push/devices/{device_id}` URL.
+pub(crate) fn build_push_delete_url(gateway_base: &str, device_id: &str) -> Result<String, String> {
+    let did = device_id.trim();
+    if did.is_empty() {
+        return Err("device_id is required".to_string());
+    }
+    let mut parsed =
+        Url::parse(gateway_base.trim().trim_end_matches('/')).map_err(|e| e.to_string())?;
+    {
+        let mut segs = parsed
+            .path_segments_mut()
+            .map_err(|_| "Gateway URL cannot be a base".to_string())?;
+        segs.extend(["v1", "me", "notifications", "push", "devices", did]);
+    }
+    Ok(parsed.to_string())
+}
+
+/// Registers (or updates) this device's APNs push token with `POST /v1/me/notifications/push/devices`.
+/// Safe to call before sign-in: the registration is cached in memory and automatically synced
+/// once authenticated.
+pub async fn register_push_device(
+    reg: PushDeviceRegistration,
+    gateway_url: Option<&str>,
+) -> Result<Value, String> {
+    if let Ok(mut slot) = cached_push_registration().lock() {
+        *slot = Some(reg.clone());
+    }
+    if crate::keychain::load_stored_credentials_sync().is_none() {
+        return Ok(serde_json::json!({ "ok": false, "deferred": true }));
+    }
+    let gw = resolve_gateway_url(gateway_url).await;
+    let url = format!("{}/v1/me/notifications/push/devices", gw);
+    validate_gateway_url(&url)?;
+    let device_id = crate::device_key::get_or_create_device_id();
+    let body = build_push_register_body(&device_id, &reg)?;
+    let client = http_client()?;
+    let resp = send_authed_raw(&gw, || {
+        Ok(client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&body))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(format!("push device register HTTP {}: {}", status, text));
+    }
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "ok": true })))
+}
+
+/// Flushes any cached APNs device token once the user is authenticated.
+pub async fn sync_cached_push_device(gateway_url: Option<&str>) {
+    let pending = cached_push_registration()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some(reg) = pending {
+        let _ = register_push_device(reg, gateway_url).await;
+    }
+}
+
+/// Unregisters this device's APNs push token via `DELETE /v1/me/notifications/push/devices/{device_id}`
+/// (called on sign-out before wiping local credentials).
+pub async fn unregister_push_device(gateway_url: Option<&str>) -> Result<bool, String> {
+    if let Ok(mut slot) = cached_push_registration().lock() {
+        *slot = None;
+    }
+    if crate::keychain::load_stored_credentials_sync().is_none() {
+        return Ok(false);
+    }
+    let gw = resolve_gateway_url(gateway_url).await;
+    let device_id = crate::device_key::get_or_create_device_id();
+    let url = build_push_delete_url(&gw, &device_id)?;
+    validate_gateway_url(&url)?;
+    let client = http_client()?;
+    let resp = send_authed_raw(&gw, || {
+        Ok(client.delete(&url).header("Accept", "application/json"))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(resp.status().is_success() || resp.status().as_u16() == 404)
+}
+
+/// Performs a single low-power authenticated check of open sign-in requests and pending
+/// confirmations (used by iOS `BGAppRefreshTask` and instant foreground wake).
+/// Fires native local iOS notifications for any unseen alerts and returns `true` when sync succeeded.
+pub async fn sync_background_alerts_once() -> bool {
+    if crate::keychain::load_stored_credentials_sync().is_none() {
+        return false;
+    }
+    let gw = resolve_gateway_url(None).await;
+    let Ok(client) = http_client() else {
+        return false;
+    };
+
+    let mut any_ok = false;
+    let mut fired_any = false;
+
+    // 1. Open sign-in requests addressed to this account
+    let req_url = format!("{}/v1/auth/cli/device/requests", gw);
+    if validate_gateway_url(&req_url).is_ok() {
+        if let Ok(resp) = send_authed_raw(&gw, || {
+            Ok(client.get(&req_url).header("Accept", "application/json"))
+        })
+        .await
+        {
+            if resp.status().is_success() {
+                any_ok = true;
+                if let Ok(body) = resp.json::<Value>().await {
+                    let list = body
+                        .get("requests")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for item in list {
+                        let Some(rid) = item
+                            .get("request_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if !mark_alert_seen(&format!("signin:{rid}")) {
+                            continue;
+                        }
+                        let dev = item
+                            .get("device_name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("New device");
+                        let ip = item
+                            .get("ip")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let msg = match ip {
+                            Some(addr) => format!("{dev} · {addr}"),
+                            None => dev.to_string(),
+                        };
+                        let _ = crate::mobile_bridge::send_os_notification(
+                            "Sign-in request".to_string(),
+                            msg,
+                            Some("sign_in_request".to_string()),
+                            None,
+                            None,
+                            Some(rid.to_string()),
+                            None,
+                        );
+                        fired_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pending 2-step confirmations
+    let conf_url = format!("{}/v1/confirmations/active", gw);
+    if validate_gateway_url(&conf_url).is_ok() {
+        if let Ok(resp) = send_authed_raw(&gw, || {
+            Ok(client.get(&conf_url).header("Accept", "application/json"))
+        })
+        .await
+        {
+            if resp.status().is_success() {
+                any_ok = true;
+                if let Ok(body) = resp.json::<Value>().await {
+                    let list = body
+                        .get("confirmations")
+                        .and_then(Value::as_array)
+                        .or_else(|| body.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    for item in list {
+                        let status = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_ascii_lowercase();
+                        if !matches!(status.as_str(), "pending" | "waiting" | "open") {
+                            continue;
+                        }
+                        let Some(cid) = item
+                            .get("confirmation_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        if !mark_alert_seen(&format!("conf:{cid}")) {
+                            continue;
+                        }
+                        let summary = item
+                            .get("summary")
+                            .or_else(|| item.get("action"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Approval required");
+                        let _ = crate::mobile_bridge::send_os_notification(
+                            "Security Center".to_string(),
+                            summary.to_string(),
+                            Some("confirmation".to_string()),
+                            None,
+                            None,
+                            None,
+                            Some(cid.to_string()),
+                        );
+                        fired_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if fired_any {
+        let _ = crate::mobile_bridge::play_notification_sound();
+    }
+    if any_ok {
+        if let Some(app) = crate::mobile_bridge::app_handle() {
+            let _ = app.emit("hub_events_reconnect", ());
+        }
+    }
+    any_ok
+}
+
+async fn read_once(app: &AppHandle) -> Result<(), String> {
+    let client = build_sse_http_client()?;
+    let mut resp = send_authed(|gw| {
+        Ok(client
+            .get(format!("{}/v1/events/stream", gw))
+            .header("Accept", "text/event-stream"))
+    })
+    .await?;
+    if !resp.status().is_success() {
+        return Err(format!("events stream HTTP {}", resp.status().as_u16()));
+    }
+    let _ = app.emit("hub_events_reconnect", ());
+    let mut buffer = String::new();
+    let mut data_lines: Vec<String> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            if line.is_empty() {
+                if !data_lines.is_empty() {
+                    let raw = data_lines.join("\n");
+                    data_lines.clear();
+                    if let Ok(frame) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(data) = usage_charged_of(&frame) {
+                            let _ = app.emit("hub_usage_charged", data.clone());
+                        } else if let Some((action, data)) = sign_in_request_of(&frame) {
+                            if let Some(rid) = data.get("request_id").and_then(Value::as_str) {
+                                mark_alert_seen(&format!("signin:{rid}"));
+                            }
+                            let _ = app.emit(
+                                "hub_sign_in_request",
+                                serde_json::json!({ "action": action, "data": data }),
+                            );
+                        } else if let Some((action, data)) = device_key_pending_of(&frame) {
+                            let _ = app.emit(
+                                "hub_device_key",
+                                serde_json::json!({ "action": action, "data": data }),
+                            );
+                        } else if let Some((action, data)) = notifications_of(&frame) {
+                            let _ = app.emit(
+                                "hub_notifications",
+                                serde_json::json!({ "action": action, "data": data }),
+                            );
+                        } else if let Some((action, data)) = agents_poke_of(&frame) {
+                            let _ = app.emit(
+                                "hub_agents_poke",
+                                serde_json::json!({ "action": action, "data": data }),
+                            );
+                        } else if let Some((session_id, data)) = coding_remote_mirror_of(&frame) {
+                            let _ = app.emit(
+                                "hub_coding_remote_mirror",
+                                serde_json::json!({ "session_id": session_id, "data": data }),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Start (or restart) reading the account's live event stream. Idempotent: replaces any active reader.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hub_events_start(
+    app: AppHandle,
+    gateway_url: Option<String>,
+) -> Result<bool, String> {
+    let gw_sync = gateway_url.clone();
+    tokio::spawn(async move {
+        sync_cached_push_device(gw_sync.as_deref()).await;
+    });
+    let handle = tokio::spawn(async move {
+        let mut backoff = 2u64;
+        loop {
+            let res = read_once(&app).await;
+            match res {
+                Ok(()) => backoff = 2,
+                Err(_) => backoff = (backoff * 2).min(30),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                _ = wake_notify().notified() => {
+                    backoff = 2;
+                }
+            }
+        }
+    });
+    if let Ok(mut slot) = running().lock() {
+        if let Some(old) = slot.replace(handle) {
+            old.abort();
+        }
+    }
+    Ok(true)
+}
+
+/// Stop reading the account's event stream (sign-out or unmount).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hub_events_stop() -> Result<bool, String> {
+    if let Ok(mut slot) = running().lock() {
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+    }
+    Ok(true)
+}
+
+/// Immediately wakes the SSE stream and checks for missed alerts (called on foreground resume).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hub_events_wake() -> Result<bool, String> {
+    notify_foreground_resume();
+    Ok(sync_background_alerts_once().await)
+}
+
+/// Registers an APNs push device token with `POST /v1/me/notifications/push/devices`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn register_push_device_token(
+    token: String,
+    platform: Option<String>,
+    environment: Option<String>,
+    bundle_id: Option<String>,
+    gateway_url: Option<String>,
+) -> Result<Value, String> {
+    let reg = PushDeviceRegistration {
+        token,
+        platform: platform.unwrap_or_else(|| "ios".to_string()),
+        environment: environment.unwrap_or_else(|| "production".to_string()),
+        bundle_id,
+    };
+    register_push_device(reg, gateway_url.as_deref()).await
+}
+
+/// Unregisters this device's APNs push token via `DELETE /v1/me/notifications/push/devices/{device_id}`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn unregister_push_device_token(gateway_url: Option<String>) -> Result<bool, String> {
+    unregister_push_device(gateway_url.as_deref()).await
+}
+
+/// Called from Swift `WebbeeIOSBridge` when the iOS app returns to foreground.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_on_app_foreground() {
+    notify_foreground_resume();
+    tauri::async_runtime::spawn(async {
+        let _ = sync_background_alerts_once().await;
+    });
+}
+
+/// Called from Swift `WebbeeIOSBridge` during iOS `BGAppRefreshTask`.
+/// Runs a bounded one-shot poll of open sign-in requests and confirmations and posts native alerts.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_run_background_refresh() -> bool {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return false;
+    };
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), sync_background_alerts_once())
+            .await
+            .unwrap_or(false)
+    })
+}
+
+/// Called from Swift `WebbeeIOSBridge` when iOS delivers an APNs device token.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_register_apns_token(
+    token_hex: *const std::ffi::c_char,
+    platform: *const std::ffi::c_char,
+    environment: *const std::ffi::c_char,
+    bundle_id: *const std::ffi::c_char,
+) {
+    use std::ffi::CStr;
+    if token_hex.is_null() {
+        return;
+    }
+    let tok = unsafe { CStr::from_ptr(token_hex).to_string_lossy().trim().to_string() };
+    if tok.is_empty() {
+        return;
+    }
+    let plat = if platform.is_null() {
+        "ios".to_string()
+    } else {
+        unsafe { CStr::from_ptr(platform).to_string_lossy().trim().to_string() }
+    };
+    let env = if environment.is_null() {
+        "production".to_string()
+    } else {
+        unsafe { CStr::from_ptr(environment).to_string_lossy().trim().to_string() }
+    };
+    let bid = if bundle_id.is_null() {
+        None
+    } else {
+        let s = unsafe { CStr::from_ptr(bundle_id).to_string_lossy().trim().to_string() };
+        if s.is_empty() { None } else { Some(s) }
+    };
+    let reg = PushDeviceRegistration {
+        token: tok,
+        platform: plat,
+        environment: env,
+        bundle_id: bid,
+    };
+    if let Ok(mut slot) = cached_push_registration().lock() {
+        *slot = Some(reg.clone());
+    }
+    tauri::async_runtime::spawn(async move {
+        let _ = register_push_device(reg, None).await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        agents_poke_of, build_push_delete_url, build_push_register_body, coding_remote_mirror_of,
+        device_key_pending_of, notifications_of, sign_in_request_of, usage_charged_of,
+        PushDeviceRegistration,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn the_one_bell_passes_added_and_seen_of_its_own_scope() {
+        let added = json!({"scope": "notifications", "action": "added", "data": {"item": {"id": "n1"}, "unseen": 3}});
+        assert_eq!(notifications_of(&added).map(|(a, _)| a), Some("added"));
+        let seen = json!({"scope": "notifications", "action": "seen", "data": {"all": true, "unseen": 0}});
+        assert_eq!(notifications_of(&seen).map(|(a, _)| a), Some("seen"));
+        assert!(notifications_of(&json!({"scope": "hub", "action": "added", "data": {}})).is_none());
+        assert!(notifications_of(&json!({"scope": "notifications", "action": "deleted"})).is_none());
+    }
+
+    #[test]
+    fn a_waiting_device_key_passes_with_its_pending_id() {
+        let ask = json!({"scope": "auth", "action": "device_key_pending", "data": {"pending_id": "pk_1"}});
+        assert_eq!(device_key_pending_of(&ask).map(|(a, _)| a), Some("device_key_pending"));
+        let closed = json!({"action": "device_key_pending_closed", "data": {"pending_id": "pk_1", "status": "denied"}});
+        assert_eq!(device_key_pending_of(&closed).map(|(a, _)| a), Some("device_key_pending_closed"));
+        assert!(device_key_pending_of(&json!({"action": "device_key_pending", "data": {}})).is_none());
+    }
+
+    #[test]
+    fn passes_sign_in_requests_and_their_close_with_a_request_id() {
+        let ask = json!({"scope": "auth", "action": "sign_in_request", "data": {"request_id": "r1", "ip": "1.2.3.4"}});
+        assert_eq!(sign_in_request_of(&ask).map(|(a, _)| a), Some("sign_in_request"));
+        let closed = json!({"action": "sign_in_request_closed", "data": {"request_id": "r1", "status": "approved"}});
+        assert_eq!(sign_in_request_of(&closed).map(|(a, _)| a), Some("sign_in_request_closed"));
+        assert!(sign_in_request_of(&json!({"action": "sign_in_request", "data": {}})).is_none());
+        assert!(sign_in_request_of(&json!({"action": "usage_charged", "data": {"request_id": "r1"}})).is_none());
+    }
+
+    #[test]
+    fn passes_only_usage_charged_with_a_msg_id() {
+        let ok = json!({"scope": "hub", "action": "usage_charged", "data": {"msg_id": "m1", "credits": 219}});
+        assert_eq!(
+            usage_charged_of(&ok).and_then(|d| d.get("credits")).and_then(|v| v.as_i64()),
+            Some(219)
+        );
+        assert!(usage_charged_of(&json!({"type": "connected", "tenant_id": "t"})).is_none());
+        assert!(usage_charged_of(&json!({"action": "usage_charged", "data": {"credits": 1}})).is_none());
+        assert!(usage_charged_of(&json!({"action": "bell", "data": {"msg_id": "m1"}})).is_none());
+    }
+
+    #[test]
+    fn passes_agents_poke_events() {
+        let direct = json!({"action": "agents.poke", "data": {"session_id": "s1"}});
+        assert_eq!(agents_poke_of(&direct).map(|(a, _)| a), Some("agents.poke"));
+        let scoped = json!({"scope": "agents", "action": "poke", "data": {"session_id": "s2"}});
+        assert_eq!(agents_poke_of(&scoped).map(|(a, _)| a), Some("poke"));
+        assert!(agents_poke_of(&json!({"scope": "hub", "action": "poke"})).is_none());
+    }
+
+    #[test]
+    fn passes_coding_remote_mirror_frames() {
+        let canonical = json!({
+            "type": "state_changed",
+            "scope": "coding_remote",
+            "action": "mirror_frame",
+            "id": "sess_abc",
+            "data": {
+                "session_id": "sess_abc",
+                "kind": "guide",
+                "text": "Проверяю тесты",
+                "activity": false,
+                "guide": true
+            }
+        });
+        let (sid, data) = coding_remote_mirror_of(&canonical).expect("mirror_frame matched");
+        assert_eq!(sid, Some("sess_abc"));
+        assert_eq!(data.get("kind").and_then(|v| v.as_str()), Some("guide"));
+        assert!(coding_remote_mirror_of(&json!({"scope": "coding_remote", "action": "other", "data": {}})).is_none());
+        assert!(coding_remote_mirror_of(&json!({"scope": "hub", "action": "mirror_frame", "data": {}})).is_none());
+    }
+
+    #[test]
+    fn builds_canonical_push_device_payload_and_delete_url() {
+        let reg = PushDeviceRegistration {
+            token: "deadbeef1234".to_string(),
+            platform: "watchos".to_string(),
+            environment: "sandbox".to_string(),
+            bundle_id: Some("io.imperal.webbee".to_string()),
+        };
+        let body = build_push_register_body("dev-123", &reg).expect("valid body");
+        assert_eq!(body["device_id"], "dev-123");
+        assert_eq!(body["platform"], "watch");
+        assert_eq!(body["surface"], "watch");
+        assert_eq!(body["environment"], "sandbox");
+        assert_eq!(body["token"], "deadbeef1234");
+        assert_eq!(body["bundle_id"], "io.imperal.webbee");
+
+        let del = build_push_delete_url("https://auth.imperal.io/", "dev/123")
+            .expect("valid delete url");
+        assert_eq!(
+            del,
+            "https://auth.imperal.io/v1/me/notifications/push/devices/dev%2F123"
+        );
+    }
+}

@@ -554,6 +554,7 @@
   "chat.attach_limit_20": "At most 20 attachments are allowed per message.",
   "chat.attach_ready": "Ready",
   "chat.attach_remove": "Remove attachment",
+  "chat.attach_retry": "Retry upload",
   "chat.attach_soon": "Files · Soon",
   "chat.attach_soon_desc": "File uploads in desktop chat are coming soon",
   "chat.attach_uploading": "Uploading...",

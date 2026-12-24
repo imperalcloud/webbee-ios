@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import LocalAuthentication
+import ObjectiveC.runtime
 import Security
 import UIKit
 import UserNotifications
@@ -8,13 +9,17 @@ import WatchConnectivity
 #if canImport(ActivityKit)
 import ActivityKit
 #endif
+#if canImport(BackgroundTasks)
+import BackgroundTasks
+#endif
 
 /// Native iOS runtime bridge for Webbee Mobile (Tauri v2):
 /// 1. Configures AVAudioSession for simultaneous WKWebView microphone capture and loud speaker TTS playback.
-/// 2. Syncs authenticated Imperal session credentials (`access_token` + `refresh_token` + `gateway_url`)
-///    to the paired Apple Watch (`WebbeeWatch`) via WatchConnectivity.
+/// 2. Syncs ONLY non-secret preferences (`gateway_url`, `language`) with paired Apple Watch (`WebbeeWatch`)
+///    and bridges RFC 8628 `user_code` pairing approval to Rust (zero token sharing — Watch owns its own session).
 /// 3. Drives iOS Dynamic Island & Lock Screen Live Activity (`WebbeeIsland`) during Live Voice sessions.
 /// 4. Posts native iOS local notifications (`UNUserNotificationCenter`) for Webbee attention alerts.
+/// 5. Exposes `ThisDeviceOnly` iOS Keychain secret storage FFI for Rust sealed vault & PQ master seed.
 @objc(WebbeeIOSBridge)
 public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificationCenterDelegate {
     @objc public static let shared = WebbeeIOSBridge()
@@ -24,6 +29,34 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
     private var started = false
     private var currentLiveActivityId: String?
     private var isVoiceChatAudioMode = false
+
+    // Rust FFI callbacks for Watch RFC 8628 user_code approval (zero token sharing) & iOS lifecycle
+    public typealias RustApproveWatchCodeFn = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?
+    ) -> UnsafeMutablePointer<CChar>?
+    public typealias RustFreeStringFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+    public typealias RustNotificationClickedFn = @convention(c) (UnsafePointer<CChar>?) -> Void
+    public typealias RustForegroundFn = @convention(c) () -> Void
+    public typealias RustBgRefreshFn = @convention(c) () -> Bool
+    public typealias RustApnsTokenFn = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?
+    ) -> Void
+    public static let bgRefreshTaskIdentifier = "io.imperal.webbee.refresh"
+
+    private var rustApproveWatchCodeFn: RustApproveWatchCodeFn?
+    private var rustFreeStringFn: RustFreeStringFn?
+    private var rustNotificationClickedFn: RustNotificationClickedFn?
+    private var rustForegroundFn: RustForegroundFn?
+    private var rustBgRefreshFn: RustBgRefreshFn?
+    private var rustApnsTokenFn: RustApnsTokenFn?
+    private var bgTaskRegistered = false
+    private var apnsDelegateHooked = false
+    private var cachedApnsTokenHex: String?
+    private let bgRefreshQueue = DispatchQueue(label: "io.imperal.webbee.ios.bgrefresh", qos: .utility)
 
     // Native notification sound player (bypasses WKWebView autoplay restrictions)
     private var notificationSoundPlayer: AVAudioPlayer?
@@ -59,7 +92,14 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             name: UIApplication.didBecomeActiveNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidEnterBackground),
+            name: UIApplication.didEnterBackgroundNotification,
+            object: nil
+        )
 
+        registerBackgroundTasksIfAvailable()
         configureAudioSession()
         activateWatchConnectivity()
         UNUserNotificationCenter.current().delegate = self
@@ -68,7 +108,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
     @objc private func handleAppDidFinishLaunching() {
         configureAudioSession()
         activateWatchConnectivity()
-        syncAuthToWatch(force: true)
+        installApnsDelegateHooksIfNeeded()
+        requestRemoteNotificationsIfAuthorized()
+        syncNonSecretContextToWatch(force: true)
         startPeriodicSync()
     }
 
@@ -83,16 +125,201 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
                 }
             }
         }
-        syncAuthToWatch(force: false)
+        installApnsDelegateHooksIfNeeded()
+        requestRemoteNotificationsIfAuthorized()
+        syncNonSecretContextToWatch(force: false)
+        if let fgFn = rustForegroundFn {
+            bgRefreshQueue.async {
+                fgFn()
+            }
+        }
+    }
+
+    @objc private func handleAppDidEnterBackground() {
+        scheduleBackgroundRefresh()
+    }
+
+    // MARK: - Background App Refresh (BGAppRefreshTask) & APNs Push Device Registration
+
+    private func registerBackgroundTasksIfAvailable() {
+        guard !bgTaskRegistered else { return }
+        #if canImport(BackgroundTasks)
+        if #available(iOS 13.0, *) {
+            let ok = BGTaskScheduler.shared.register(
+                forTaskWithIdentifier: Self.bgRefreshTaskIdentifier,
+                using: nil
+            ) { [weak self] task in
+                guard let refreshTask = task as? BGAppRefreshTask else {
+                    task.setTaskCompleted(success: false)
+                    return
+                }
+                self?.handleBackgroundRefreshTask(refreshTask)
+            }
+            bgTaskRegistered = ok
+            NSLog("[WebbeeIOSBridge] BGTaskScheduler register(%@) -> %@", Self.bgRefreshTaskIdentifier, ok ? "ok" : "skipped")
+        }
+        #endif
+    }
+
+    public func scheduleBackgroundRefresh() {
+        #if canImport(BackgroundTasks)
+        if #available(iOS 13.0, *) {
+            let request = BGAppRefreshTaskRequest(identifier: Self.bgRefreshTaskIdentifier)
+            // iOS enforces a 15-minute minimum cadence; requesting the earliest permissible window
+            // keeps background security/chat alert sync responsive while staying battery-efficient.
+            request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+            do {
+                try BGTaskScheduler.shared.submit(request)
+            } catch {
+                NSLog("[WebbeeIOSBridge] BGAppRefreshTask submit warning: %@", error.localizedDescription)
+            }
+        }
+        #endif
+    }
+
+    #if canImport(BackgroundTasks)
+    @available(iOS 13.0, *)
+    private func handleBackgroundRefreshTask(_ task: BGAppRefreshTask) {
+        scheduleBackgroundRefresh()
+
+        let lock = NSLock()
+        var completed = false
+        let finish: (Bool) -> Void = { success in
+            lock.lock()
+            let shouldComplete = !completed
+            completed = true
+            lock.unlock()
+            if shouldComplete {
+                task.setTaskCompleted(success: success)
+            }
+        }
+
+        task.expirationHandler = {
+            NSLog("[WebbeeIOSBridge] BGAppRefreshTask expired before completion")
+            finish(false)
+        }
+
+        guard let bgFn = rustBgRefreshFn else {
+            finish(false)
+            return
+        }
+
+        bgRefreshQueue.async {
+            let ok = bgFn()
+            finish(ok)
+        }
+    }
+    #endif
+
+    private func installApnsDelegateHooksIfNeeded() {
+        guard !apnsDelegateHooked else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.apnsDelegateHooked else { return }
+            guard let appDelegate = UIApplication.shared.delegate else { return }
+            let cls: AnyClass = type(of: appDelegate)
+            self.apnsDelegateHooked = true
+
+            let registerSel = #selector(UIApplicationDelegate.application(_:didRegisterForRemoteNotificationsWithDeviceToken:))
+            if class_getInstanceMethod(cls, registerSel) == nil {
+                let block: @convention(block) (AnyObject, UIApplication, NSData) -> Void = { _, _, tokenData in
+                    WebbeeIOSBridge.shared.handleApnsDeviceToken(tokenData as Data)
+                }
+                class_addMethod(cls, registerSel, imp_implementationWithBlock(block), "v@:@@")
+            }
+
+            let failSel = #selector(UIApplicationDelegate.application(_:didFailToRegisterForRemoteNotificationsWithError:))
+            if class_getInstanceMethod(cls, failSel) == nil {
+                let block: @convention(block) (AnyObject, UIApplication, NSError) -> Void = { _, _, err in
+                    // Expected on free/personal signing profiles without Push Notifications capability.
+                    NSLog("[WebbeeIOSBridge] APNs registration skipped/unavailable: %@", err.localizedDescription)
+                }
+                class_addMethod(cls, failSel, imp_implementationWithBlock(block), "v@:@@")
+            }
+        }
+    }
+
+    private func requestRemoteNotificationsIfAuthorized() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                DispatchQueue.main.async {
+                    UIApplication.shared.registerForRemoteNotifications()
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func detectApnsEnvironment() -> String {
+        #if DEBUG
+        return "sandbox"
+        #else
+        if let provisionPath = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
+           let data = try? Data(contentsOf: URL(fileURLWithPath: provisionPath)),
+           let ascii = String(data: data, encoding: .isoLatin1),
+           ascii.contains("<key>aps-environment</key>"),
+           ascii.contains("<string>development</string>") {
+            return "sandbox"
+        }
+        return "production"
+        #endif
+    }
+
+    public func handleApnsDeviceToken(_ deviceToken: Data) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        guard !hex.isEmpty else { return }
+        cachedApnsTokenHex = hex
+        forwardApnsTokenToRust(hex)
+    }
+
+    private func forwardApnsTokenToRust(_ tokenHex: String) {
+        guard let fn = rustApnsTokenFn else { return }
+        let env = detectApnsEnvironment()
+        let bundleId = Bundle.main.bundleIdentifier ?? "io.imperal.webbee"
+        tokenHex.withCString { cTok in
+            "ios".withCString { cPlat in
+                env.withCString { cEnv in
+                    bundleId.withCString { cBundle in
+                        fn(cTok, cPlat, cEnv, cBundle)
+                    }
+                }
+            }
+        }
     }
 
     private func startPeriodicSync() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.syncTimer?.invalidate()
-            self.syncTimer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in
-                self?.syncAuthToWatch(force: false)
+            self.syncTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+                self?.syncNonSecretContextToWatch(force: false)
             }
+        }
+    }
+
+    public func registerRustWatchApprover(
+        approveFn: RustApproveWatchCodeFn?,
+        freeFn: RustFreeStringFn?
+    ) {
+        rustApproveWatchCodeFn = approveFn
+        rustFreeStringFn = freeFn
+    }
+
+    public func registerRustNotificationClickHandler(_ handler: RustNotificationClickedFn?) {
+        rustNotificationClickedFn = handler
+    }
+
+    public func registerRustLifecycleHooks(
+        foregroundFn: RustForegroundFn?,
+        bgRefreshFn: RustBgRefreshFn?,
+        apnsTokenFn: RustApnsTokenFn?
+    ) {
+        rustForegroundFn = foregroundFn
+        rustBgRefreshFn = bgRefreshFn
+        rustApnsTokenFn = apnsTokenFn
+        if let hex = cachedApnsTokenHex {
+            forwardApnsTokenToRust(hex)
         }
     }
 
@@ -182,16 +409,27 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
 
     // MARK: - Local OS Notifications (UNUserNotificationCenter)
 
-    public func sendLocalNotification(title: String, body: String) {
+    public func sendLocalNotification(title: String, body: String, metadataJson: String = "{}") {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         let center = UNUserNotificationCenter.current()
         center.delegate = self
 
+        var userInfoPayload: [AnyHashable: Any] = [:]
+        if let data = metadataJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for (k, v) in obj where !(v is NSNull) {
+                userInfoPayload[k] = v
+            }
+        }
+
         let schedule = {
             let content = UNMutableNotificationContent()
             content.title = cleanTitle.isEmpty ? "Webbee" : String(cleanTitle.prefix(120))
             content.body = cleanBody.isEmpty ? "Waiting for your reply" : String(cleanBody.prefix(240))
+            if !userInfoPayload.isEmpty {
+                content.userInfo = userInfoPayload
+            }
             // Keep system sound silent so the unified webbee-uh-oh-playful-soft.wav toggle controls sound cleanly
             content.sound = nil
             let request = UNNotificationRequest(
@@ -213,6 +451,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             case .notDetermined:
                 center.requestAuthorization(options: [.alert, .badge, .sound]) { granted, _ in
                     if granted {
+                        DispatchQueue.main.async {
+                            UIApplication.shared.registerForRemoteNotifications()
+                        }
                         schedule()
                     }
                 }
@@ -228,6 +469,44 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         completionHandler([.banner, .list])
+    }
+
+    public func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        defer { completionHandler() }
+        let userInfo = response.notification.request.content.userInfo
+        var clean: [String: Any] = [:]
+        let keys = [
+            "kind", "id", "request_id", "confirmation_id",
+            "session_id", "conversation_id", "agent_id", "notification_id",
+        ]
+        for key in keys {
+            if let s = userInfo[key] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    clean[key] = trimmed
+                }
+            }
+        }
+        // Also support APNs payloads nested under a custom `data` object
+        if let nested = userInfo["data"] as? [String: Any] {
+            for key in keys where clean[key] == nil {
+                if let s = nested[key] as? String {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        clean[key] = trimmed
+                    }
+                }
+            }
+        }
+        guard !clean.isEmpty, let fn = rustNotificationClickedFn else { return }
+        let jsonStr = jsonString(from: clean)
+        jsonStr.withCString { cStr in
+            fn(cStr)
+        }
     }
 
     // MARK: - Audio Session
@@ -300,12 +579,22 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         return dirs
     }
 
-    private func loadAuthPayload() -> [String: Any] {
-        let fm = FileManager.default
-        var bestCreds: [String: Any]?
-        var bestMtime: Date = .distantPast
-        var gatewayUrl = "https://auth.imperal.io"
+    private func defaultGatewayUrl() -> String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "ImperalGatewayURL") as? String {
+            let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "https://auth.imperal.io"
+    }
+
+    /// Loads ONLY non-secret runtime preferences (gateway URL + UI language + account hint) for WatchConnectivity.
+    /// Zero-trust invariant (`imperal-auth-v2`): iPhone NEVER reads credentials/session.sealed or shares
+    /// `access_token` / `refresh_token` with Apple Watch. Watch maintains its own independent
+    /// session via RFC 8628 PKCE device-code pairing (`surface="watch"`).
+    private func loadNonSecretWatchContext() -> [String: Any] {
+        var gatewayUrl = defaultGatewayUrl()
         var language = Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") == true ? "ru" : "en"
+        var account = ""
 
         for dir in candidateDataDirectories() {
             let settingsUrl = dir.appendingPathComponent("desktop-settings.json")
@@ -320,66 +609,35 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
                         language = normalized
                     }
                 }
-            }
-
-            let credsUrl = dir.appendingPathComponent("credentials.json")
-            guard fm.fileExists(atPath: credsUrl.path),
-                  let data = try? Data(contentsOf: credsUrl),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-
-            let token = (obj["access_token"] as? String ?? obj["token"] as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !token.isEmpty else { continue }
-
-            let attrs = try? fm.attributesOfItem(atPath: credsUrl.path)
-            let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
-            if mtime >= bestMtime {
-                bestMtime = mtime
-                bestCreds = obj
-            }
-        }
-
-        var payload: [String: Any] = [
-            "gateway_url": gatewayUrl,
-            "language": language,
-            "synced_at": Date().timeIntervalSince1970,
-        ]
-        if let creds = bestCreds {
-            let token = (creds["access_token"] as? String ?? creds["token"] as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            payload["access_token"] = token
-            if let rt = creds["refresh_token"] as? String {
-                let cleanRt = rt.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleanRt.isEmpty {
-                    payload["refresh_token"] = cleanRt
+                if let acc = obj["last_account"] as? String {
+                    let trimmed = acc.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        account = String(trimmed.prefix(254))
+                    }
                 }
             }
-            if let email = creds["email"] as? String {
-                payload["email"] = email
-            }
-            if let nickname = creds["nickname"] as? String {
-                payload["nickname"] = nickname
-            }
-        } else {
-            payload["access_token"] = ""
-            payload["refresh_token"] = ""
         }
-        return payload
+
+        return [
+            "gateway_url": gatewayUrl,
+            "language": language,
+            "account": account,
+            "pairing_protocol": "imperal-auth-v2",
+            "pairing_supported": true,
+            "synced_at": Date().timeIntervalSince1970,
+        ]
     }
 
-    private func syncAuthToWatch(force: Bool) {
+    private func syncNonSecretContextToWatch(force: Bool) {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated else { return }
 
-        let payload = loadAuthPayload()
-        let token = payload["access_token"] as? String ?? ""
-        let rt = payload["refresh_token"] as? String ?? ""
+        let payload = loadNonSecretWatchContext()
         let gw = payload["gateway_url"] as? String ?? ""
         let lang = payload["language"] as? String ?? ""
-        let digest = "\(token)|\(rt)|\(gw)|\(lang)"
+        let acc = payload["account"] as? String ?? ""
+        let digest = "\(gw)|\(lang)|\(acc)"
 
         if !force && digest == lastSyncedDigest {
             return
@@ -411,7 +669,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             return
         }
         if activationState == .activated {
-            syncAuthToWatch(force: true)
+            syncNonSecretContextToWatch(force: true)
         }
     }
 
@@ -423,152 +681,58 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
 
     public func sessionReachabilityDidChange(_ session: WCSession) {
         if session.isReachable {
-            syncAuthToWatch(force: true)
+            syncNonSecretContextToWatch(force: true)
         }
     }
 
-    // MARK: - Bidirectional Watch Token Freshness Helpers
+    // MARK: - Watch RFC 8628 Pairing Approval (Zero Token Sharing)
 
-    private static func jwtExp(from token: String) -> TimeInterval? {
-        let parts = token.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
-        guard parts.count == 3 else { return nil }
-        var b64 = String(parts[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while b64.count % 4 != 0 { b64.append("=") }
-        guard let data = Data(base64Encoded: b64),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
-        }
-        return (json["exp"] as? Double) ?? (json["exp"] as? Int).map(Double.init)
-    }
-
-    private static func isExpiringSoon(_ token: String, leewaySeconds: TimeInterval = 90) -> Bool {
-        let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return true }
-        guard let exp = jwtExp(from: clean) else { return false }
-        return Date().timeIntervalSince1970 + leewaySeconds >= exp
-    }
-
-    /// Persists rotated tokens received from Apple Watch (or refreshed on iPhone) back to credentials.json
-    /// only when the incoming token is demonstrably fresher than what is already stored on disk.
-    private func persistFresherCredentials(accessToken: String, refreshToken: String, gatewayUrl: String?) {
-        let newAccess = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !newAccess.isEmpty else { return }
-        let newRefresh = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        let fm = FileManager.default
-        let targetDir: URL
-        if let existingDir = candidateDataDirectories().first(where: {
-            fm.fileExists(atPath: $0.appendingPathComponent("credentials.json").path)
-        }) {
-            targetDir = existingDir
-        } else if let firstDir = candidateDataDirectories().first {
-            targetDir = firstDir
-        } else {
-            return
-        }
-
-        let credsUrl = targetDir.appendingPathComponent("credentials.json")
-        var obj: [String: Any] = [:]
-        if let data = try? Data(contentsOf: credsUrl),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            obj = parsed
-        }
-
-        let curAccess = (obj["access_token"] as? String ?? obj["token"] as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !curAccess.isEmpty && curAccess != newAccess {
-            if let curExp = Self.jwtExp(from: curAccess),
-               let newExp = Self.jwtExp(from: newAccess),
-               newExp <= curExp {
-                return
-            }
-        }
-
-        obj["access_token"] = newAccess
-        if !newRefresh.isEmpty {
-            obj["refresh_token"] = newRefresh
-        }
-        if let exp = Self.jwtExp(from: newAccess) {
-            obj["access_expires_at"] = exp
-        }
-        if let gw = gatewayUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
-            obj["api_url"] = gw
-        }
-
-        do {
-            try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted])
-            try data.write(to: credsUrl, options: [.atomic])
-            lastSyncedDigest = ""
-        } catch {
-            NSLog("[WebbeeIOSBridge] persistFresherCredentials failed: %@", error.localizedDescription)
-        }
-    }
-
-    /// Refreshes iPhone's stored credentials via `/v1/auth/refresh` when Watch asks for fresh auth
-    /// and the token on disk is expired/expiring.
-    private func refreshStoredCredentialsIfNeeded(
-        payload: [String: Any],
-        force: Bool,
+    /// Approves an Apple Watch RFC 8628 `user_code` via Rust `gateway::approve_watch_device_code`
+    /// using iPhone's own single-owner session. No tokens ever cross WatchConnectivity.
+    private func approveWatchPairingCode(
+        userCode: String,
+        deviceName: String,
         completion: @escaping ([String: Any]) -> Void
     ) {
-        let access = (payload["access_token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let rt = (payload["refresh_token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let gw = ((payload["gateway_url"] as? String) ?? "https://auth.imperal.io")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-
-        let needsRefresh = force || access.isEmpty || Self.isExpiringSoon(access)
-        guard needsRefresh, !rt.isEmpty, let url = URL(string: "\(gw)/v1/auth/refresh") else {
-            completion(payload)
+        let cleanCode = userCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCode.isEmpty else {
+            completion(["ok": false, "error": "empty_user_code"])
             return
         }
+        guard let approveFn = rustApproveWatchCodeFn, let freeFn = rustFreeStringFn else {
+            completion(["ok": false, "error": "watch_approver_unavailable"])
+            return
+        }
+        let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = cleanName.isEmpty ? "Apple Watch" : cleanName
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 12
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("ios-phone", forHTTPHeaderField: "X-Imperal-Surface")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["refresh_token": rt])
-
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
-            guard let self,
-                  let data,
-                  let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let newAccess = (json["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !newAccess.isEmpty else {
-                completion(payload)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let rawPtr: UnsafeMutablePointer<CChar>? = cleanCode.withCString { cCode in
+                effectiveName.withCString { cName in
+                    approveFn(cCode, cName)
+                }
+            }
+            guard let ptr = rawPtr else {
+                completion(["ok": false, "error": "watch_approve_null_response"])
                 return
             }
-            let newRefresh = (json["refresh_token"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? rt
-            self.persistFresherCredentials(accessToken: newAccess, refreshToken: newRefresh, gatewayUrl: gw)
-            var updated = payload
-            updated["access_token"] = newAccess
-            if !newRefresh.isEmpty {
-                updated["refresh_token"] = newRefresh
+            let jsonStr = String(cString: ptr)
+            freeFn(ptr)
+
+            if let data = jsonStr.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                completion(parsed)
+            } else {
+                completion(["ok": false, "error": "watch_approve_invalid_json"])
             }
-            updated["synced_at"] = Date().timeIntervalSince1970
-            completion(updated)
-        }.resume()
+        }
     }
 
     public func session(
         _ session: WCSession,
         didReceiveApplicationContext applicationContext: [String: Any]
     ) {
-        let action = applicationContext["action"] as? String ?? ""
-        if action == "pushRefreshedAuth",
-           let access = applicationContext["access_token"] as? String {
-            let refresh = applicationContext["refresh_token"] as? String ?? ""
-            let gw = applicationContext["gateway_url"] as? String
-            persistFresherCredentials(accessToken: access, refreshToken: refresh, gatewayUrl: gw)
-        }
+        // Intentionally ignore any legacy credential push payloads from older Watch builds.
     }
 
     public func session(
@@ -576,23 +740,29 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         didReceiveMessage message: [String: Any],
         replyHandler: @escaping ([String: Any]) -> Void
     ) {
-        let action = message["action"] as? String ?? ""
-        if action == "syncAuth" {
-            let payload = loadAuthPayload()
-            let forceRefresh = (message["forceRefresh"] as? Bool) ?? false
-            refreshStoredCredentialsIfNeeded(payload: payload, force: forceRefresh) { updated in
-                replyHandler(updated)
+        let action = (message["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if action == "approveWatchPairing" {
+            let userCode = (message["user_code"] as? String) ?? ""
+            let deviceName = (message["device_name"] as? String) ?? "Apple Watch"
+            approveWatchPairingCode(userCode: userCode, deviceName: deviceName) { result in
+                var reply = result
+                let ctx = self.loadNonSecretWatchContext()
+                reply["gateway_url"] = ctx["gateway_url"]
+                reply["language"] = ctx["language"]
+                reply["account"] = ctx["account"]
+                replyHandler(reply)
             }
             return
         }
-        if action == "pushRefreshedAuth",
-           let access = message["access_token"] as? String {
-            let refresh = message["refresh_token"] as? String ?? ""
-            let gw = message["gateway_url"] as? String
-            persistFresherCredentials(accessToken: access, refreshToken: refresh, gatewayUrl: gw)
-            replyHandler(["ok": true])
+
+        if action == "syncContext" || action == "syncAuth" {
+            var ctx = loadNonSecretWatchContext()
+            ctx["pairing_required"] = true
+            replyHandler(ctx)
             return
         }
+
         replyHandler(["ok": true])
     }
     // MARK: - Native Notification Sound (bypasses WKWebView autoplay restrictions)
@@ -685,7 +855,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         voiceAudioQueue.async { [weak self] in
             guard let self else { return }
             self.voiceSessionActive = true
-            self.configureAudioSession(voiceChat: true)
+            if !self.isVoiceChatAudioMode {
+                self.configureAudioSession(voiceChat: true)
+            }
             try? self.ensureVoiceEngineLocked(sampleRate: self.voiceEngineSampleRate)
         }
     }
@@ -699,7 +871,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             guard let self else { return }
             self.voiceSessionActive = true
             do {
-                self.configureAudioSession(voiceChat: true)
+                if !self.isVoiceChatAudioMode {
+                    self.configureAudioSession(voiceChat: true)
+                }
                 try self.ensureVoiceEngineLocked(sampleRate: sr)
                 guard let playerNode = self.voicePlayerNode,
                       let format = AVAudioFormat(
@@ -747,7 +921,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         voiceAudioQueue.async { [weak self] in
             guard let self else { return }
             self.voiceSessionActive = true
-            self.configureAudioSession(voiceChat: true)
+            if !self.isVoiceChatAudioMode {
+                self.configureAudioSession(voiceChat: true)
+            }
             self.encodedQueue.append((data, clampedRate))
             if self.activeEncodedPlayer == nil {
                 self.drainEncodedQueueLocked()
@@ -779,7 +955,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             self.voicePlayerNode = nil
             self.voiceTimePitch = nil
             self.voiceEngine = nil
-            self.configureAudioSession(voiceChat: false)
+            if self.isVoiceChatAudioMode {
+                self.configureAudioSession(voiceChat: false)
+            }
         }
     }
 
@@ -970,8 +1148,76 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             DispatchQueue.main.sync(execute: readMain)
         }
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
-            ?? "0.2.2"
+            ?? "0.0.0-dev"
         return (osVer, devName, appVer)
+    }
+
+    // MARK: - iOS Keychain Secret Storage FFI (for Rust sealed vault & PQ master seed)
+
+    /// Returns a standard-base64 encoded secret of `byteLen` bytes from iOS Keychain
+    /// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), generating it once if absent.
+    public func keychainGetOrCreateSecret(service: String, account: String, byteLen: Int) -> String? {
+        let cleanService = service.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanService.isEmpty, !cleanAccount.isEmpty, byteLen > 0, byteLen <= 4096 else {
+            return nil
+        }
+
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           data.count == byteLen {
+            return data.base64EncodedString()
+        }
+
+        var randomBytes = [UInt8](repeating: 0, count: byteLen)
+        let rngStatus = SecRandomCopyBytes(kSecRandomDefault, byteLen, &randomBytes)
+        guard rngStatus == errSecSuccess else {
+            NSLog("[WebbeeIOSBridge] SecRandomCopyBytes failed: %d", rngStatus)
+            return nil
+        }
+        let secretData = Data(randomBytes)
+
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+            kSecValueData as String: secretData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            NSLog("[WebbeeIOSBridge] SecItemAdd failed for %@/%@: %d", cleanService, cleanAccount, addStatus)
+            return nil
+        }
+        return secretData.base64EncodedString()
+    }
+
+    public func keychainDeleteSecret(service: String, account: String) -> Bool {
+        let cleanService = service.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanService.isEmpty, !cleanAccount.isEmpty else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 
     public func getDeviceKeyInfoJson() -> String {
@@ -1154,11 +1400,13 @@ public func webbee_ios_end_live_activity() {
 @_cdecl("webbee_ios_send_notification")
 public func webbee_ios_send_notification(
     _ title: UnsafePointer<CChar>?,
-    _ body: UnsafePointer<CChar>?
+    _ body: UnsafePointer<CChar>?,
+    _ metadataJson: UnsafePointer<CChar>?
 ) {
     let t = title.map { String(cString: $0) } ?? "Webbee"
     let b = body.map { String(cString: $0) } ?? ""
-    WebbeeIOSBridge.shared.sendLocalNotification(title: t, body: b)
+    let m = metadataJson.map { String(cString: $0) } ?? "{}"
+    WebbeeIOSBridge.shared.sendLocalNotification(title: t, body: b, metadataJson: m)
 }
 
 @_cdecl("webbee_ios_play_notification_sound")
@@ -1232,6 +1480,62 @@ public func webbee_ios_sign_device_assertion(
     let r = reason.map { String(cString: $0) } ?? ""
     let json = WebbeeIOSBridge.shared.signDeviceAssertionJson(challenge: ch, reason: r)
     return strdup(json)
+}
+
+@_cdecl("webbee_ios_keychain_get_or_create_secret")
+public func webbee_ios_keychain_get_or_create_secret(
+    _ service: UnsafePointer<CChar>?,
+    _ account: UnsafePointer<CChar>?,
+    _ byteLen: Int
+) -> UnsafeMutablePointer<CChar>? {
+    let svc = service.map { String(cString: $0) } ?? ""
+    let acc = account.map { String(cString: $0) } ?? ""
+    guard let b64 = WebbeeIOSBridge.shared.keychainGetOrCreateSecret(
+        service: svc,
+        account: acc,
+        byteLen: byteLen
+    ) else {
+        return nil
+    }
+    return strdup(b64)
+}
+
+@_cdecl("webbee_ios_keychain_delete_secret")
+public func webbee_ios_keychain_delete_secret(
+    _ service: UnsafePointer<CChar>?,
+    _ account: UnsafePointer<CChar>?
+) -> Bool {
+    let svc = service.map { String(cString: $0) } ?? ""
+    let acc = account.map { String(cString: $0) } ?? ""
+    return WebbeeIOSBridge.shared.keychainDeleteSecret(service: svc, account: acc)
+}
+
+@_cdecl("webbee_ios_register_rust_watch_approver")
+public func webbee_ios_register_rust_watch_approver(
+    _ approveFn: WebbeeIOSBridge.RustApproveWatchCodeFn?,
+    _ freeFn: WebbeeIOSBridge.RustFreeStringFn?
+) {
+    WebbeeIOSBridge.shared.registerRustWatchApprover(approveFn: approveFn, freeFn: freeFn)
+}
+
+@_cdecl("webbee_ios_register_rust_notification_click_handler")
+public func webbee_ios_register_rust_notification_click_handler(
+    _ handlerFn: WebbeeIOSBridge.RustNotificationClickedFn?
+) {
+    WebbeeIOSBridge.shared.registerRustNotificationClickHandler(handlerFn)
+}
+
+@_cdecl("webbee_ios_register_rust_lifecycle_hooks")
+public func webbee_ios_register_rust_lifecycle_hooks(
+    _ foregroundFn: WebbeeIOSBridge.RustForegroundFn?,
+    _ bgRefreshFn: WebbeeIOSBridge.RustBgRefreshFn?,
+    _ apnsTokenFn: WebbeeIOSBridge.RustApnsTokenFn?
+) {
+    WebbeeIOSBridge.shared.registerRustLifecycleHooks(
+        foregroundFn: foregroundFn,
+        bgRefreshFn: bgRefreshFn,
+        apnsTokenFn: apnsTokenFn
+    )
 }
 
 @_cdecl("webbee_ios_free_string")

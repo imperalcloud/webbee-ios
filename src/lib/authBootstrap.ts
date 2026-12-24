@@ -13,6 +13,7 @@ export type DesktopWalletSummary = WalletSummary;
 
 export interface StoredBootCredentials {
   token: string;
+  signed_in?: boolean;
   email: string;
   nickname?: string;
   plan?: string;
@@ -49,7 +50,7 @@ export async function resolveBootAuthSession(
   client: AuthBootstrapClient
 ): Promise<BootAuthResult> {
   const creds = await client.getStoredCredentials();
-  if (!creds || !creds.token) {
+  if (!creds || (!creds.token && !creds.signed_in)) {
     return { user: null, wallet: null };
   }
 
@@ -83,13 +84,13 @@ export async function resolveBootAuthSession(
       return { user: null, wallet: null };
     }
 
-    // Preserve offline fallback for transient network / 5xx errors
+    // Preserve offline fallback for transient network / 5xx errors (never fabricate a fake email)
     return {
       user: {
         signed_in: true,
-        user_id: creds.user_id || 'imp_u_local',
-        email: creds.email || 'user@imperal.io',
-        nickname: creds.nickname || creds.email?.split('@')[0] || 'User',
+        user_id: creds.user_id || '',
+        email: creds.email || '',
+        nickname: creds.nickname || (creds.email ? creds.email.split('@')[0] : 'User'),
         plan: creds.plan || 'pro',
         plan_status: creds.plan_status || 'active',
       },

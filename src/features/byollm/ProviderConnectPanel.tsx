@@ -4,73 +4,44 @@ import {
   ExternalLink,
   KeyRound,
   Play,
-  RefreshCw,
-  Shield,
   Trash2,
   X,
   Loader2,
-  Cpu,
 } from 'lucide-react';
 import { ActionProgress, InlineError } from '@imperal/ui-kit';
-import type {
-  ByollmConfig,
-  CloudByollmConfig,
-  CloudByollmModel,
-  CloudByollmProviderId,
-  CloudByollmTestResponse,
-  LocalProviderProbe,
-  OAuthLoopbackResult,
-  OAuthLoopbackSession,
-} from '../../types';
+import type { CloudByollmConfig, CloudByollmModel, CloudByollmProviderId, CloudByollmTestResponse, OAuthLoopbackResult, OAuthLoopbackSession } from '@imperal/ui-kit/work';
 import { api, ApiRequestError } from '../../lib/api';
-import { invokeCommand, isTauriRuntime } from '../../lib/bridge';
+import { invokeCommand, isTauriRuntime, openExternalUrl } from '../../lib/bridge';
 import { UiAlert, UiBadge, useI18n } from '../../lib/ui-helpers';
-import {
-  ProviderMeta,
-  normalizeCloudByollmConfig,
-  providerConsoleLabel,
-  providerDescription,
-  sanitizeCandidateKey,
-  validateCustomEndpointUrl,
-  validateKeyFormat,
-} from '@imperal/ui-kit/work';
+import { ProviderMeta, normalizeCloudByollmConfig, providerConsoleLabel, providerDescription, sanitizeCandidateKey, validateCustomEndpointUrl, validateKeyFormat } from '@imperal/ui-kit/work';
+import { tx } from '../../lib/i18n';
+import { Button, IconButton, Input } from '@imperal/ui-kit/controls';
 
 export interface ProviderConnectPanelProps {
   meta: ProviderMeta;
   cloudConfig: CloudByollmConfig | null;
-  localConfig: ByollmConfig;
-  setLocalConfig: React.Dispatch<React.SetStateAction<ByollmConfig>>;
   onCloudUpdated: (next: CloudByollmConfig, discoveredModels?: CloudByollmModel[]) => void;
   onClose?: () => void;
 }
 
 async function openExternalBrowser(url: string): Promise<void> {
-  if (isTauriRuntime()) {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
-    return;
-  }
-  window.open(url, '_blank', 'noopener,noreferrer');
+  await openExternalUrl(url);
 }
 
 export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
   meta,
   cloudConfig,
-  localConfig,
-  setLocalConfig,
   onCloudUpdated,
   onClose,
 }) => {
-  const { locale } = useI18n();
-  const isRu = locale === 'ru';
+  useI18n(); // re-render when the language changes
 
-  const isLocal = false;
-  const cloudProvId: CloudByollmProviderId = meta.id;
-  const existing = cloudConfig?.providers?.[cloudProvId];
+  const cloudProvId = meta.id as CloudByollmProviderId;
+  const existing = cloudProvId ? cloudConfig?.providers?.[cloudProvId] : undefined;
 
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [baseUrlInput, setBaseUrlInput] = useState(existing?.base_url || '');
-  const [showManualForOAuth, setShowManualForOAuth] = useState(false);
+  const [showManualForOAuth, setShowManualForOAuth] = useState(() => Boolean(meta.supportsOAuth));
 
   const [busyAction, setBusyAction] = useState<'none' | 'oauth' | 'test' | 'save' | 'disconnect'>('none');
   const [oauthSessionId, setOauthSessionId] = useState<string | null>(null);
@@ -83,17 +54,6 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
   const [errorHint, setErrorHint] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  // Local mode state
-  const [localProbes, setLocalProbes] = useState<LocalProviderProbe[]>([]);
-  const [detectingLocal, setDetectingLocal] = useState(false);
-  const [testingLocal, setTestingLocal] = useState(false);
-  const [localTestRes, setLocalTestRes] = useState<{
-    ok: boolean;
-    latency_ms?: number;
-    models?: string[];
-    error?: string;
-  } | null>(null);
-
   useEffect(() => {
     activeProviderRef.current = meta.id;
     oauthCancelledRef.current = true;
@@ -101,7 +61,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     if (pendingOAuth) {
       oauthSessionIdRef.current = null;
       setOauthSessionId(null);
-      void invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: pendingOAuth }).catch(
+      void invokeCommand('cancel_openrouter_oauth_loopback', { session_id: pendingOAuth }).catch(
         () => {}
       );
     }
@@ -110,7 +70,6 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     setApiKeyInput('');
     setBaseUrlInput(existing?.base_url || '');
     setTestResult(null);
-    setLocalTestRes(null);
     setErrorMsg(null);
     setErrorHint(null);
     setSuccessMsg(null);
@@ -127,32 +86,12 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       const pendingOAuth = oauthSessionIdRef.current;
       if (pendingOAuth) {
         oauthSessionIdRef.current = null;
-        void invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: pendingOAuth }).catch(
+        void invokeCommand('cancel_openrouter_oauth_loopback', { session_id: pendingOAuth }).catch(
           () => {}
         );
       }
     };
   }, []);
-
-  const runLocalDetect = async () => {
-    setDetectingLocal(true);
-    try {
-      const probes = await invokeCommand<LocalProviderProbe[]>('detect_local_llm_servers');
-      if (Array.isArray(probes)) {
-        setLocalProbes(probes);
-      }
-    } catch {
-      setLocalProbes([]);
-    } finally {
-      setDetectingLocal(false);
-    }
-  };
-
-  useEffect(() => {
-    if (isLocal) {
-      void runLocalDetect();
-    }
-  }, [isLocal]);
 
   const handleOpenRouterOAuth = async () => {
     setErrorMsg(null);
@@ -163,9 +102,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     if (!isTauriRuntime()) {
       setShowManualForOAuth(true);
       setErrorMsg(
-        isRu
-          ? 'OAuth в 1 клик доступен в настольном приложении Webbee Desktop. В веб-предпросмотре введите API-ключ вручную ниже.'
-          : '1-click OAuth requires the Webbee Desktop app. Enter an API key manually below in web preview.'
+        tx('providerConnectPanel.1_click_oauth_requires_the')
       );
       return;
     }
@@ -174,7 +111,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     oauthCancelledRef.current = false;
     setBusyAction('oauth');
     setProgressStep(
-      isRu ? 'Запуск локального OAuth-приёмника...' : 'Starting local OAuth callback listener...'
+      tx('providerConnectPanel.starting_local_oauth_callback_listener')
     );
 
     let session: OAuthLoopbackSession | null = null;
@@ -184,7 +121,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     try {
       session = await invokeCommand<OAuthLoopbackSession>('start_openrouter_oauth_loopback');
       if (isAborted()) {
-        void invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: session.session_id }).catch(
+        void invokeCommand('cancel_openrouter_oauth_loopback', { session_id: session.session_id }).catch(
           () => {}
         );
         return;
@@ -193,11 +130,11 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       setOauthSessionId(session.session_id);
 
       setProgressStep(
-        isRu ? 'Подготовка PKCE-сессии OpenRouter...' : 'Creating OpenRouter PKCE session...'
+        tx('providerConnectPanel.creating_openrouter_pkce_session')
       );
       const start = await api.startOpenRouterOAuth(session.callback_url);
       if (isAborted()) {
-        void invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: session.session_id }).catch(
+        void invokeCommand('cancel_openrouter_oauth_loopback', { session_id: session.session_id }).catch(
           () => {}
         );
         return;
@@ -205,28 +142,24 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       const authUrl = (start.authorize_url || start.auth_url || '').trim();
       if (!authUrl) {
         throw new Error(
-          isRu
-            ? 'Шлюз не вернул ссылку авторизации OpenRouter.'
-            : 'Gateway did not return an OpenRouter authorization URL.'
+          tx('providerConnectPanel.gateway_did_not_return_an')
         );
       }
 
       setProgressStep(
-        isRu
-          ? 'Ожидание подтверждения в браузере...'
-          : 'Waiting for authorization in your browser...'
+        tx('providerConnectPanel.waiting_for_authorization_in_your')
       );
       await openExternalBrowser(authUrl);
       if (isAborted()) {
-        void invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: session.session_id }).catch(
+        void invokeCommand('cancel_openrouter_oauth_loopback', { session_id: session.session_id }).catch(
           () => {}
         );
         return;
       }
 
       const cb = await invokeCommand<OAuthLoopbackResult>('wait_openrouter_oauth_loopback', {
-        sessionId: session.session_id,
-        timeoutSecs: 180,
+        session_id: session.session_id,
+        timeout_secs: 180,
       });
       oauthSessionIdRef.current = null;
       setOauthSessionId(null);
@@ -238,15 +171,13 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       if (!cb.ok || !cb.code) {
         setErrorMsg(
           cb.error ||
-            (isRu ? 'Авторизация OpenRouter не завершена.' : 'OpenRouter authorization was not completed.')
+            (tx('providerConnectPanel.openrouter_authorization_was_not_completed'))
         );
         return;
       }
 
       setProgressStep(
-        isRu
-          ? 'Сохранение ключа в личное хранилище и загрузка моделей...'
-          : 'Saving key securely and loading compatible models...'
+        tx('providerConnectPanel.saving_key_securely_and_loading')
       );
       const exchanged = await api.exchangeOpenRouterOAuth(cb.code, cb.state || start.state);
       const updatedRaw = exchanged.config || (await api.getMyLlmConfig());
@@ -254,14 +185,12 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       onCloudUpdated(updated, exchanged.models);
       if (!isAborted()) {
         setSuccessMsg(
-          isRu
-            ? `OpenRouter подключён (${exchanged.key_hint}) - найдено ${exchanged.models_count} совместимых моделей.`
-            : `OpenRouter connected (${exchanged.key_hint}) - ${exchanged.models_count} compatible models ready.`
+          tx('providerConnectPanel.openrouter_connected_compatible_models_ready', { key_hint: exchanged.key_hint, models_count: exchanged.models_count })
         );
       }
     } catch (e: unknown) {
       if (session?.session_id) {
-        void invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: session.session_id }).catch(
+        void invokeCommand('cancel_openrouter_oauth_loopback', { session_id: session.session_id }).catch(
           () => {}
         );
       }
@@ -291,7 +220,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     setBusyAction('none');
     setProgressStep('');
     if (activeId) {
-      await invokeCommand('cancel_openrouter_oauth_loopback', { sessionId: activeId }).catch(
+      await invokeCommand('cancel_openrouter_oauth_loopback', { session_id: activeId }).catch(
         () => {}
       );
     }
@@ -319,21 +248,19 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     if (trimmedKey) {
       const formatCheck = validateKeyFormat(cloudProvId, trimmedKey);
       if (!formatCheck.ok) {
-        setErrorMsg(formatCheck.message || (isRu ? 'Неверный формат ключа.' : 'Invalid key format.'));
+        setErrorMsg(formatCheck.message || (tx('providerConnectPanel.invalid_key_format')));
         setErrorHint(formatCheck.hint || null);
         return;
       }
       cleanedKey = formatCheck.cleaned;
     } else if (!existing?.has_key && cloudProvId !== 'openai_compatible') {
-      setErrorMsg(isRu ? 'Введите API-ключ для проверки.' : 'Enter an API key to test.');
+      setErrorMsg(tx('providerConnectPanel.enter_an_api_key_to'));
       return;
     }
 
     setBusyAction('test');
     setProgressStep(
-      isRu
-        ? 'Проверка формата → авторизация → каталог моделей → тест инструментов...'
-        : 'Format check → Auth → Live models → Tool-calling probe...'
+      tx('providerConnectPanel.format_check_auth_live_models')
     );
 
     try {
@@ -344,7 +271,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       });
       setTestResult(res);
       if (!res.ok) {
-        setErrorMsg(res.message || (isRu ? 'Проверка не пройдена.' : 'Verification failed.'));
+        setErrorMsg(res.message || (tx('providerConnectPanel.verification_failed')));
         setErrorHint(res.hint || null);
       }
     } catch (e: unknown) {
@@ -381,19 +308,19 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     if (trimmedKey) {
       const formatCheck = validateKeyFormat(cloudProvId, trimmedKey);
       if (!formatCheck.ok) {
-        setErrorMsg(formatCheck.message || (isRu ? 'Неверный формат ключа.' : 'Invalid key format.'));
+        setErrorMsg(formatCheck.message || (tx('providerConnectPanel.invalid_key_format')));
         setErrorHint(formatCheck.hint || null);
         return;
       }
       cleanedKey = formatCheck.cleaned;
     } else if (!existing?.has_key && cloudProvId !== 'openai_compatible') {
-      setErrorMsg(isRu ? 'Введите API-ключ перед сохранением.' : 'Enter an API key before saving.');
+      setErrorMsg(tx('providerConnectPanel.enter_an_api_key_before'));
       return;
     }
 
     setBusyAction('save');
     setProgressStep(
-      isRu ? 'Сохранение ключа в защищённое хранилище...' : 'Saving key to your account vault...'
+      tx('providerConnectPanel.saving_key_to_your_account')
     );
     try {
       const providerPayload: Record<string, unknown> = {
@@ -411,9 +338,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       setApiKeyInput('');
       onCloudUpdated(updated, testResult?.ok ? testResult.models : undefined);
       setSuccessMsg(
-        isRu
-          ? `${meta.label} сохранён и синхронизирован с аккаунтом.`
-          : `${meta.label} saved and synced to your account.`
+        tx('providerConnectPanel.saved_and_synced_to_your', { label: meta.label })
       );
     } catch (e: unknown) {
       if (e instanceof ApiRequestError) {
@@ -440,7 +365,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       setTestResult(null);
       onCloudUpdated(normalizeCloudByollmConfig(res.config));
       setSuccessMsg(
-        isRu ? `Ключ ${meta.label} удалён.` : `${meta.label} key removed.`
+        tx('providerConnectPanel.key_removed', { label: meta.label })
       );
     } catch (e: unknown) {
       setErrorMsg(e instanceof ApiRequestError ? e.detail : String(e));
@@ -449,319 +374,12 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
     }
   };
 
-  // Local mode handlers
-  const handleTestLocal = async () => {
-    setTestingLocal(true);
-    setLocalTestRes(null);
-    try {
-      const res = await invokeCommand<{
-        ok: boolean;
-        endpoint: string;
-        latency_ms: number;
-        models: string[];
-        error?: string;
-      }>('test_local_llm_proxy', {
-        endpoint: localConfig.base_url || 'http://127.0.0.1:11434',
-      });
-      setLocalTestRes(res);
-      if (res.ok && res.models.length > 0 && !localConfig.model) {
-        setLocalConfig((prev) => ({ ...prev, model: res.models[0] }));
-      }
-    } catch (e: unknown) {
-      setLocalTestRes({ ok: false, error: String(e) });
-    } finally {
-      setTestingLocal(false);
-    }
-  };
-
-  const handleSaveLocal = async () => {
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      await invokeCommand('save_byollm_config', {
-        config: {
-          enabled: true,
-          mode: 'byollm',
-          provider: localConfig.provider || 'ollama',
-          model: localConfig.model,
-          base_url: localConfig.base_url || 'http://127.0.0.1:11434',
-          is_local: true,
-          fallback: localConfig.fallback || 'platform',
-        },
-      });
-      setLocalConfig((prev) => ({ ...prev, enabled: true, mode: 'byollm', is_local: true }));
-      setSuccessMsg(
-        isRu
-          ? 'Локальная конфигурация сохранена на этом компьютере.'
-          : 'Local LLM configuration saved on this machine.'
-      );
-    } catch (e: unknown) {
-      setErrorMsg(String(e));
-    }
-  };
-
-  const handleDisableLocal = async () => {
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    try {
-      await invokeCommand('save_byollm_config', {
-        config: {
-          enabled: false,
-          mode: 'imperal',
-          provider: localConfig.provider || 'ollama',
-          model: localConfig.model,
-          base_url: localConfig.base_url || 'http://127.0.0.1:11434',
-          is_local: false,
-          fallback: localConfig.fallback || 'platform',
-        },
-      });
-      setLocalConfig((prev) => ({ ...prev, enabled: false, mode: 'imperal', is_local: false }));
-      setSuccessMsg(
-        isRu
-          ? 'Локальный режим отключён.'
-          : 'Local LLM mode disabled.'
-      );
-    } catch (e: unknown) {
-      setErrorMsg(String(e));
-    }
-  };
-
-  if (isLocal) {
-    const activeProbe = localProbes.find(
-      (p) => (localConfig.base_url || '').replace(/\/+$/, '') === p.endpoint
-    );
-    const availableLocalModels = Array.from(
-      new Set([
-        ...(localTestRes?.ok && Array.isArray(localTestRes.models) ? localTestRes.models : []),
-        ...(activeProbe?.models || []),
-      ])
-    ).filter(Boolean);
-
-    return (
-      <div className="rounded-2xl border border-hair bg-panel p-5 flex flex-col gap-4">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div
-              className="h-10 w-10 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
-              style={{ background: meta.accentBg, color: meta.accentText }}
-            >
-              <Cpu className="h-4 w-4" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-body">
-                {isRu ? 'Локальные модели (Ollama / LM Studio)' : 'Local Models (Ollama / LM Studio)'}
-              </h3>
-              <p className="text-xs text-muted mt-0.5">
-                {providerDescription(meta.id)}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={runLocalDetect}
-              disabled={detectingLocal}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-app px-2.5 py-1.5 text-xs text-body hover:border-[var(--imp-color-primary)] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${detectingLocal ? 'animate-spin' : ''}`} />
-              <span>{isRu ? 'Найти серверы' : 'Auto-detect'}</span>
-            </button>
-            {onClose && (
-              <button
-                type="button"
-                onClick={onClose}
-                className="p-1.5 rounded-lg text-muted hover:text-body hover:bg-app"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {localProbes.map((probe) => {
-            const active = (localConfig.base_url || '').replace(/\/+$/, '') === probe.endpoint;
-            return (
-              <button
-                key={probe.id}
-                type="button"
-                onClick={() =>
-                  setLocalConfig((prev) => ({
-                    ...prev,
-                    provider: probe.id === 'lm_studio' ? 'lm_studio' : 'ollama',
-                    is_local: true,
-                    base_url: probe.endpoint,
-                    model: probe.models[0] || prev.model,
-                  }))
-                }
-                className={`rounded-xl border p-3.5 text-left transition-colors ${
-                  active
-                    ? 'border-[var(--imp-color-primary)] bg-[var(--imp-color-primary)]/8'
-                    : 'border-hair bg-app hover:border-default'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-body">{probe.label}</span>
-                  <UiBadge
-                    label={
-                      probe.ok
-                        ? isRu
-                          ? `Онлайн (${probe.models.length})`
-                          : `Online (${probe.models.length})`
-                        : isRu
-                          ? 'Не найден'
-                          : 'Offline'
-                    }
-                    variant={probe.ok ? 'success' : 'default'}
-                    size="sm"
-                    dot={probe.ok}
-                  />
-                </div>
-                <div className="text-[11px] font-mono text-muted mt-1">{probe.endpoint}</div>
-                {probe.models.length > 0 && (
-                  <div className="text-[10px] font-mono text-muted mt-2 truncate">
-                    {probe.models.slice(0, 3).join(', ')}
-                  </div>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-          <div>
-            <label className="block text-muted mb-1 font-medium">
-              {isRu ? 'Локальный URL' : 'Loopback Endpoint URL'}
-            </label>
-            <input
-              type="text"
-              value={localConfig.base_url || ''}
-              onChange={(e) => setLocalConfig((prev) => ({ ...prev, base_url: e.target.value }))}
-              placeholder="http://127.0.0.1:11434"
-              className="w-full rounded-lg border border-hair bg-app px-3 py-2 text-body font-mono focus:outline-none focus:border-[var(--imp-color-primary)]"
-            />
-          </div>
-          <div>
-            <label className="block text-muted mb-1 font-medium">
-              {isRu ? 'Идентификатор модели' : 'Model Identifier'}
-            </label>
-            {availableLocalModels.length > 0 && (
-              <select
-                value={availableLocalModels.includes(localConfig.model || '') ? localConfig.model || '' : ''}
-                onChange={(e) => {
-                  if (e.target.value) {
-                    setLocalConfig((prev) => ({ ...prev, model: e.target.value }));
-                  }
-                }}
-                className="w-full rounded-lg border border-hair bg-app px-3 py-2 text-body font-mono focus:outline-none focus:border-[var(--imp-color-primary)] mb-1.5"
-              >
-                <option value="">
-                  {isRu
-                    ? `Выбрать из найденных (${availableLocalModels.length})...`
-                    : `Pick detected model (${availableLocalModels.length})...`}
-                </option>
-                {availableLocalModels.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
-                  </option>
-                ))}
-              </select>
-            )}
-            <input
-              type="text"
-              value={localConfig.model || ''}
-              onChange={(e) => setLocalConfig((prev) => ({ ...prev, model: e.target.value }))}
-              placeholder="qwen2.5-coder:32b"
-              className="w-full rounded-lg border border-hair bg-app px-3 py-2 text-body font-mono focus:outline-none focus:border-[var(--imp-color-primary)]"
-            />
-          </div>
-        </div>
-
-        {localTestRes && (
-          <UiAlert
-            variant={localTestRes.ok ? 'success' : 'error'}
-            title={
-              localTestRes.ok
-                ? isRu
-                  ? `Подключение подтверждено (${localTestRes.latency_ms ?? 0} мс)`
-                  : `Connection verified (${localTestRes.latency_ms ?? 0} ms)`
-                : isRu
-                  ? 'Локальный сервер недоступен'
-                  : 'Local server unreachable'
-            }
-            message={
-              localTestRes.ok
-                ? localTestRes.models?.length
-                  ? `${isRu ? 'Модели' : 'Models'}: ${localTestRes.models.slice(0, 6).join(', ')}`
-                  : isRu
-                    ? 'Сервер отвечает, но список моделей пуст.'
-                    : 'Server responded, but no models were listed.'
-                : localTestRes.error || 'Connection failed'
-            }
-          />
-        )}
-
-        {errorMsg && <InlineError>{errorMsg}</InlineError>}
-        {successMsg && <UiAlert variant="success" message={successMsg} />}
-
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <button
-            type="button"
-            onClick={handleTestLocal}
-            disabled={testingLocal}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-app px-3 py-2 text-xs font-medium text-body hover:border-[var(--imp-color-primary)] disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5 text-primary" />
-            <span>
-              {testingLocal
-                ? isRu
-                  ? 'Проверка...'
-                  : 'Probing...'
-                : isRu
-                  ? 'Проверить подключение'
-                  : 'Test Local Connection'}
-            </span>
-          </button>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {localConfig.enabled && localConfig.is_local && (
-              <button
-                type="button"
-                onClick={handleDisableLocal}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-app px-3 py-2 text-xs font-medium text-muted hover:text-body hover:border-default"
-              >
-                <span>{isRu ? 'Отключить локальный режим' : 'Disable Local'}</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={handleSaveLocal}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-[var(--imp-color-text-on-primary)] hover:opacity-90"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>{isRu ? 'Сохранить локально' : 'Save Local Settings'}</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="flex items-start gap-2.5 rounded-xl border border-hair bg-app p-3 text-[11px] text-muted">
-          <Shield className="h-3.5 w-3.5 text-primary mt-0.5 shrink-0" />
-          <span>
-            {isRu
-              ? 'Локальный режим проверяет подключение к Ollama / LM Studio на этой машине (loopback / локальная сеть). Облачные ходы агента сейчас маршрутизируются через облачных провайдеров BYOLLM или Imperal AI.'
-              : 'Local mode verifies connectivity to Ollama / LM Studio on this machine (loopback / LAN). Cloud agent turns currently route through cloud BYOLLM providers or Imperal AI.'}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="rounded-2xl border border-hair bg-panel p-5 flex flex-col gap-4">
+    <div className="surface border p-5 flex flex-col gap-4">
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3">
           <div
-            className="h-10 w-10 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
+            className="h-10 w-10 pill-shape flex items-center justify-center text-xs font-bold shrink-0"
             style={{ background: meta.accentBg, color: meta.accentText }}
           >
             {meta.monogram}
@@ -773,12 +391,8 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
                 <UiBadge
                   label={
                     existing.auth_mode === 'oauth_pkce'
-                      ? isRu
-                        ? 'OAuth подключён'
-                        : 'Connected via OAuth'
-                      : isRu
-                        ? 'Подключён'
-                        : 'Connected'
+                      ? tx('providerConnectPanel.connected_via_oauth')
+                      : tx('providerConnectPanel.connected')
                   }
                   variant="success"
                   size="sm"
@@ -786,7 +400,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
                 />
               )}
               {meta.recommended && !existing?.has_key && (
-                <UiBadge label={isRu ? 'Рекомендуем' : 'Recommended'} variant="primary" size="sm" />
+                <UiBadge label={tx('providerConnectPanel.recommended')} variant="primary" size="sm" />
               )}
             </div>
             <p className="text-xs text-muted mt-0.5">
@@ -796,99 +410,87 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
         </div>
 
         {onClose && (
-          <button
-            type="button"
+          <IconButton
+            size="xs"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-muted hover:text-body hover:bg-app"
-          >
-            <X className="h-4 w-4" />
-          </button>
+            label={tx('apps.close')}
+            icon={<X className="h-4 w-4" />}
+          />
         )}
       </div>
 
       {existing?.has_key && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-hair bg-app px-3.5 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 surface border px-3.5 py-2.5 text-xs">
           <div className="flex items-center gap-2 text-muted">
             <KeyRound className="h-3.5 w-3.5 text-primary" />
-            <span>{isRu ? 'Сохранённый ключ:' : 'Saved key:'}</span>
+            <span>{tx('providerConnectPanel.saved_key')}</span>
             <code className="font-mono text-body">{existing.key_hint || '••••••••'}</code>
             {typeof existing.models_count === 'number' && existing.models_count > 0 && (
-              <span className="text-[11px] text-muted">
-                · {existing.models_count} {isRu ? 'моделей' : 'models'}
+              <span className="text-xs text-muted">
+                · {existing.models_count} {tx('providerConnectPanel.models')}
               </span>
             )}
           </div>
-          <button
-            type="button"
+          <Button
+            variant="ghost-danger"
+            size="xs"
             onClick={handleDisconnectCloud}
             disabled={busyAction !== 'none'}
-            className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--imp-color-danger)] hover:underline disabled:opacity-50"
+            leading={<Trash2 className="h-3 w-3" />}
           >
-            <Trash2 className="h-3 w-3" />
-            <span>{isRu ? 'Отключить / удалить ключ' : 'Disconnect / remove key'}</span>
-          </button>
+            {tx('providerConnectPanel.disconnect_remove_key')}
+          </Button>
         </div>
       )}
 
       {/* OpenRouter 1-Click OAuth PKCE */}
       {meta.supportsOAuth && (
-        <div className="rounded-xl border border-[var(--imp-color-primary)]/30 bg-[var(--imp-color-primary)]/5 p-4 flex flex-col gap-3">
+        <div className="notice notice-info p-4 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="text-xs font-semibold text-body">
-                {isRu ? 'Подключение OpenRouter в 1 клик (OAuth PKCE)' : '1-Click OpenRouter Sign-In (OAuth PKCE)'}
+                {tx('providerConnectPanel.1_click_openrouter_sign_in')}
               </div>
-              <p className="text-[11px] text-muted mt-0.5 leading-relaxed">
-                {isRu
-                  ? 'Авторизуйтесь в аккаунте OpenRouter и задайте лимит расходов. Ключ сохраняется напрямую на сервере и не попадает на диск.'
-                  : 'Sign in with your OpenRouter account and optionally set a spending limit. Your key is stored directly in your account vault without touching disk.'}
+              <p className="text-xs text-muted mt-0.5 leading-relaxed">
+                {tx('providerConnectPanel.sign_in_with_your_openrouter')}
               </p>
             </div>
             <div className="flex items-center gap-2">
               {busyAction === 'oauth' ? (
-                <button
-                  type="button"
+                <Button
                   onClick={handleCancelOAuth}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-panel px-3 py-2 text-xs font-medium text-body hover:border-[var(--imp-color-danger)]"
+                  className="text-sm"
                 >
                   <X className="h-3.5 w-3.5" />
-                  <span>{isRu ? 'Отменить' : 'Cancel'}</span>
-                </button>
+                  <span>{tx('providerConnectPanel.cancel')}</span>
+                </Button>
               ) : (
-                <button
-                  type="button"
+                <Button variant="primary"
                   onClick={handleOpenRouterOAuth}
                   disabled={busyAction !== 'none'}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-[var(--imp-color-text-on-primary)] hover:opacity-90 disabled:opacity-50"
+                  className="border text-sm"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                   <span>
                     {existing?.has_key
-                      ? isRu
-                        ? 'Переподключить через OpenRouter'
-                        : 'Reconnect with OpenRouter'
-                      : isRu
-                        ? 'Подключить через OpenRouter'
-                        : 'Connect with OpenRouter'}
+                      ? tx('providerConnectPanel.reconnect_with_openrouter')
+                      : tx('providerConnectPanel.connect_with_openrouter')}
                   </span>
-                </button>
+                </Button>
               )}
             </div>
           </div>
 
-          <button
-            type="button"
+          <Button
+            variant="link"
+            size="xs"
             onClick={() => setShowManualForOAuth((v) => !v)}
-            className="self-start text-[11px] text-muted hover:text-body underline"
+            className="self-start"
           >
             {showManualForOAuth
-              ? isRu
-                ? 'Скрыть ручной ввод API-ключа'
-                : 'Hide manual API key entry'
-              : isRu
-                ? 'Или ввести API-ключ вручную'
-                : 'Or enter an API key manually'}
-          </button>
+              ? tx('providerConnectPanel.hide_manual_api_key_entry')
+              : tx('providerConnectPanel.or_enter_an_api_key')}
+          </Button>
         </div>
       )}
 
@@ -898,35 +500,34 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
           {meta.requiresBaseUrl && (
             <div>
               <label className="block text-muted mb-1 font-medium">
-                {isRu ? 'HTTPS Base URL' : 'Public HTTPS Base URL'}
+                {tx('providerConnectPanel.public_https_base_url')}
               </label>
-              <input
+              <Input
                 type="url"
                 value={baseUrlInput}
                 onChange={(e) => setBaseUrlInput(e.target.value)}
                 placeholder="https://api.example.com/v1"
-                className="w-full rounded-lg border border-hair bg-app px-3 py-2 text-body font-mono focus:outline-none focus:border-[var(--imp-color-primary)]"
-              />
+                className="w-full font-mono" />
             </div>
           )}
 
           <div>
             <div className="flex items-center justify-between mb-1">
               <label className="text-muted font-medium">
-                {isRu ? 'API-ключ (только запись)' : 'API Key (write-only)'}
+                {tx('providerConnectPanel.api_key_write_only')}
               </label>
               {meta.consoleUrl && (
-                <button
-                  type="button"
+                <Button
+                  variant="link"
+                  size="xs"
                   onClick={() => void openExternalBrowser(meta.consoleUrl!)}
-                  className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline"
+                  trailing={<ExternalLink className="h-3 w-3" />}
                 >
-                  <span>{providerConsoleLabel(meta.id)}</span>
-                  <ExternalLink className="h-3 w-3" />
-                </button>
+                  {providerConsoleLabel(meta.id)}
+                </Button>
               )}
             </div>
-            <input
+            <Input
               type="password"
               autoComplete="off"
               value={apiKeyInput}
@@ -936,28 +537,17 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
               }}
               placeholder={
                 existing?.has_key
-                  ? isRu
-                    ? 'Оставьте пустым, чтобы сохранить текущий ключ'
-                    : 'Leave blank to keep existing key'
+                  ? tx('providerConnectPanel.leave_blank_to_keep_existing')
                   : meta.keyPlaceholder || 'sk-...'
               }
-              className="w-full rounded-lg border border-hair bg-app px-3 py-2 text-body font-mono focus:outline-none focus:border-[var(--imp-color-primary)]"
-            />
-            {meta.keyPlaceholder && (
-              <p className="text-[11px] text-muted mt-1">
-                {isRu
-                  ? `Ожидаемый формат: ${meta.keyPlaceholder}`
-                  : `Expected format: ${meta.keyPlaceholder}`}
-              </p>
-            )}
+              className="w-full font-mono" />
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <button
-              type="button"
+            <Button
               onClick={handleTestCloud}
               disabled={busyAction !== 'none'}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-hair bg-app px-3 py-2 text-xs font-medium text-body hover:border-[var(--imp-color-primary)] disabled:opacity-50"
+              className="text-sm"
             >
               {busyAction === 'test' ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
@@ -966,32 +556,23 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
               )}
               <span>
                 {busyAction === 'test'
-                  ? isRu
-                    ? 'Проверка...'
-                    : 'Verifying...'
-                  : isRu
-                    ? 'Проверить ключ и модели'
-                    : 'Verify Key & Models'}
+                  ? tx('providerConnectPanel.verifying')
+                  : tx('providerConnectPanel.verify_key_models')}
               </span>
-            </button>
+            </Button>
 
-            <button
-              type="button"
+            <Button variant="primary"
               onClick={handleSaveCloud}
               disabled={busyAction !== 'none'}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-[var(--imp-color-text-on-primary)] hover:opacity-90 disabled:opacity-50"
+              className="border text-sm"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span>
                 {testResult?.ok
-                  ? isRu
-                    ? 'Сохранить и использовать'
-                    : 'Save & Use'
-                  : isRu
-                    ? 'Сохранить провайдера'
-                    : 'Save Provider'}
+                  ? tx('providerConnectPanel.save_use')
+                  : tx('providerConnectPanel.save_provider')}
               </span>
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -1003,7 +584,7 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
       {errorMsg && (
         <div className="flex flex-col gap-1">
           <InlineError>{errorMsg}</InlineError>
-          {errorHint && <p className="text-[11px] text-muted pl-1">{errorHint}</p>}
+          {errorHint && <p className="text-xs text-muted pl-1">{errorHint}</p>}
         </div>
       )}
 
@@ -1011,14 +592,15 @@ export const ProviderConnectPanel: React.FC<ProviderConnectPanelProps> = ({
         <UiAlert
           variant="success"
           title={
-            isRu
-              ? `Проверка пройдена (${testResult.latency_ms} мс)`
-              : `Verification passed (${testResult.latency_ms} ms)`
+            tx('providerConnectPanel.verification_passed_ms', { latency_ms: testResult.latency_ms })
           }
           message={
-            isRu
-              ? `Найдено совместимых моделей: ${testResult.models_count ?? 0}. Модель ${testResult.model || '-'} поддерживает вызов инструментов.`
-              : `${testResult.models_count ?? 0} compatible models found. ${testResult.model || 'Model'} passed live tool-calling check.`
+            testResult.model
+              ? tx('providerConnectPanel.models_found_tool_check', {
+                  count: testResult.models_count ?? 0,
+                  model: testResult.model,
+                })
+              : tx('providerConnectPanel.models_found_tool_check_no_model', { count: testResult.models_count ?? 0 })
           }
         />
       )}

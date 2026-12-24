@@ -184,12 +184,12 @@ struct WatchSettingsView: View {
             .padding(.vertical, 2)
 
             Button {
-                authStore.requestSyncFromPhone()
+                authStore.syncPreferencesFromPhone()
             } label: {
                 Label(
                     authStore.isSyncing
-                        ? (isRu ? "Синхронизация…" : "Syncing…")
-                        : (isRu ? "Синхр. с iPhone" : "Sync from iPhone"),
+                        ? (isRu ? "Обновление…" : "Syncing…")
+                        : (isRu ? "Настройки с iPhone" : "Sync iPhone prefs"),
                     systemImage: "arrow.triangle.2.circlepath"
                 )
                 .font(.footnote)

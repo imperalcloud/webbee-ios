@@ -1,7 +1,7 @@
 // Webbee Code Desktop — Core Types & Contracts
 
 export type ThemeMode = 'dark' | 'light' | 'system';
-export type LanguageMode = 'ru' | 'en' | 'auto';
+export type LanguageMode = string;
 export type AgentMode = 'default' | 'plan' | 'autopilot';
 export type ModelTier = '' | 'webbeesmart' | 'supersmart' | 'ultrasmart';
 export type NavSection =
@@ -412,7 +412,7 @@ export interface DesktopSettings {
   gateway_url: string;
   panel_url: string;
   theme: ThemeMode;
-  language: 'ru' | 'en' | 'auto';
+  language: LanguageMode;
   default_agent_mode: AgentMode;
   default_model_tier: ModelTier;
   marathon_mode: boolean;

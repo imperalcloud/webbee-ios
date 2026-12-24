@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, FileText, MessageSquareText, Share2, Sparkles } from 'lucide-react';
+import { Button, SegmentedControl } from '@imperal/ui-kit/controls';
 import { MobileSheet } from '../mobile/MobileSheet';
 import {
   formatConversationWithMode,
@@ -142,13 +143,13 @@ export const ShareChatSheet: React.FC<ShareChatSheetProps> = ({
     >
       <div className="w-full p-4 space-y-4">
         {/* Clean full-width chat identity card */}
-        <div className="w-full rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] px-3.5 py-3">
-          <div className="text-[11px] font-medium uppercase tracking-wide text-[var(--imp-color-text-muted)]">
+        <div className="surface border w-full rounded-2xl px-3.5 py-3">
+          <div className="text-[11px] font-medium uppercase tracking-wide text-muted">
             {isRu ? 'Диалог' : 'Conversation'}
           </div>
           <div
             data-testid="share-chat-title"
-            className="mt-0.5 text-[14px] font-semibold text-[var(--imp-color-text)] break-words"
+            className="mt-0.5 text-[14px] font-semibold text-body break-words"
           >
             {title.trim() || (isRu ? 'Чат с Webbee' : 'Webbee Chat')}
           </div>
@@ -156,42 +157,27 @@ export const ShareChatSheet: React.FC<ShareChatSheetProps> = ({
 
         {/* Even 3-column format segmented switcher */}
         <div className="w-full space-y-1.5">
-          <div className="text-[11px] font-medium text-[var(--imp-color-text-muted)]">
+          <div className="text-[11px] font-medium text-muted">
             {isRu ? 'Формат' : 'Format'}
           </div>
-          <div
-            role="tablist"
+          <SegmentedControl<ShareFormat>
+            size="sm"
+            fullWidth
             aria-label={isRu ? 'Формат экспорта' : 'Share format'}
-            className="grid w-full grid-cols-3 gap-1.5 rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-1"
-          >
-            {formatOptions.map((opt) => {
-              const active = format === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  disabled={opt.disabled}
-                  data-testid={`share-format-${opt.id}`}
-                  onClick={() => setFormat(opt.id)}
-                  className={`min-h-[40px] w-full inline-flex items-center justify-center gap-1.5 rounded-xl px-2 py-2 text-[12px] font-medium transition-colors ${
-                    active
-                      ? 'bg-[var(--imp-color-primary)] text-[var(--imp-color-text-on-primary)] shadow-xs'
-                      : 'text-[var(--imp-color-text-muted)] hover:text-[var(--imp-color-text)]'
-                  } disabled:opacity-40 disabled:cursor-not-allowed`}
-                >
-                  {opt.icon}
-                  <span className="truncate">{opt.label}</span>
-                </button>
-              );
-            })}
-          </div>
+            value={format}
+            onValueChange={setFormat}
+            options={formatOptions.map((opt) => ({
+              value: opt.id,
+              label: opt.label,
+              icon: opt.icon,
+              disabled: opt.disabled,
+            }))}
+          />
         </div>
 
         {/* Full-width scrollable preview card */}
         <div className="w-full space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-[var(--imp-color-text-muted)]">
+          <div className="flex items-center justify-between text-[11px] text-muted">
             <span>{isRu ? 'Предпросмотр' : 'Preview'}</span>
             <span className="font-mono tabular-nums">
               {formattedText.length} {isRu ? 'симв.' : 'chars'}
@@ -199,7 +185,7 @@ export const ShareChatSheet: React.FC<ShareChatSheetProps> = ({
           </div>
           <pre
             data-testid="share-chat-preview"
-            className="w-full max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] p-3.5 font-sans text-[12.5px] leading-relaxed text-[var(--imp-color-text)] select-text"
+            className="surface border w-full max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-2xl p-3.5 font-sans text-[12.5px] leading-relaxed text-body select-text"
           >
             {loading
               ? isRu
@@ -211,36 +197,32 @@ export const ShareChatSheet: React.FC<ShareChatSheetProps> = ({
 
         {/* Even full-width action buttons (>= 48px touch targets) */}
         <div className="grid w-full grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-          <button
-            type="button"
+          <Button
+            variant="primary"
             disabled={loading || busy || !formattedText.trim()}
             data-testid="share-chat-native-btn"
             onClick={() => void handleNativeShare()}
-            className="min-h-[48px] w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-[var(--imp-color-primary)] px-4 py-3 text-[14px] font-semibold text-[var(--imp-color-text-on-primary)] shadow-sm active:scale-[0.99] transition-transform disabled:opacity-50"
+            leading={<Share2 className="h-4 w-4 shrink-0" />}
+            className="min-h-[48px] w-full justify-center"
           >
-            <Share2 className="h-4 w-4 shrink-0" />
-            <span>{isRu ? 'Поделиться…' : 'Share…'}</span>
-          </button>
+            {isRu ? 'Поделиться…' : 'Share…'}
+          </Button>
 
-          <button
-            type="button"
+          <Button
             disabled={loading || !formattedText.trim()}
             data-testid="share-chat-copy-btn"
             onClick={() => void handleCopy()}
-            className="min-h-[48px] w-full inline-flex items-center justify-center gap-2 rounded-2xl border border-[var(--imp-color-border-subtle)] bg-[var(--imp-color-surface-card)] px-4 py-3 text-[14px] font-semibold text-[var(--imp-color-text)] active:scale-[0.99] transition-transform disabled:opacity-50"
+            leading={
+              copied ? (
+                <Check className="h-4 w-4 shrink-0 text-success" />
+              ) : (
+                <Copy className="h-4 w-4 shrink-0 text-muted" />
+              )
+            }
+            className="min-h-[48px] w-full justify-center"
           >
-            {copied ? (
-              <>
-                <Check className="h-4 w-4 shrink-0 text-[var(--imp-color-success)]" />
-                <span>{isRu ? 'Скопировано' : 'Copied'}</span>
-              </>
-            ) : (
-              <>
-                <Copy className="h-4 w-4 shrink-0 text-[var(--imp-color-text-muted)]" />
-                <span>{isRu ? 'Скопировать' : 'Copy text'}</span>
-              </>
-            )}
-          </button>
+            {copied ? (isRu ? 'Скопировано' : 'Copied') : isRu ? 'Скопировать' : 'Copy text'}
+          </Button>
         </div>
       </div>
     </MobileSheet>
