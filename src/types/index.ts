@@ -226,6 +226,11 @@ export interface ConversationInfo {
   pinned?: boolean;
   archived?: boolean;
   project_id?: string | null;
+  owner_id?: string | null;
+  my_role?: string | null;
+  via?: string | null;
+  share_id?: string | null;
+  shared?: boolean;
 }
 
 export interface ChatProject {
@@ -999,24 +1004,37 @@ export interface OrchestraRoomState {
 export type CentralShareResourceType =
   | 'conversation'
   | 'project'
+  | 'agent'
+  | 'account'
   | 'file'
   | 'room'
   | 'board'
   | string;
 
-export type CentralShareRole = 'viewer' | 'commenter' | 'editor' | 'admin' | string;
+export type CentralShareRight = 'view' | 'work' | 'decide' | 'manage';
+export type CentralShareRole = CentralShareRight | 'viewer' | 'commenter' | 'editor' | 'admin' | string;
+export type CentralShareGranteeKind = 'user' | 'agent';
 
 export interface CentralShareGrant {
   id: string;
   resource_type: CentralShareResourceType;
   resource_id: string;
+  resource_label?: string | null;
   resource_title?: string | null;
+  right: CentralShareRight;
   role: CentralShareRole;
-  grantee_type?: 'user' | 'email' | 'group' | 'link' | string;
+  grantee_kind: CentralShareGranteeKind;
+  grantee_type?: 'user' | 'agent' | 'email' | 'group' | 'link' | string;
   grantee_id?: string | null;
+  invite_email?: string | null;
   grantee_email?: string | null;
   grantee_label?: string | null;
   owner_id?: string | null;
+  granted_by?: string | null;
+  granted_by_label?: string | null;
+  direction?: 'outgoing' | 'incoming' | string;
+  status?: 'active' | 'pending' | 'revoked' | 'expired' | string;
+  constraints?: Record<string, unknown> | null;
   share_url?: string | null;
   expires_at?: string | number | null;
   created_at?: string | null;
@@ -1027,13 +1045,19 @@ export interface CentralShareGrant {
 export interface CentralShareCreatePayload {
   resource_type: CentralShareResourceType;
   resource_id: string;
-  role: CentralShareRole;
-  grantee_type?: 'user' | 'email' | 'group' | 'link' | string;
-  grantee_email?: string;
+  resource_label?: string;
+  grantee_kind?: CentralShareGranteeKind;
   grantee_id?: string;
+  grantee_label?: string;
+  right?: CentralShareRight;
+  constraints?: Record<string, unknown> | null;
+  expires_at?: string;
+  /** Legacy compatibility aliases mapped to canonical fields in api.ts */
+  role?: CentralShareRole;
+  grantee_type?: 'user' | 'agent' | 'email' | 'group' | 'link' | string;
+  grantee_email?: string;
   label?: string;
   expires_in_seconds?: number;
-  expires_at?: string;
 }
 
 export interface CentralShareListResult {

@@ -66,6 +66,7 @@ import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar'
 import { MobileRemoteAgentBar } from '../../components/MobileRemoteAgentBar';
 import { MobileShareAccessSheet, type MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
 import { NewProjectDialog } from '../../components/NewProjectDialog';
+import { cleanRemoteAgentMessage } from '../../lib/remoteAgentMessages';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
 import { chargedLineOf } from '../../lib/turnUsage';
@@ -98,6 +99,7 @@ import { formatConversationForShare, shareTextContent, type ShareResult } from '
 import { ShareChatSheet } from './ShareChatSheet';
 import type { LiveAgentSession } from '../verification/verificationApi';
 import type {
+  CentralShareGrant,
   ChatAttachmentRef,
   ChatFileUploadResult,
   ChatSendResponse,
@@ -467,6 +469,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   // Cloud-first Chat Projects (Desktop 1:1 tree), Pinning, Remote Agents & Share state
   const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
+  const [cloudShares, setCloudShares] = useState<CentralShareGrant[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const skipNextLoadForConvIdRef = useRef<string | null>(null);
@@ -656,14 +659,20 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     setError(null);
     try {
       const raw = await invokeCommand<RoomGroup[] | RoomsSnapshot>('list_rooms_and_conversations');
-      const list = Array.isArray(raw)
+      const ownList = Array.isArray(raw)
         ? raw.flatMap((r) => r.conversations || [])
         : raw?.conversations || [];
+      const sharedList = await api.listSharedConversations(100).catch(() => []);
+      const list = [...ownList, ...sharedList];
 
       const dedup = new Map<string, ConversationSummary>();
       for (const item of list) {
-        if (item?.id && !dedup.has(item.id)) {
+        if (!item?.id) continue;
+        const prev = dedup.get(item.id);
+        if (!prev) {
           dedup.set(item.id, item);
+        } else if (!prev.owner_id && item.owner_id) {
+          dedup.set(item.id, { ...prev, ...item });
         }
       }
       const sorted = Array.from(dedup.values()).sort((a, b) =>
@@ -702,16 +711,225 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   }, [clientSurface, initialEmptyChat, isRu, updateProjectsState]);
 
-  const loadMessages = useCallback(async (convId: string) => {
-    setLoadingMessages(true);
-    setError(null);
-    try {
-      const list = await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
-        conversation_id: convId,
-        limit: 100,
+  const loadCloudShares = useCallback(async () => {
+    if (isPreviewRuntime()) {
+      setCloudShares([
+        {
+          id: 'shr_preview_proj_ag_1',
+          resource_type: 'project',
+          resource_id: 'proj_preview_core',
+          resource_label: 'Imperal Core',
+          grantee_kind: 'agent',
+          grantee_id: 'marathon-master-sa584e1',
+          grantee_label: 'Webbee Master',
+          right: 'work',
+          role: 'work',
+          direction: 'outgoing',
+          status: 'active',
+        },
+        {
+          id: 'shr_preview_proj_u_1',
+          resource_type: 'project',
+          resource_id: 'proj_preview_core',
+          resource_label: 'Imperal Core',
+          grantee_kind: 'user',
+          grantee_id: 'alex@imperal.io',
+          grantee_label: 'Alex',
+          right: 'work',
+          role: 'work',
+          direction: 'outgoing',
+          status: 'active',
+        },
+      ]);
+      updateProjectsState((prev) => {
+        if (prev.projects.length > 0) return prev;
+        return {
+          ...prev,
+          projects: [
+            {
+              id: 'proj_preview_core',
+              name: 'Imperal Core',
+              shared: true,
+              member_count: 1,
+            },
+          ],
+          convProjectMap: {
+            ...prev.convProjectMap,
+            preview_desktop_1: 'proj_preview_core',
+          },
+        };
       });
+      return;
+    }
+    try {
+      const res = await api.listCentralShares({ direction: 'all' });
+      if (res.ok) {
+        setCloudShares(
+          res.shares.filter((s) => !s.revoked && s.status !== 'revoked' && s.status !== 'expired')
+        );
+      }
+    } catch {
+      // keep previous shares on transient network failure
+    }
+  }, [updateProjectsState]);
+
+  const handleAssignAgentProject = useCallback(
+    async (agent: LiveAgentSession, projectId: string | null) => {
+      const targetProj = projectId
+        ? projectsStateRef.current.projects.find((p) => p.id === projectId) || null
+        : null;
+      const agentIds = new Set([agent.id, agent.conversation_id].filter((x): x is string => Boolean(x)));
+      const existingShares = cloudShares.filter(
+        (s) =>
+          s.resource_type === 'project' &&
+          s.grantee_kind === 'agent' &&
+          typeof s.grantee_id === 'string' &&
+          agentIds.has(s.grantee_id) &&
+          !s.revoked &&
+          s.status !== 'revoked' &&
+          s.status !== 'expired'
+      );
+
+      if (isPreviewRuntime()) {
+        setCloudShares((prev) => {
+          const kept = prev.filter(
+            (s) =>
+              !(
+                s.resource_type === 'project' &&
+                s.grantee_kind === 'agent' &&
+                typeof s.grantee_id === 'string' &&
+                agentIds.has(s.grantee_id)
+              )
+          );
+          if (!projectId) return kept;
+          return [
+            ...kept,
+            {
+              id: `shr_local_ag_${Date.now()}`,
+              resource_type: 'project',
+              resource_id: projectId,
+              resource_label: targetProj?.name || projectId,
+              grantee_kind: 'agent',
+              grantee_id: agent.id,
+              grantee_label: agentDisplayName(agent),
+              right: 'work',
+              role: 'work',
+              direction: 'outgoing',
+              status: 'active',
+            },
+          ];
+        });
+        showShareToast(
+          projectId
+            ? isRu
+              ? `Агент назначен в «${targetProj?.name || 'проект'}»`
+              : `Agent assigned to “${targetProj?.name || 'project'}”`
+            : isRu
+              ? 'Агент перенесён в Agents'
+              : 'Agent moved to Agents'
+        );
+        return;
+      }
+
+      try {
+        for (const sh of existingShares) {
+          if (sh.resource_id !== projectId) {
+            await api.revokeCentralShare(sh.id);
+          }
+        }
+        const alreadyInTarget =
+          projectId !== null && existingShares.some((s) => s.resource_id === projectId);
+        if (projectId && !alreadyInTarget) {
+          const created = await api.createCentralShare({
+            resource_type: 'project',
+            resource_id: projectId,
+            resource_label: targetProj?.name || projectId,
+            grantee_kind: 'agent',
+            grantee_id: agent.id,
+            grantee_label: agentDisplayName(agent),
+            right: 'work',
+          });
+          if (!created.ok) {
+            setError(created.error || (isRu ? 'Не удалось назначить агента в проект' : 'Failed to assign agent'));
+            return;
+          }
+        }
+        await loadCloudShares();
+        showShareToast(
+          projectId
+            ? isRu
+              ? `Агент назначен в «${targetProj?.name || 'проект'}»`
+              : `Agent assigned to “${targetProj?.name || 'project'}”`
+            : isRu
+              ? 'Агент перенесён в Agents'
+              : 'Agent moved to Agents'
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [cloudShares, isRu, loadCloudShares, showShareToast]
+  );
+
+  const agentProjectMap = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const s of cloudShares) {
+      if (
+        s.resource_type === 'project' &&
+        s.grantee_kind === 'agent' &&
+        s.resource_id &&
+        s.grantee_id &&
+        !s.revoked &&
+        s.status !== 'revoked' &&
+        s.status !== 'expired'
+      ) {
+        map[s.grantee_id] = s.resource_id;
+      }
+    }
+    return map;
+  }, [cloudShares]);
+
+  const projectShareCounts = useMemo<Record<string, number>>(() => {
+    const sets = new Map<string, Set<string>>();
+    for (const s of cloudShares) {
+      if (
+        s.resource_type === 'project' &&
+        s.grantee_kind === 'user' &&
+        s.resource_id &&
+        !s.revoked &&
+        s.status !== 'revoked' &&
+        s.status !== 'expired'
+      ) {
+        const key = (s.grantee_id || s.invite_email || s.id).toLowerCase();
+        const cur = sets.get(s.resource_id) ?? new Set<string>();
+        cur.add(key);
+        sets.set(s.resource_id, cur);
+      }
+    }
+    const counts: Record<string, number> = {};
+    for (const [pid, set] of sets.entries()) {
+      counts[pid] = set.size;
+    }
+    return counts;
+  }, [cloudShares]);
+
+  const loadMessages = useCallback(async (convId: string, ownerId?: string | null, silent = false) => {
+    if (!silent) {
+      setLoadingMessages(true);
+      setError(null);
+    }
+    try {
+      const cleanOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
+      const list = isTauriEnvironment()
+        ? await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
+            conversation_id: convId,
+            limit: 100,
+            owner_id: cleanOwner,
+          })
+        : await api.getConversationMessages(convId, 100, cleanOwner);
       setMessages(Array.isArray(list) ? list : []);
     } catch (err) {
+      if (silent) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/\b404\b|not\s*found/i.test(msg)) {
         setMessages([]);
@@ -721,12 +939,15 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(msg);
       }
     } finally {
-      setLoadingMessages(false);
+      if (!silent) {
+        setLoadingMessages(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     loadConversations();
+    void loadCloudShares();
     if (!isPreviewRuntime()) {
       invokeCommand<VoiceReplyPref>('voice_get_reply_pref')
         .then((pref) => {
@@ -736,7 +957,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         })
         .catch(() => {});
     }
-  }, [loadConversations]);
+  }, [loadConversations, loadCloudShares]);
 
   // Deep-link from OS/push notification tap -> jump straight to the conversation
   const lastHandledOpenConvSeqRef = useRef(0);
@@ -786,12 +1007,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(null);
         return;
       }
-      void loadMessages(selectedConv.id);
+      void loadMessages(selectedConv.id, selectedConv.owner_id ?? null);
     } else {
       setMessages([]);
       setError(null);
     }
-  }, [selectedConv?.id, selectedConv?.room_id, selectedConv?.surface, loadMessages]);
+  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.room_id, selectedConv?.surface, loadMessages]);
 
   useEffect(() => {
     if (newChatSignal > 0) {
@@ -904,6 +1125,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       if (now - lastRefreshAt < 4000) return;
       lastRefreshAt = now;
       void loadConversations();
+      void loadCloudShares();
     };
     const onVisibility = () => {
       if (document.visibilityState === 'visible') refreshIfVisible();
@@ -914,7 +1136,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       window.removeEventListener('focus', refreshIfVisible);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadConversations]);
+  }, [loadConversations, loadCloudShares]);
 
   const handleCreateNewChat = useCallback(
     async (
@@ -1468,7 +1690,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           setActiveAssistantMsgId(null);
           setActiveWorkflowId(null);
 
-          await loadMessages(conv!.id);
+          await loadMessages(conv!.id, conv!.owner_id ?? null);
 
           const willAutoSpeak = Boolean(
             finalText &&
@@ -2572,11 +2794,15 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               : 'Agent poked'
         );
         _onRefreshLiveAgents?.();
+        const curConv = selectedConvRef.current;
+        if (curConv?.id && !(curConv.room_id === 'agent' && curConv.surface === 'agent')) {
+          void loadMessages(curConv.id, curConv.owner_id ?? null, true);
+        }
       } else if (res?.error) {
         setError(res.error);
       }
     },
-    [onPokeAgent, showShareToast, isRu, _onRefreshLiveAgents]
+    [onPokeAgent, showShareToast, isRu, _onRefreshLiveAgents, loadMessages]
   );
 
   const handleSelectSidebarAgent = useCallback(
@@ -2588,19 +2814,22 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         (c) => c.id === targetConvId || (agent.conversation_id && c.id === agent.conversation_id)
       );
       if (existing) {
-        setSelectedConv(existing);
+        setSelectedConv(
+          agent.owner_id && !existing.owner_id ? { ...existing, owner_id: agent.owner_id } : existing
+        );
       } else if (agent.conversation_id) {
         const agentIso = agent.updatedAt
           ? new Date(agent.updatedAt * 1000).toISOString()
           : new Date().toISOString();
         setSelectedConv({
           id: agent.conversation_id,
-          room_id: agent.roomName || 'agent',
+          room_id: agent.roomName || '',
           room_name: agent.roomName || agent.project || 'Agent',
-          title: agent.name || agent.title || agent.project || agent.id,
-          surface: agent.surface || 'agent',
+          title: agentDisplayName(agent),
+          surface: agent.surface || 'terminal',
           updated_at: agentIso,
           message_count: 0,
+          owner_id: agent.owner_id ?? null,
         });
         void loadConversations(agent.conversation_id);
       } else {
@@ -2609,12 +2838,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           : new Date().toISOString();
         setSelectedConv({
           id: agent.id,
-          room_id: agent.roomName || 'agent',
+          room_id: 'agent',
           room_name: agent.roomName || agent.project || 'Agent',
-          title: agent.name || agent.title || agent.project || agent.id,
-          surface: agent.surface || 'agent',
+          title: agentDisplayName(agent),
+          surface: 'agent',
           updated_at: agentIso,
           message_count: 0,
+          owner_id: agent.owner_id ?? null,
         });
       }
     },
@@ -2723,6 +2953,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         convProjectMap={projectsState.convProjectMap}
         pinnedIds={projectsState.pinnedIds}
         liveAgents={realLiveAgents}
+        agentProjectMap={agentProjectMap}
+        projectShareCounts={projectShareCounts}
         selectedAgentId={observedAgent?.id ?? null}
         pokingAgentId={pokingAgentId}
         focusAgentId={focusAgentId}
@@ -2749,6 +2981,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           if (found) void handleTogglePinConversation(found);
         }}
         onAssignConversationProject={handleAssignConversationProject}
+        onAssignAgentProject={handleAssignAgentProject}
         onCreateProject={() => setCreatingProject(true)}
         onRenameProject={handleRenameProjectSubmit}
         onDeleteProject={handleDeleteProject}
@@ -2777,7 +3010,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           setShareAccessTarget({
             resourceType: 'agent',
             resourceId: ag.id,
-            title: ag.name || ag.title || ag.project || ag.id,
+            title: agentDisplayName(ag),
           })
         }
         onOpenSecurityCenter={onOpenSecurityCenter}
@@ -2907,8 +3140,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                         persistedEntries
                       )
                     : [];
+                  const cleanedRemote = isAssistant
+                    ? cleanRemoteAgentMessage(m, Boolean(observedAgent))
+                    : null;
+                  const displayContent = cleanedRemote ? cleanedRemote.cleanText : m.content || '';
                   const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
-                  const stepEntries = savedEntries.filter((e) => e.kind !== 'guide');
+                  const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
+                  const stepEntries =
+                    cleanedRemote && cleanedRemote.steps.length > 0
+                      ? [...baseSteps, ...cleanedRemote.steps]
+                      : baseSteps;
+                  if (cleanedRemote?.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
+                    return null;
+                  }
 
                   return (
                     <React.Fragment key={m.id || `msg_${idx}`}>
@@ -3006,11 +3250,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                             <div className="whitespace-pre-wrap break-words text-[13.5px]">
                               {m.content}
                             </div>
-                          ) : (
+                          ) : displayContent.trim().length > 0 ? (
                             <div className="text-[13.5px]">
-                              <UiMarkdown content={m.content || ''} />
+                              <UiMarkdown content={displayContent} />
                             </div>
-                          )}
+                          ) : null}
 
                           {Array.isArray(m.attachments) && m.attachments.length > 0 && (
                             <div className="mt-2 flex flex-wrap gap-1.5">
@@ -3288,7 +3532,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           value={draftText}
           onChange={setDraftText}
           onSubmit={() => {
-            if (observedAgent && !observedAgent.conversation_id) {
+            if (observedAgent) {
               const trimmed = draftText.trim();
               if (!trimmed) return;
               setDraftText('');
@@ -3314,7 +3558,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           onStop={() => void handleStopTurn()}
           running={sending}
           placeholder={
-            observedAgent && !observedAgent.conversation_id
+            observedAgent
               ? isRu
                 ? `Направить ${agentDisplayName(observedAgent)}…`
                 : `Send instruction to ${agentDisplayName(observedAgent)}…`
@@ -3453,7 +3697,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         open={Boolean(shareAccessTarget)}
         target={shareAccessTarget}
         isRu={isRu}
+        liveAgents={realLiveAgents}
         onClose={() => setShareAccessTarget(null)}
+        onChanged={() => {
+          void loadCloudShares();
+          void loadConversations();
+        }}
         onExportTranscript={
           shareAccessTarget?.resourceType === 'conversation'
             ? () => {

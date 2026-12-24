@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { IconButton } from '@imperal/ui-kit/controls';
 import { tx } from '../../lib/i18n';
@@ -259,7 +260,7 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
       }
     : undefined;
 
-  return (
+  const sheetMarkup = (
     <div
       className="imp-mobile-sheet-backdrop"
       role="dialog"
@@ -329,4 +330,6 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(sheetMarkup, document.body) : sheetMarkup;
 };

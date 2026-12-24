@@ -12,7 +12,14 @@ import {
   Zap,
 } from 'lucide-react';
 import { Button, IconButton } from '@imperal/ui-kit/controls';
-import { agentDisplayName, type ConfirmationGate, type GateDecision } from '@imperal/ui-kit/work';
+import {
+  agentDisplayName,
+  gateOptions,
+  needsDeviceRelease,
+  type ConfirmationGate,
+  type GateDecision,
+} from '@imperal/ui-kit/work';
+import { canReleaseOnThisDevice } from '../lib/deviceRelease';
 import type { LiveAgentSession } from '../features/verification/verificationApi';
 
 export interface MobileRemoteAgentBarProps {
@@ -64,25 +71,6 @@ function getAgentMachineLabel(agent: LiveAgentSession): string {
   return segments.join(' · ');
 }
 
-function readGateChoices(gate: ConfirmationGate | null | undefined): string[] {
-  const params = gate?.params;
-  if (!params || typeof params !== 'object') return [];
-  const raw = params.choices ?? params.options ?? params.answers;
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .map((item) => {
-      if (typeof item === 'string') return item.trim();
-      if (item && typeof item === 'object') {
-        const obj = item as Record<string, unknown>;
-        const label = obj.label ?? obj.title ?? obj.value;
-        if (typeof label === 'string') return label.trim();
-      }
-      return '';
-    })
-    .filter((s) => s.length > 0)
-    .slice(0, 4);
-}
-
 export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   agent,
   isRu,
@@ -99,12 +87,34 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   const title = agentDisplayName(agent);
   const machineLabel = getAgentMachineLabel(agent);
   const statusText = getAgentStateLabel(agent.state, isRu);
-  const activeDetail = agent.need || agent.error || agent.summary || agent.task || '';
-  const choices = readGateChoices(pendingGate);
+  const gateChoices = pendingGate ? gateOptions(pendingGate).slice(0, 6) : [];
+  const agentChoices = Array.isArray(agent.options) ? agent.options.slice(0, 6) : [];
+  const choices = gateChoices.length > 0 ? gateChoices : agentChoices;
+  const gateQuestion = pendingGate
+    ? String(
+        pendingGate.summary ||
+          (pendingGate.params && typeof pendingGate.params.question === 'string'
+            ? pendingGate.params.question
+            : '') ||
+          pendingGate.action ||
+          ''
+      ).trim()
+    : '';
+  const activeDetail =
+    gateQuestion ||
+    agent.question ||
+    agent.need ||
+    agent.error ||
+    agent.step ||
+    agent.summary ||
+    agent.task ||
+    '';
   const progressPct =
     typeof agent.progress === 'number' && Number.isFinite(agent.progress)
       ? Math.max(0, Math.min(100, Math.round(agent.progress)))
       : null;
+  const canReleaseHere = canReleaseOnThisDevice();
+  const isPersonOnlyGate = Boolean(pendingGate && needsDeviceRelease(pendingGate));
 
   const statusToneClass =
     agent.state === 'fail'
@@ -148,7 +158,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
-          {onWake && agent.can_poke && (
+          {onWake && agent.can_poke !== false && (
             <IconButton
               size="sm"
               label={isRu ? 'Разбудить агента' : 'Wake agent'}
@@ -197,7 +207,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         <div className="imp-remote-agent-detail mt-1.5 flex items-start gap-1.5 px-2.5 py-1.5 text-xs text-body/90">
           {agent.state === 'fail' ? (
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-danger" />
-          ) : agent.state === 'wait' ? (
+          ) : agent.state === 'wait' || pendingGate ? (
             <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
           ) : agent.state === 'work' ? (
             <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
@@ -220,54 +230,45 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
       )}
 
-      {pendingGate && (
+      {(pendingGate || choices.length > 0) && (
         <div
           data-testid="remote-agent-pending-gate"
           className="imp-remote-agent-gate mt-2 p-2 space-y-1.5"
         >
-          <div className="flex items-start gap-1.5 text-xs text-body">
-            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
-            <span className="min-w-0 flex-1 leading-snug">
-              {pendingGate.summary || pendingGate.action}
-            </span>
-          </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {onDecideGate && choices.length > 0 ? (
+            {pendingGate && onDecideGate && choices.length > 0 ? (
               choices.map((choice) => (
                 <Button
                   key={choice}
                   size="xs"
                   variant="primary"
                   disabled={decidingGate}
-                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'confirm', choice)}
+                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'answer', choice)}
                 >
                   {choice}
                 </Button>
               ))
-            ) : (
-              onDecideGate &&
-              !pendingGate.requires_panel_release && (
-                <>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    disabled={decidingGate}
-                    onClick={() => void onDecideGate(pendingGate.confirmation_id, 'confirm')}
-                  >
-                    {isRu ? 'Подтвердить' : 'Approve'}
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    disabled={decidingGate}
-                    onClick={() => void onDecideGate(pendingGate.confirmation_id, 'reject')}
-                  >
-                    {isRu ? 'Отклонить' : 'Reject'}
-                  </Button>
-                </>
-              )
-            )}
-            {onOpenSecurityCenter && (
+            ) : pendingGate && onDecideGate ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="primary"
+                  disabled={decidingGate || (isPersonOnlyGate && !canReleaseHere)}
+                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'approve')}
+                >
+                  {isRu ? 'Подтвердить' : 'Approve'}
+                </Button>
+                <Button
+                  size="xs"
+                  variant="danger"
+                  disabled={decidingGate}
+                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'reject')}
+                >
+                  {isRu ? 'Отклонить' : 'Reject'}
+                </Button>
+              </>
+            ) : null}
+            {onOpenSecurityCenter && pendingGate && (
               <Button size="xs" variant="ghost" onClick={onOpenSecurityCenter}>
                 Security Center
               </Button>

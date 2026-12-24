@@ -21,7 +21,6 @@ import {
   WorkspaceSubgroupHeader,
   type WorkspaceItemStatus,
   type WorkspaceSearchItem,
-  type WorkspaceSectionId,
 } from '@imperal/ui-kit/workspace';
 import { Button } from '@imperal/ui-kit/controls';
 import { agentDisplayName as canonicalAgentDisplayName } from '@imperal/ui-kit/work';
@@ -40,6 +39,8 @@ export interface MobileWorkspaceSidebarProps {
   convProjectMap: Record<string, string>;
   pinnedIds: string[];
   liveAgents: LiveAgentSession[];
+  agentProjectMap?: Record<string, string>;
+  projectShareCounts?: Record<string, number>;
   selectedAgentId?: string | null;
   pokingAgentId?: string | null;
   focusAgentId?: string | null;
@@ -49,6 +50,7 @@ export interface MobileWorkspaceSidebarProps {
   onDeleteConversation: (convId: string) => void | Promise<void>;
   onTogglePinConversation: (convId: string) => void;
   onAssignConversationProject: (convId: string, projectId: string | null) => void;
+  onAssignAgentProject?: (agent: LiveAgentSession, projectId: string | null) => void | Promise<void>;
   onCreateProject: () => void;
   onRenameProject: (projectId: string, nextName: string) => void;
   onDeleteProject: (projectId: string) => void;
@@ -82,7 +84,8 @@ function agentDisplayName(agent: LiveAgentSession): string {
  * Canonical Mobile Workspace Sidebar (1:1 parity with Webbee Desktop's DesktopWorkspaceSidebar
  * Vlad v4 using `@imperal/ui-kit/workspace` primitives):
  *   Header: Start new + Search (opens WorkspaceSearchModal)
- *   5 Sections: Chats, Agents, Projects (with nested subgroups), Automations, Orchestra
+ *   3 Core Mobile Sections: Chats, Agents (strictly unassigned), Projects (with nested agent & chat subgroups)
+ *   (Routines/Automations and Orchestra intentionally hidden on mobile until mobile rollout)
  */
 export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   open,
@@ -94,6 +97,8 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   convProjectMap,
   pinnedIds,
   liveAgents,
+  agentProjectMap = {},
+  projectShareCounts = {},
   selectedAgentId = null,
   pokingAgentId = null,
   focusAgentId = null,
@@ -103,6 +108,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   onDeleteConversation,
   onTogglePinConversation,
   onAssignConversationProject,
+  onAssignAgentProject,
   onCreateProject,
   onRenameProject,
   onDeleteProject,
@@ -114,12 +120,10 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   onShareAgent,
   onOpenSecurityCenter,
 }) => {
-  const [sectionsOpen, setSectionsOpen] = useState<Record<WorkspaceSectionId, boolean>>({
+  const [sectionsOpen, setSectionsOpen] = useState<Record<'chats' | 'agents' | 'projects', boolean>>({
     chats: true,
     agents: true,
     projects: true,
-    automations: false,
-    orchestra: false,
   });
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
@@ -128,28 +132,56 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [movingChatId, setMovingChatId] = useState<string | null>(null);
+  const [movingAgentId, setMovingAgentId] = useState<string | null>(null);
 
   const settingsAnchorRef = useRef<HTMLElement | null>(null);
   const [settingsMenu, setSettingsMenu] = useState<SettingsMenuState>(null);
 
   const validProjectIds = useMemo(() => new Set(projects.map((p) => p.id)), [projects]);
 
+  // Deduplicate live agents by id and conversation_id so the same agent never renders twice
+  const uniqueLiveAgents = useMemo(() => {
+    const out: LiveAgentSession[] = [];
+    const seenIds = new Set<string>();
+    const seenConvIds = new Set<string>();
+    for (const ag of liveAgents) {
+      if (!ag?.id || seenIds.has(ag.id)) continue;
+      if (ag.conversation_id && seenConvIds.has(ag.conversation_id)) continue;
+      seenIds.add(ag.id);
+      if (ag.conversation_id) seenConvIds.add(ag.conversation_id);
+      out.push(ag);
+    }
+    return out;
+  }, [liveAgents]);
+
+  // Collect conversation IDs owned by active agents so agents are never duplicated as Chats
+  const agentConversationIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ag of uniqueLiveAgents) {
+      set.add(ag.id);
+      if (ag.conversation_id) set.add(ag.conversation_id);
+    }
+    return set;
+  }, [uniqueLiveAgents]);
+
   const sortedConversations = useMemo(() => {
     const pinSet = new Set(pinnedIds);
-    return [...conversations].sort((a, b) => {
-      const aPin = Boolean(a.pinned) || pinSet.has(a.id) ? 1 : 0;
-      const bPin = Boolean(b.pinned) || pinSet.has(b.id) ? 1 : 0;
-      if (aPin !== bPin) return bPin - aPin;
-      const ta = Date.parse(a.updated_at || '') || 0;
-      const tb = Date.parse(b.updated_at || '') || 0;
-      return tb - ta;
-    });
-  }, [conversations, pinnedIds]);
+    return [...conversations]
+      .filter((c) => !agentConversationIds.has(c.id))
+      .sort((a, b) => {
+        const aPin = Boolean(a.pinned) || pinSet.has(a.id) ? 1 : 0;
+        const bPin = Boolean(b.pinned) || pinSet.has(b.id) ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        const ta = Date.parse(a.updated_at || '') || 0;
+        const tb = Date.parse(b.updated_at || '') || 0;
+        return tb - ta;
+      });
+  }, [conversations, pinnedIds, agentConversationIds]);
 
   const conversationsByProject = useMemo(() => {
     const map = new Map<string, ConversationSummary[]>();
     for (const conv of sortedConversations) {
-      const pid = convProjectMap[conv.id];
+      const pid = convProjectMap[conv.id] || conv.project_id || null;
       if (pid && validProjectIds.has(pid)) {
         const list = map.get(pid);
         if (list) list.push(conv);
@@ -161,12 +193,15 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
 
   const unassignedConversations = useMemo(() => {
     return sortedConversations.filter((c) => {
-      const pid = convProjectMap[c.id];
+      const pid = convProjectMap[c.id] || c.project_id || null;
       return !pid || !validProjectIds.has(pid);
     });
   }, [sortedConversations, convProjectMap, validProjectIds]);
 
-  const agentsByProject = useMemo(() => {
+  // 1:1 Desktop detectLiveAgentProjectId precedence:
+  // (1) explicit project->agent share map, (2) live.project_id, (3) conversation project map,
+  // (4) exact normalized project/room name match.
+  const { agentsByProject, agentAssignedProjectById } = useMemo(() => {
     const normalizeKey = (raw: string | null | undefined): string => {
       if (!raw) return '';
       const trimmed = raw.trim();
@@ -174,45 +209,60 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
       return tail.toLowerCase().replace(/[\s_-]+/g, '');
     };
 
-    const map = new Map<string, LiveAgentSession[]>();
-    for (const ag of liveAgents) {
+    const byProject = new Map<string, LiveAgentSession[]>();
+    const assignedMap = new Map<string, string>();
+    for (const ag of uniqueLiveAgents) {
       let matchedProjectId: string | null = null;
-      if (ag.conversation_id) {
+
+      // 1. Server project->agent shares (agentProjectMap)
+      const directSharePid = agentProjectMap[ag.id] || (ag.conversation_id ? agentProjectMap[ag.conversation_id] : undefined);
+      if (directSharePid && validProjectIds.has(directSharePid)) {
+        matchedProjectId = directSharePid;
+      }
+
+      // 2. Explicit server project_id on live session
+      if (!matchedProjectId && ag.project_id && validProjectIds.has(ag.project_id)) {
+        matchedProjectId = ag.project_id;
+      }
+
+      // 3. Conversation project assignment
+      if (!matchedProjectId && ag.conversation_id) {
         const mapped = convProjectMap[ag.conversation_id];
         if (mapped && validProjectIds.has(mapped)) {
           matchedProjectId = mapped;
         }
       }
+
+      // 4. Exact normalized project name match (repo folder / roomName)
       if (!matchedProjectId) {
-        const candidates = [ag.project, ag.roomName, ag.title, ag.name]
+        const candidates = [ag.project, ag.roomName]
           .map((v) => normalizeKey(v))
           .filter(Boolean);
-        const matchProj = projects.find((p) => {
-          const pNorm = normalizeKey(p.name);
-          const idNorm = normalizeKey(p.id);
-          if (!pNorm && !idNorm) return false;
-          return candidates.some(
-            (c) => c === pNorm || c === idNorm || (pNorm.length >= 3 && c.includes(pNorm))
-          );
-        });
-        if (matchProj) matchedProjectId = matchProj.id;
+        if (candidates.length > 0) {
+          const matchProj = projects.find((p) => {
+            const pNorm = normalizeKey(p.name);
+            const idNorm = normalizeKey(p.id);
+            if (!pNorm && !idNorm) return false;
+            return candidates.some((c) => c === pNorm || c === idNorm);
+          });
+          if (matchProj) matchedProjectId = matchProj.id;
+        }
       }
-      if (matchedProjectId) {
-        const list = map.get(matchedProjectId);
-        if (list) list.push(ag);
-        else map.set(matchedProjectId, [ag]);
-      }
-    }
-    return map;
-  }, [liveAgents, projects, convProjectMap, validProjectIds]);
 
-  const unassignedAgents = useMemo(() => {
-    const assigned = new Set<string>();
-    for (const list of agentsByProject.values()) {
-      for (const ag of list) assigned.add(ag.id);
+      if (matchedProjectId) {
+        assignedMap.set(ag.id, matchedProjectId);
+        const list = byProject.get(matchedProjectId);
+        if (list) list.push(ag);
+        else byProject.set(matchedProjectId, [ag]);
+      }
     }
-    return liveAgents.filter((ag) => !assigned.has(ag.id));
-  }, [liveAgents, agentsByProject]);
+    return { agentsByProject: byProject, agentAssignedProjectById: assignedMap };
+  }, [uniqueLiveAgents, projects, convProjectMap, agentProjectMap, validProjectIds]);
+
+  // Strictly ONLY unassigned agents appear in the top-level Agents section (zero duplicates with Projects)
+  const unassignedAgents = useMemo(() => {
+    return uniqueLiveAgents.filter((ag) => !agentAssignedProjectById.has(ag.id));
+  }, [uniqueLiveAgents, agentAssignedProjectById]);
 
   const searchItems = useMemo<WorkspaceSearchItem[]>(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -240,23 +290,25 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
         });
       }
     }
-    for (const ag of liveAgents) {
+    for (const ag of uniqueLiveAgents) {
       const name = agentDisplayName(ag);
       const sub = ag.summary || ag.task || ag.device || '';
       if (!q || name.toLowerCase().includes(q) || sub.toLowerCase().includes(q)) {
+        const pid = agentAssignedProjectById.get(ag.id);
+        const projName = pid ? projects.find((p) => p.id === pid)?.name : undefined;
         out.push({
           id: `agent:${ag.id}`,
           name,
           kind: 'agent',
-          source: tx('workspace.sidebar.section.agents'),
+          source: projName || tx('workspace.sidebar.section.agents'),
           subtitle: sub || undefined,
         });
       }
     }
     return out;
-  }, [searchQuery, projects, sortedConversations, convProjectMap, liveAgents, isRu]);
+  }, [searchQuery, projects, sortedConversations, convProjectMap, uniqueLiveAgents, agentAssignedProjectById, isRu]);
 
-  const toggleSection = (key: WorkspaceSectionId) => {
+  const toggleSection = (key: 'chats' | 'agents' | 'projects') => {
     setSectionsOpen((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
@@ -264,6 +316,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     setSettingsMenu(null);
     setConfirmDeleteId(null);
     setMovingChatId(null);
+    setMovingAgentId(null);
   };
 
   const handleSelectAgent = (agent: LiveAgentSession) => {
@@ -447,8 +500,20 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                     }
                     environment="cloud"
                     environmentTooltip={tx('workspace.sidebar.env_cloud')}
-                    accessCount={proj.shared ? proj.member_count || 1 : undefined}
+                    accessCount={
+                      projectShareCounts?.[proj.id] ||
+                      (proj.shared ? proj.member_count || 1 : undefined)
+                    }
                     accessTooltip={tx('workspace.sidebar.access_shared')}
+                    onOpenAccess={
+                      onShareProject
+                        ? (e) => {
+                            e.stopPropagation();
+                            onClose();
+                            onShareProject(proj);
+                          }
+                        : undefined
+                    }
                     onAdd={() => {
                       setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
                       onNewChat(proj.id);
@@ -459,6 +524,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                       settingsAnchorRef.current = e.currentTarget;
                       setConfirmDeleteId(null);
                       setMovingChatId(null);
+                      setMovingAgentId(null);
                       setSettingsMenu({ kind: 'project', project: proj });
                     }}
                     editing={editingProjectId === proj.id}
@@ -492,28 +558,6 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                 );
               })}
             </WorkspaceSidebarSection>
-
-            {/* 4. Automations */}
-            <WorkspaceSidebarSection
-              id="automations"
-              title={tx('workspace.sidebar.section.automations')}
-              open={sectionsOpen.automations}
-              onToggle={() => toggleSection('automations')}
-              divider
-              emptyLabel={tx('workspace.sidebar.empty_section')}
-              data-testid="sidebar-automations-section"
-            />
-
-            {/* 5. Orchestra */}
-            <WorkspaceSidebarSection
-              id="orchestra"
-              title={tx('workspace.sidebar.section.orchestra')}
-              open={sectionsOpen.orchestra}
-              onToggle={() => toggleSection('orchestra')}
-              divider
-              emptyLabel={tx('workspace.sidebar.empty_section')}
-              data-testid="sidebar-orchestra-section"
-            />
           </WorkspaceSidebarScroll>
         </div>
       </aside>
@@ -773,101 +817,149 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
 
         {settingsMenu?.kind === 'agent' && (
           <div className="flex flex-col gap-1 p-1.5">
-            <div className="px-1 text-xs font-semibold text-body truncate">
-              {agentDisplayName(settingsMenu.agent)}
-            </div>
-            {settingsMenu.agent.device && (
-              <div className="px-1 flex items-center gap-1 text-2xs text-muted">
-                <Laptop className="h-3 w-3 shrink-0" />
-                <span className="truncate">{settingsMenu.agent.device}</span>
+            {movingAgentId === settingsMenu.agent.id && onAssignAgentProject ? (
+              <div className="flex flex-col gap-0.5">
+                <div className="px-2 py-1 text-2xs font-semibold uppercase text-muted">
+                  {isRu ? 'Назначить агента в проект' : 'Assign agent to project'}
+                </div>
+                <button
+                  type="button"
+                  className="imp-ws-mobile-menu-item"
+                  onClick={() => {
+                    const ag = settingsMenu.agent;
+                    closeMenu();
+                    void onAssignAgentProject(ag, null);
+                  }}
+                >
+                  <span>{isRu ? 'Без проекта (в Agents)' : 'Unassigned (in Agents)'}</span>
+                </button>
+                {projects.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const ag = settingsMenu.agent;
+                      setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
+                      closeMenu();
+                      void onAssignAgentProject(ag, p.id);
+                    }}
+                  >
+                    <span className="truncate">{p.name}</span>
+                  </button>
+                ))}
               </div>
-            )}
-            {(settingsMenu.agent.summary || settingsMenu.agent.task || settingsMenu.agent.need) && (
-              <div className="px-1 text-2xs text-muted">
-                {settingsMenu.agent.need || settingsMenu.agent.summary || settingsMenu.agent.task}
-              </div>
-            )}
-            {onSelectAgent && (
-              <button
-                type="button"
-                className="imp-ws-mobile-menu-item"
-                onClick={() => {
-                  const ag = settingsMenu.agent;
-                  closeMenu();
-                  onClose();
-                  onSelectAgent(ag);
-                }}
-              >
-                <Laptop className="h-3.5 w-3.5 shrink-0" />
-                <span>{isRu ? 'Управлять агентом' : 'Inspect & steer'}</span>
-              </button>
-            )}
-            {settingsMenu.agent.conversation_id && onOpenAgentConversation && (
-              <button
-                type="button"
-                className="imp-ws-mobile-menu-item"
-                onClick={() => {
-                  const cid = settingsMenu.agent.conversation_id!;
-                  closeMenu();
-                  onOpenAgentConversation(cid);
-                  onClose();
-                }}
-              >
-                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                <span>{isRu ? 'Открыть историю' : 'Open history'}</span>
-              </button>
-            )}
-            {onShareAgent && (
-              <button
-                type="button"
-                className="imp-ws-mobile-menu-item"
-                onClick={() => {
-                  const ag = settingsMenu.agent;
-                  closeMenu();
-                  onClose();
-                  onShareAgent(ag);
-                }}
-              >
-                <Share2 className="h-3.5 w-3.5 shrink-0" />
-                <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
-              </button>
-            )}
-            {settingsMenu.agent.can_poke && onPokeAgent && (
-              <button
-                type="button"
-                disabled={pokingAgentId === settingsMenu.agent.id}
-                className="imp-ws-mobile-menu-item"
-                onClick={() => {
-                  const aid = settingsMenu.agent.id;
-                  closeMenu();
-                  onPokeAgent(aid);
-                }}
-              >
-                <Zap className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  {pokingAgentId === settingsMenu.agent.id
-                    ? isRu
-                      ? 'Бужу…'
-                      : 'Waking…'
-                    : isRu
-                      ? 'Разбудить'
-                      : 'Poke'}
-                </span>
-              </button>
-            )}
-            {settingsMenu.agent.state === 'wait' && onOpenSecurityCenter && (
-              <button
-                type="button"
-                className="imp-ws-mobile-menu-item"
-                onClick={() => {
-                  closeMenu();
-                  onClose();
-                  onOpenSecurityCenter();
-                }}
-              >
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                <span>{isRu ? 'Проверить' : 'Review'}</span>
-              </button>
+            ) : (
+              <>
+                <div className="px-1 text-xs font-semibold text-body truncate">
+                  {agentDisplayName(settingsMenu.agent)}
+                </div>
+                {settingsMenu.agent.device && (
+                  <div className="px-1 flex items-center gap-1 text-2xs text-muted">
+                    <Laptop className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{settingsMenu.agent.device}</span>
+                  </div>
+                )}
+                {(settingsMenu.agent.summary || settingsMenu.agent.task || settingsMenu.agent.need) && (
+                  <div className="px-1 text-2xs text-muted">
+                    {settingsMenu.agent.need || settingsMenu.agent.summary || settingsMenu.agent.task}
+                  </div>
+                )}
+                {onSelectAgent && (
+                  <button
+                    type="button"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const ag = settingsMenu.agent;
+                      closeMenu();
+                      onClose();
+                      onSelectAgent(ag);
+                    }}
+                  >
+                    <Laptop className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Управлять агентом' : 'Inspect & steer'}</span>
+                  </button>
+                )}
+                {settingsMenu.agent.conversation_id && onOpenAgentConversation && (
+                  <button
+                    type="button"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const cid = settingsMenu.agent.conversation_id!;
+                      closeMenu();
+                      onOpenAgentConversation(cid);
+                      onClose();
+                    }}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Открыть историю' : 'Open history'}</span>
+                  </button>
+                )}
+                {onAssignAgentProject && projects.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="ws-sidebar-agent-move-project"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => setMovingAgentId(settingsMenu.agent.id)}
+                  >
+                    <FolderInput className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Проект агента…' : 'Assign to project…'}</span>
+                  </button>
+                )}
+                {onShareAgent && (
+                  <button
+                    type="button"
+                    data-testid="ws-sidebar-agent-share"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const ag = settingsMenu.agent;
+                      closeMenu();
+                      onClose();
+                      onShareAgent(ag);
+                    }}
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
+                  </button>
+                )}
+                {settingsMenu.agent.can_poke && onPokeAgent && (
+                  <button
+                    type="button"
+                    disabled={pokingAgentId === settingsMenu.agent.id}
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      const aid = settingsMenu.agent.id;
+                      closeMenu();
+                      onPokeAgent(aid);
+                    }}
+                  >
+                    <Zap className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {pokingAgentId === settingsMenu.agent.id
+                        ? isRu
+                          ? 'Бужу…'
+                          : 'Waking…'
+                        : isRu
+                          ? 'Разбудить'
+                          : 'Poke'}
+                    </span>
+                  </button>
+                )}
+                {settingsMenu.agent.state === 'wait' && onOpenSecurityCenter && (
+                  <button
+                    type="button"
+                    className="imp-ws-mobile-menu-item"
+                    onClick={() => {
+                      closeMenu();
+                      onClose();
+                      onOpenSecurityCenter();
+                    }}
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                    <span>{isRu ? 'Проверить' : 'Review'}</span>
+                  </button>
+                )}
+              </>
             )}
           </div>
         )}

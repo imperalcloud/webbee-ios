@@ -780,12 +780,17 @@
   padding-inline: 6px;
 }
 
-/* On touch devices (no hover), keep row settings buttons accessible */
-@media (hover: none) {
+/* On touch / mobile viewports, keep row settings (gear) and section buttons always visible & tappable */
+@media (hover: none), (max-width: 1023px) {
+  .imp-ws-mobile-drawer .imp-ws-quiet {
+    opacity: 0.85;
+    pointer-events: auto;
+  }
   .imp-ws-mobile-drawer .imp-ws-row-actions,
   .imp-ws-mobile-drawer .imp-ws-section-chevron {
-    opacity: 0.72;
+    opacity: 0.85;
     visibility: visible;
+    pointer-events: auto;
   }
 }
 

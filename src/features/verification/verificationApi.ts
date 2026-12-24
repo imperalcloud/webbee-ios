@@ -459,6 +459,18 @@ export interface LiveAgentSession extends OrchestraAgentSession {
   can_reply?: boolean;
   conversation_id?: string;
   summary?: string;
+  project_id?: string;
+  owner_id?: string;
+  step?: string;
+  question?: string;
+  options?: string[];
+  pending_consent?: Record<string, unknown> | null;
+  usage?: {
+    turns?: number;
+    tokens?: number;
+    credits?: number;
+    cost_usd?: number;
+  };
 }
 
 export interface AgentPokeResponse {
@@ -594,6 +606,56 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const effectiveState: CanonicalAgentState =
       busy === true && normalizedState === 'idle' ? 'work' : normalizedState;
 
+    const projectObj =
+      obj.project && typeof obj.project === 'object' && !Array.isArray(obj.project)
+        ? (obj.project as Record<string, unknown>)
+        : null;
+    const projectId =
+      asString(obj.project_id) ??
+      (projectObj ? asString(projectObj.id) ?? asString(projectObj.project_id) : undefined);
+    const ownerId =
+      asString(obj.owner_id) ??
+      asString(obj.owner_user_id) ??
+      asString(obj.shared_by);
+    const pendingConsent =
+      obj.pending_consent &&
+      typeof obj.pending_consent === 'object' &&
+      !Array.isArray(obj.pending_consent)
+        ? (obj.pending_consent as Record<string, unknown>)
+        : null;
+    const rawOptions = Array.isArray(obj.options)
+      ? obj.options
+      : Array.isArray(pendingConsent?.options)
+        ? (pendingConsent.options as unknown[])
+        : Array.isArray(pendingConsent?.choices)
+          ? (pendingConsent.choices as unknown[])
+          : [];
+    const options = rawOptions
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>;
+          return asString(rec.label) ?? asString(rec.title) ?? asString(rec.value) ?? '';
+        }
+        return '';
+      })
+      .filter((s) => s.length > 0);
+    const question =
+      asString(obj.question) ??
+      (pendingConsent ? asString(pendingConsent.question) ?? asString(pendingConsent.summary) : undefined);
+    const usageObj =
+      obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
+        ? (obj.usage as Record<string, unknown>)
+        : null;
+    const usage = usageObj
+      ? {
+          turns: asNumber(usageObj.turns),
+          tokens: asNumber(usageObj.tokens) ?? asNumber(usageObj.total_tokens),
+          credits: asNumber(usageObj.credits),
+          cost_usd: asNumber(usageObj.cost_usd),
+        }
+      : undefined;
+
     out.push({
       id,
       name: asString(obj.name) ?? asString(obj.agent_name),
@@ -606,6 +668,8 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
         summary ??
         asString(obj.last_request),
       project: summarizeMetaField(obj.project) ?? asString(obj.workspace) ?? asString(obj.repo),
+      project_id: projectId,
+      owner_id: ownerId,
       roomName: asString(obj.room_name) ?? asString(obj.roomName),
       done,
       all,
@@ -627,6 +691,11 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       status: statusStr,
       busy,
       current_action: currentAction,
+      step: asString(obj.step) ?? currentAction,
+      question,
+      options: options.length > 0 ? options : undefined,
+      pending_consent: pendingConsent,
+      usage,
       tandem: summarizeTandemField(obj.tandem),
       can_poke: typeof obj.can_poke === 'boolean' ? obj.can_poke : undefined,
       can_reply: typeof obj.can_reply === 'boolean' ? obj.can_reply : undefined,
@@ -698,6 +767,13 @@ export function mergeAgentSessions(
       can_reply: live.can_reply ?? existing.can_reply,
       conversation_id: live.conversation_id ?? existing.conversation_id,
       summary: live.summary ?? existing.summary,
+      project_id: live.project_id ?? existing.project_id,
+      owner_id: live.owner_id ?? existing.owner_id,
+      step: live.step ?? existing.step,
+      question: live.question ?? existing.question,
+      options: live.options ?? existing.options,
+      pending_consent: live.pending_consent ?? existing.pending_consent,
+      usage: live.usage ?? existing.usage,
       source: "merged",
     });
   }
@@ -1192,17 +1268,26 @@ export class VerificationApiClient {
   }
 
   /**
-   * Canonical wake / poke for a live agent session:
-   * `POST /v1/agents/{session_id}/poke` (falls back to `POST /v1/agent/sessions/{session_id}/wake`).
+   * Canonical wake / poke / reply for a live agent session (gateway aab2116 / Desktop AgentReplyBox):
+   * `POST /v1/agents/{session_id}/poke` with `{ reason: "user_poke", iid, text? }`.
+   * Falls back to `/v1/agent/sessions/{session_id}/inject` (when text is given) or `/wake` on 404/405.
    */
   async pokeAgentSession(sessionId: string, prompt?: string): Promise<AgentPokeResponse> {
     const id = sessionId.trim();
     if (!id) {
       throw new VerificationApiError(422, 'Session id is required', 'invalid_session_id');
     }
-    const payload: Record<string, unknown> = {};
-    if (prompt && prompt.trim()) {
-      payload.prompt = prompt.trim();
+    const iid =
+      typeof crypto !== 'undefined' && 'randomUUID' in crypto
+        ? crypto.randomUUID()
+        : `p_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const trimmed = prompt?.trim() || '';
+    const payload: Record<string, unknown> = {
+      reason: 'user_poke',
+      iid,
+    };
+    if (trimmed) {
+      payload.text = trimmed;
     }
     let raw: unknown;
     try {
@@ -1212,10 +1297,31 @@ export class VerificationApiClient {
       });
     } catch (err) {
       if (err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
-        raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/wake`, {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
+        if (trimmed) {
+          try {
+            raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/inject`, {
+              method: 'POST',
+              body: JSON.stringify({ text: trimmed, steer_iid: iid }),
+            });
+          } catch (injectErr) {
+            if (
+              injectErr instanceof VerificationApiError &&
+              (injectErr.status === 404 || injectErr.status === 405)
+            ) {
+              raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/wake`, {
+                method: 'POST',
+                body: JSON.stringify({ reason: 'wake', text: trimmed, iid }),
+              });
+            } else {
+              throw injectErr;
+            }
+          }
+        } else {
+          raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/wake`, {
+            method: 'POST',
+            body: JSON.stringify({ reason: 'wake', iid }),
+          });
+        }
       } else {
         throw err;
       }

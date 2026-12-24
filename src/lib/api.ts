@@ -732,6 +732,99 @@ class ApiClient {
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }
 
+  async listSharedConversations(limit = 100): Promise<import('../types').ConversationSummary[]> {
+    const lim = Math.max(1, Math.min(200, Math.round(limit)));
+    try {
+      const body = await this.request<Record<string, unknown> | unknown[]>(
+        `/v1/conversations/shared?limit=${lim}`,
+        { method: 'GET', silent: true }
+      );
+      const rawList = Array.isArray(body)
+        ? body
+        : Array.isArray(body?.conversations)
+          ? body.conversations
+          : Array.isArray(body?.items)
+            ? body.items
+            : Array.isArray(body?.data)
+              ? body.data
+              : [];
+      const out: import('../types').ConversationSummary[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+        const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+        const id = str(r.id) || str(r.conversation_id);
+        if (!id) continue;
+        out.push({
+          id,
+          title: str(r.title) || str(r.name) || `Conversation ${id.slice(0, 8)}`,
+          room_id: str(r.room_id),
+          room_name: str(r.room_name),
+          surface: str(r.surface) || str(r.primary_surface) || 'shared',
+          updated_at: str(r.updated_at) || str(r.last_message_at) || new Date().toISOString(),
+          message_count: typeof r.message_count === 'number' ? r.message_count : 0,
+          last_message_preview: str(r.preview) || str(r.last_message_preview) || null,
+          pinned: Boolean(r.pinned),
+          archived: Boolean(r.archived),
+          project_id: str(r.project_id) || null,
+          owner_id: str(r.owner_id) || null,
+          my_role: str(r.my_role) || str(r.right) || str(r.role) || null,
+          via: str(r.via) || null,
+          share_id: str(r.share_id) || null,
+          shared: true,
+        });
+      }
+      return out;
+    } catch (err) {
+      if (err instanceof ApiRequestError && isDoorMissing(err)) return [];
+      return [];
+    }
+  }
+
+  async getConversationMessages(
+    conversationId: string,
+    limit = 100,
+    ownerId?: string | null
+  ): Promise<import('../types').ConversationMessage[]> {
+    const cid = conversationId.trim();
+    const lim = Math.max(1, Math.min(250, Math.round(limit)));
+    const qs = new URLSearchParams({ limit: String(lim) });
+    const cleanOwner = typeof ownerId === 'string' ? ownerId.trim() : '';
+    if (cleanOwner) qs.set('owner_id', cleanOwner);
+    const raw = await this.request<Record<string, unknown> | unknown[]>(
+      `/v1/conversations/${encodeURIComponent(cid)}/messages?${qs.toString()}`,
+      { method: 'GET' }
+    );
+    const arr = Array.isArray(raw)
+      ? raw
+      : Array.isArray(raw?.messages)
+        ? raw.messages
+        : Array.isArray(raw?.items)
+          ? raw.items
+          : Array.isArray(raw?.data)
+            ? raw.data
+            : [];
+    return arr
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+      .map((m, idx) => ({
+        id: String(m.id ?? m.message_id ?? `msg_${idx}`),
+        role: String(m.role ?? m.sender ?? 'assistant'),
+        content: String(m.content ?? m.text ?? m.body ?? ''),
+        created_at: String(m.created_at ?? m.timestamp ?? ''),
+        surface: typeof m.surface === 'string' ? m.surface : null,
+        model: typeof m.model === 'string' ? m.model : typeof m.model_tier === 'string' ? m.model_tier : null,
+        guide: Array.isArray(m.guide)
+          ? m.guide.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+          : typeof m.guide === 'string' && m.guide.trim()
+            ? [m.guide.trim()]
+            : null,
+        metadata:
+          m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata)
+            ? (m.metadata as Record<string, unknown>)
+            : null,
+      }));
+  }
+
   async createConversation(
     title: string,
     _roomId?: string,
@@ -2567,7 +2660,31 @@ class ApiClient {
     return this.request('/v1/connectors/telegram/unlink', { method: 'POST' });
   }
 
-  // ─── Centralized Sharing v1 (/v1/shares — Imperal Core) ──────────────────
+    // ─── Centralized Sharing v1 (/v1/shares — live gateway aab2116 contract) ──
+
+  private normalizeShareRight(raw: unknown): import('../types').CentralShareRight {
+    const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    switch (s) {
+      case 'view':
+      case 'read':
+      case 'viewer':
+        return 'view';
+      case 'work':
+      case 'write':
+      case 'commenter':
+      case 'editor':
+        return 'work';
+      case 'decide':
+      case 'approve':
+        return 'decide';
+      case 'manage':
+      case 'admin':
+      case 'owner':
+        return 'manage';
+      default:
+        return 'view';
+    }
+  }
 
   private normalizeCentralShare(raw: unknown): import('../types').CentralShareGrant | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -2577,42 +2694,69 @@ class ApiClient {
     const id = str(obj.id) ?? str(obj.share_id) ?? str(obj.grant_id);
     const resourceId = str(obj.resource_id) ?? str(obj.target_id) ?? '';
     if (!id) return null;
+    const right = this.normalizeShareRight(obj.right ?? obj.role ?? obj.permission);
+    const rawKind = (str(obj.grantee_kind) ?? str(obj.grantee_type) ?? str(obj.subject_type) ?? 'user').toLowerCase();
+    const granteeKind: import('../types').CentralShareGranteeKind =
+      rawKind === 'agent' || rawKind === 'bot' ? 'agent' : 'user';
+    const inviteEmail = str(obj.invite_email) ?? str(obj.grantee_email) ?? str(obj.email) ?? null;
+    const granteeId = str(obj.grantee_id) ?? str(obj.subject_id) ?? inviteEmail ?? null;
+    const resourceLabel = str(obj.resource_label) ?? str(obj.resource_title) ?? str(obj.title) ?? str(obj.label) ?? null;
+    const status = str(obj.status) ?? (obj.revoked ? 'revoked' : 'active');
     return {
       id,
       resource_type: str(obj.resource_type) ?? str(obj.kind) ?? 'conversation',
       resource_id: resourceId,
-      resource_title: str(obj.resource_title) ?? str(obj.title) ?? str(obj.label) ?? null,
-      role: str(obj.role) ?? str(obj.permission) ?? 'viewer',
-      grantee_type: str(obj.grantee_type) ?? str(obj.subject_type) ?? (str(obj.share_url) || str(obj.url) ? 'link' : 'email'),
-      grantee_id: str(obj.grantee_id) ?? str(obj.subject_id) ?? null,
-      grantee_email: str(obj.grantee_email) ?? str(obj.email) ?? null,
+      resource_label: resourceLabel,
+      resource_title: resourceLabel,
+      right,
+      role: right,
+      grantee_kind: granteeKind,
+      grantee_type: str(obj.grantee_type) ?? granteeKind,
+      grantee_id: granteeId,
+      invite_email: inviteEmail,
+      grantee_email: inviteEmail,
       grantee_label:
         str(obj.grantee_label) ??
-        str(obj.grantee_email) ??
-        str(obj.email) ??
-        str(obj.grantee_id) ??
+        inviteEmail ??
+        granteeId ??
         null,
-      owner_id: str(obj.owner_id) ?? null,
-      share_url: str(obj.share_url) ?? str(obj.url) ?? null,
+      owner_id: str(obj.owner_id) ?? str(obj.granted_by) ?? null,
+      granted_by: str(obj.granted_by) ?? str(obj.owner_id) ?? null,
+      granted_by_label: str(obj.granted_by_label) ?? str(obj.owner_email) ?? str(obj.owner_label) ?? null,
+      direction: str(obj.direction) ?? 'outgoing',
+      status,
+      constraints:
+        obj.constraints && typeof obj.constraints === 'object' && !Array.isArray(obj.constraints)
+          ? (obj.constraints as Record<string, unknown>)
+          : null,
+      share_url: str(obj.share_url) ?? str(obj.url) ?? str(obj.link) ?? null,
       expires_at:
         typeof obj.expires_at === 'string' || typeof obj.expires_at === 'number'
           ? obj.expires_at
           : null,
       created_at: str(obj.created_at) ?? null,
       updated_at: str(obj.updated_at) ?? null,
-      revoked: Boolean(obj.revoked || obj.status === 'revoked'),
+      revoked: Boolean(obj.revoked || status === 'revoked' || status === 'expired'),
     };
   }
 
   async listCentralShares(params?: {
     resource_type?: string;
     resource_id?: string;
+    direction?: 'all' | 'outgoing' | 'incoming';
     scope?: 'owned' | 'shared_with_me' | 'all';
   }): Promise<import('../types').CentralShareListResult> {
     const qs = new URLSearchParams();
     if (params?.resource_type) qs.set('resource_type', params.resource_type);
     if (params?.resource_id) qs.set('resource_id', params.resource_id);
-    if (params?.scope) qs.set('scope', params.scope);
+    const direction =
+      params?.direction ??
+      (params?.scope === 'owned'
+        ? 'outgoing'
+        : params?.scope === 'shared_with_me'
+          ? 'incoming'
+          : 'all');
+    if (direction) qs.set('direction', direction);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     try {
       const body = await this.request<Record<string, unknown> | unknown[]>(
@@ -2657,10 +2801,31 @@ class ApiClient {
   async createCentralShare(
     payload: import('../types').CentralShareCreatePayload
   ): Promise<import('../types').CentralShareMutationResult> {
+    const right = this.normalizeShareRight(payload.right ?? payload.role ?? 'view');
+    const granteeKind: import('../types').CentralShareGranteeKind =
+      payload.grantee_kind === 'agent' || payload.grantee_type === 'agent' ? 'agent' : 'user';
+    const granteeId = (payload.grantee_id || payload.grantee_email || '').trim();
+    const bodyPayload: Record<string, unknown> = {
+      resource_type: payload.resource_type,
+      resource_id: payload.resource_id,
+      grantee_kind: granteeKind,
+      grantee_id: granteeId,
+      right,
+    };
+    const resLabel = (payload.resource_label ?? payload.label ?? '').trim();
+    if (resLabel) bodyPayload.resource_label = resLabel;
+    const gLabel = (payload.grantee_label ?? '').trim();
+    if (gLabel) bodyPayload.grantee_label = gLabel;
+    if (payload.constraints && typeof payload.constraints === 'object') {
+      bodyPayload.constraints = payload.constraints;
+    }
+    if (payload.expires_at) {
+      bodyPayload.expires_at = payload.expires_at;
+    }
     try {
       const body = await this.request<Record<string, unknown>>('/v1/shares', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(bodyPayload),
       });
       const rawShare =
         body && typeof body.share === 'object' && body.share !== null
@@ -2697,14 +2862,26 @@ class ApiClient {
 
   async updateCentralShare(
     shareId: string,
-    patch: { role?: import('../types').CentralShareRole; expires_at?: string | null; label?: string }
+    patch: {
+      right?: import('../types').CentralShareRight;
+      role?: import('../types').CentralShareRole;
+      constraints?: Record<string, unknown> | null;
+      expires_at?: string | null;
+      label?: string;
+    }
   ): Promise<import('../types').CentralShareMutationResult> {
+    const bodyPatch: Record<string, unknown> = {};
+    if (patch.right !== undefined || patch.role !== undefined) {
+      bodyPatch.right = this.normalizeShareRight(patch.right ?? patch.role);
+    }
+    if (patch.constraints !== undefined) bodyPatch.constraints = patch.constraints;
+    if (patch.expires_at !== undefined) bodyPatch.expires_at = patch.expires_at;
     try {
       const body = await this.request<Record<string, unknown>>(
         `/v1/shares/${encodeURIComponent(shareId.trim())}`,
         {
           method: 'PATCH',
-          body: JSON.stringify(patch),
+          body: JSON.stringify(bodyPatch),
         }
       );
       const rawShare =
@@ -2736,6 +2913,26 @@ class ApiClient {
         unsupported: false,
         share: null,
         error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async createCentralShareLink(
+    shareId: string
+  ): Promise<{ ok: boolean; url: string | null; error: string | null }> {
+    const cleanId = shareId.trim();
+    try {
+      const body = await this.request<{ url?: string; link?: string; share_url?: string }>(
+        `/v1/shares/${encodeURIComponent(cleanId)}/link`,
+        { method: 'POST' }
+      );
+      const url = (body?.url || body?.link || body?.share_url || '').trim() || null;
+      return { ok: Boolean(url), url, error: url ? null : 'Empty share link response' };
+    } catch (err) {
+      return {
+        ok: false,
+        url: null,
+        error: err instanceof ApiRequestError ? err.detail : err instanceof Error ? err.message : String(err),
       };
     }
   }

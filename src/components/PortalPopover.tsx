@@ -40,7 +40,7 @@ export const PortalPopover: React.FC<PortalPopoverProps> = ({
     onOpenChange(false);
   }, [onOpenChange]);
 
-  useExclusivePopover(testId || label, open, handleClose, anchorRef);
+  useExclusivePopover(testId || label, open, handleClose, [anchorRef, panelRef], { outside: false });
 
   const reposition = useCallback(() => {
     const anchor = anchorRef.current;

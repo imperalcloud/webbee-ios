@@ -39,6 +39,16 @@ pub struct ConversationSummary {
     pub archived: Option<bool>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    #[serde(default)]
+    pub my_role: Option<String>,
+    #[serde(default)]
+    pub via: Option<String>,
+    #[serde(default)]
+    pub share_id: Option<String>,
+    #[serde(default)]
+    pub shared: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -164,6 +174,14 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
     let pinned = v.get("pinned").and_then(|x| x.as_bool());
     let archived = v.get("archived").and_then(|x| x.as_bool());
     let project_id = first_non_empty_str(v, &["project_id"]);
+    let owner_id = first_non_empty_str(v, &["owner_id"]);
+    let my_role = first_non_empty_str(v, &["my_role", "right", "role"]);
+    let via = first_non_empty_str(v, &["via"]);
+    let share_id = first_non_empty_str(v, &["share_id"]);
+    let shared = v
+        .get("shared")
+        .and_then(|x| x.as_bool())
+        .or_else(|| if owner_id.is_some() || share_id.is_some() { Some(true) } else { None });
 
     Some(ConversationSummary {
         id,
@@ -180,6 +198,11 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
         pinned,
         archived,
         project_id,
+        owner_id,
+        my_role,
+        via,
+        share_id,
+        shared,
     })
 }
 
@@ -329,7 +352,42 @@ pub async fn list_rooms_and_conversations(
         .cloned()
         .unwrap_or_default();
 
-    let parsed: Vec<ConversationSummary> = arr.iter().filter_map(parse_conversation).collect();
+    let mut parsed: Vec<ConversationSummary> = arr.iter().filter_map(parse_conversation).collect();
+    let mut seen_ids: std::collections::HashSet<String> =
+        parsed.iter().map(|c| c.id.clone()).collect();
+
+    // Also include shared conversations (GET /v1/conversations/shared — gateway aab2116)
+    // carrying owner_id, my_role, via, share_id, project_id so shared threads & projects appear cleanly.
+    if let Ok(shared_resp) = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations/shared?limit={}", gw, lim);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    })
+    .await
+    {
+        if shared_resp.status().is_success() {
+            if let Ok(shared_raw) = shared_resp.json::<Value>().await {
+                let shared_arr = shared_raw
+                    .as_array()
+                    .or_else(|| shared_raw.get("conversations").and_then(|v| v.as_array()))
+                    .or_else(|| shared_raw.get("items").and_then(|v| v.as_array()))
+                    .or_else(|| shared_raw.get("data").and_then(|v| v.as_array()))
+                    .cloned()
+                    .unwrap_or_default();
+                for item in &shared_arr {
+                    if let Some(mut conv) = parse_conversation(item) {
+                        if seen_ids.insert(conv.id.clone()) {
+                            if conv.shared.is_none() {
+                                conv.shared = Some(true);
+                            }
+                            parsed.push(conv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(group_conversations_into_rooms(parsed))
 }
 
@@ -338,14 +396,29 @@ pub async fn get_conversation_messages(
     conversation_id: String,
     gateway_url: Option<String>,
     limit: Option<u32>,
+    owner_id: Option<String>,
 ) -> Result<Vec<ConversationMessage>, String> {
     let lim = limit.unwrap_or(80).clamp(1, 250);
+    let clean_owner = owner_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if let Some(ref oid) = clean_owner {
+        validate_safe_id(oid, "owner_id")?;
+    }
     let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
         let client = http_client()?;
-        let url = format!(
-            "{}/v1/conversations/{}/messages?limit={}",
-            gw, conversation_id, lim
-        );
+        let url = match clean_owner.as_deref() {
+            Some(oid) => format!(
+                "{}/v1/conversations/{}/messages?limit={}&owner_id={}",
+                gw, conversation_id, lim, oid
+            ),
+            None => format!(
+                "{}/v1/conversations/{}/messages?limit={}",
+                gw, conversation_id, lim
+            ),
+        };
         Ok(client.get(&url).header("Accept", "application/json"))
     })
     .await
@@ -2820,6 +2893,11 @@ mod tests {
                 pinned: None,
                 archived: None,
                 project_id: None,
+                owner_id: None,
+                my_role: None,
+                via: None,
+                share_id: None,
+                shared: None,
             },
             ConversationSummary {
                 id: "c2".into(),
@@ -2836,6 +2914,11 @@ mod tests {
                 pinned: None,
                 archived: None,
                 project_id: None,
+                owner_id: None,
+                my_role: None,
+                via: None,
+                share_id: None,
+                shared: None,
             },
             ConversationSummary {
                 id: "c3".into(),
@@ -2852,6 +2935,11 @@ mod tests {
                 pinned: None,
                 archived: None,
                 project_id: None,
+                owner_id: None,
+                my_role: None,
+                via: None,
+                share_id: None,
+                shared: None,
             },
             ConversationSummary {
                 id: "c4".into(),
@@ -2868,6 +2956,11 @@ mod tests {
                 pinned: None,
                 archived: None,
                 project_id: None,
+                owner_id: None,
+                my_role: None,
+                via: None,
+                share_id: None,
+                shared: None,
             },
             ConversationSummary {
                 id: "c5".into(),
@@ -2884,6 +2977,11 @@ mod tests {
                 pinned: None,
                 archived: None,
                 project_id: None,
+                owner_id: None,
+                my_role: None,
+                via: None,
+                share_id: None,
+                shared: None,
             },
         ];
         let rooms = group_conversations_into_rooms(convs);
@@ -3190,7 +3288,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         if live_final_text.is_empty() {
-            if let Ok(msgs) = get_conversation_messages(live_conv.id.clone(), None, Some(20)).await {
+            if let Ok(msgs) =
+                get_conversation_messages(live_conv.id.clone(), None, Some(20), None).await
+            {
                 if let Some(asst_msg) = msgs
                     .iter()
                     .rev()

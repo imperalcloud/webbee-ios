@@ -30,10 +30,13 @@ describe('Centralized Sharing v1 (/v1/shares)', () => {
                 id: 'shr_1',
                 resource_type: 'conversation',
                 resource_id: 'conv_42',
-                resource_title: 'Q4 Launch Plan',
-                role: 'viewer',
-                grantee_type: 'email',
-                grantee_email: 'alice@imperal.io',
+                resource_label: 'Q4 Launch Plan',
+                right: 'view',
+                grantee_kind: 'user',
+                grantee_id: 'alice@imperal.io',
+                grantee_label: 'Alice',
+                direction: 'outgoing',
+                status: 'active',
               },
             ],
           }),
@@ -48,12 +51,24 @@ describe('Centralized Sharing v1 (/v1/shares)', () => {
               id: 'shr_2',
               resource_type: 'project',
               resource_id: 'prj_9',
-              role: 'editor',
-              grantee_type: 'link',
-              share_url: 'https://panel.imperal.io/s/shr_2',
+              right: 'work',
+              grantee_kind: 'agent',
+              grantee_id: 'sess_agent_1',
+              grantee_label: 'Webbee Code',
+              direction: 'outgoing',
+              status: 'active',
             },
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (method === 'POST' && url.endsWith('/v1/shares/shr_2/link')) {
+        return new Response(
+          JSON.stringify({
+            url: 'https://panel.imperal.io/s/shr_2',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
 
@@ -64,9 +79,11 @@ describe('Centralized Sharing v1 (/v1/shares)', () => {
               id: 'shr_2',
               resource_type: 'project',
               resource_id: 'prj_9',
-              role: 'viewer',
-              grantee_type: 'link',
-              share_url: 'https://panel.imperal.io/s/shr_2',
+              right: 'view',
+              grantee_kind: 'agent',
+              grantee_id: 'sess_agent_1',
+              direction: 'outgoing',
+              status: 'active',
             },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -83,7 +100,7 @@ describe('Centralized Sharing v1 (/v1/shares)', () => {
       return new Response('{}', { status: 404 });
     }) as typeof fetch;
 
-    const listed = await api.listCentralShares({ resource_type: 'conversation', scope: 'owned' });
+    const listed = await api.listCentralShares({ resource_type: 'conversation', direction: 'outgoing' });
     expect(listed.ok).toBe(true);
     expect(listed.unsupported).toBe(false);
     expect(listed.version).toBe(3);
@@ -92,34 +109,50 @@ describe('Centralized Sharing v1 (/v1/shares)', () => {
       id: 'shr_1',
       resource_type: 'conversation',
       resource_id: 'conv_42',
-      role: 'viewer',
-      grantee_email: 'alice@imperal.io',
+      right: 'view',
+      grantee_kind: 'user',
+      grantee_id: 'alice@imperal.io',
     });
 
     const created = await api.createCentralShare({
       resource_type: 'project',
       resource_id: 'prj_9',
-      role: 'editor',
-      grantee_type: 'link',
+      right: 'work',
+      grantee_kind: 'agent',
+      grantee_id: 'sess_agent_1',
+      grantee_label: 'Webbee Code',
     });
     expect(created.ok).toBe(true);
     expect(created.share?.id).toBe('shr_2');
-    expect(created.share?.share_url).toBe('https://panel.imperal.io/s/shr_2');
+    expect(created.share?.right).toBe('work');
 
-    const updated = await api.updateCentralShare('shr_2', { role: 'viewer' });
+    const linkRes = await api.createCentralShareLink('shr_2');
+    expect(linkRes.ok).toBe(true);
+    expect(linkRes.url).toBe('https://panel.imperal.io/s/shr_2');
+
+    const updated = await api.updateCentralShare('shr_2', { right: 'view' });
     expect(updated.ok).toBe(true);
-    expect(updated.share?.role).toBe('viewer');
+    expect(updated.share?.right).toBe('view');
 
     const revoked = await api.revokeCentralShare('shr_2');
     expect(revoked.ok).toBe(true);
     expect(revoked.share_id).toBe('shr_2');
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
-      `GET ${DEFAULT_GATEWAY_URL}/v1/shares?resource_type=conversation&scope=owned`,
+      `GET ${DEFAULT_GATEWAY_URL}/v1/shares?resource_type=conversation&direction=outgoing`,
       `POST ${DEFAULT_GATEWAY_URL}/v1/shares`,
+      `POST ${DEFAULT_GATEWAY_URL}/v1/shares/shr_2/link`,
       `PATCH ${DEFAULT_GATEWAY_URL}/v1/shares/shr_2`,
       `DELETE ${DEFAULT_GATEWAY_URL}/v1/shares/shr_2`,
     ]);
+    expect(JSON.parse(calls[1].body || '{}')).toMatchObject({
+      resource_type: 'project',
+      resource_id: 'prj_9',
+      grantee_kind: 'agent',
+      grantee_id: 'sess_agent_1',
+      right: 'work',
+    });
+    expect(JSON.parse(calls[3].body || '{}')).toEqual({ right: 'view' });
   });
 
   it('degrades gracefully with unsupported=true when gateway returns 404/405/501 pre-deploy', async () => {
