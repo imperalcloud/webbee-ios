@@ -14,6 +14,7 @@ import {
   formatTurnPhaseLabel,
   type ActivityGroupEntry,
 } from '../../lib/turnActivity';
+import { UiMarkdown } from '../../lib/ui-helpers';
 
 export type { ActivityGroupEntry };
 
@@ -83,9 +84,9 @@ export const GuideMessageBubble: React.FC<{
         )}
         {live && <Loader2 className="ml-auto h-3 w-3 animate-spin text-primary shrink-0" />}
       </div>
-      <p className="mt-1 text-[13.5px] leading-relaxed text-body whitespace-pre-wrap break-words">
-        {clean}
-      </p>
+      <div className="mt-1 text-[13.5px] leading-relaxed text-body">
+        <UiMarkdown content={clean} />
+      </div>
     </div>
   );
 };

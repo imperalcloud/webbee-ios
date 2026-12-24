@@ -53,6 +53,7 @@ function isLoopbackPreviewAllowed(): boolean {
 
 const PREVIEW_SHEETS: ReadonlySet<string> = new Set([
   'security',
+  'activity',
   'twostep',
   'menu',
   'byollm',
@@ -131,6 +132,7 @@ export function App() {
   const [mobileThreadsSignal, setMobileThreadsSignal] = useState(0);
   const [mobileShareSignal, setMobileShareSignal] = useState(0);
   const [mobileThreadTitle, setMobileThreadTitle] = useState<string | null>(null);
+  const [mobileThreadKind, setMobileThreadKind] = useState<'chat' | 'cloud-agent' | 'local-agent' | 'mcp-agent'>('chat');
   const [openSecuritySignal, setOpenSecuritySignal] = useState(0);
   const [openConversationTarget, setOpenConversationTarget] = useState<{
     conversationId: string;
@@ -778,6 +780,7 @@ export function App() {
           activeModelLabel={mobileActiveModelLabel}
           userLabel={user.email || user.nickname || undefined}
           activeThreadTitle={mobileThreadTitle || undefined}
+          activeThreadKind={mobileThreadKind}
           onOpenThreads={() => setMobileThreadsSignal((s) => s + 1)}
           onNewChat={triggerNewChat}
           onShareChat={() => setMobileShareSignal((s) => s + 1)}
@@ -845,6 +848,7 @@ export function App() {
             openThreadsSignal={mobileThreadsSignal}
             shareChatSignal={mobileShareSignal}
             onActiveTitleChange={setMobileThreadTitle}
+            onActiveThreadKindChange={setMobileThreadKind}
             liveAgents={vc.agents}
             liveAgentsRefreshing={vc.refreshing}
             pokingAgentId={vc.pokingAgentId}

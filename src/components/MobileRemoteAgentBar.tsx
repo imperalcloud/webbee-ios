@@ -1,7 +1,9 @@
 import React from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
+  Clock,
+  Cloud,
+  Cpu,
   Laptop,
   Loader2,
   RefreshCw,
@@ -13,14 +15,16 @@ import {
 } from 'lucide-react';
 import { Button, IconButton } from '@imperal/ui-kit/controls';
 import {
-  agentDisplayName,
   gateOptions,
   needsDeviceRelease,
   type ConfirmationGate,
   type GateDecision,
 } from '@imperal/ui-kit/work';
 import { canReleaseOnThisDevice } from '../lib/deviceRelease';
-import type { LiveAgentSession } from '../features/verification/verificationApi';
+import {
+  resolveDesktopAgentName,
+  type LiveAgentSession,
+} from '../features/verification/verificationApi';
 
 export interface MobileRemoteAgentBarProps {
   agent: LiveAgentSession;
@@ -45,17 +49,39 @@ function getAgentStateLabel(state: LiveAgentSession['state'], isRu: boolean): st
     case 'work':
       return isRu ? 'Работает' : 'Working';
     case 'wait':
-      return isRu ? 'Ждёт ответа' : 'Waiting for you';
+      return isRu ? 'Ждёт ответа' : 'Waiting for answer';
     case 'fail':
       return isRu ? 'Ошибка' : 'Failed';
     default:
-      return isRu ? 'Ожидает' : 'Idle';
+      return isRu ? 'Простаивает' : 'Idle';
   }
+}
+
+function getAgentKindMeta(
+  agent: LiveAgentSession,
+  isRu: boolean
+): { kind: 'cloud' | 'local' | 'mcp'; label: string } {
+  if (agent.category === 'mcp' || (agent.surface || '').toLowerCase().includes('mcp')) {
+    return { kind: 'mcp', label: isRu ? 'MCP-агент' : 'MCP Agent' };
+  }
+  if (
+    agent.is_local_device ||
+    agent.locality === 'local' ||
+    agent.category === 'desktop' ||
+    agent.category === 'terminal'
+  ) {
+    return { kind: 'local', label: isRu ? 'Локальный агент' : 'Local Agent' };
+  }
+  return { kind: 'cloud', label: isRu ? 'Облачный агент' : 'Cloud Agent' };
 }
 
 function getAgentMachineLabel(agent: LiveAgentSession): string {
   const segments: string[] = [];
-  if (agent.device) segments.push(agent.device);
+  if (agent.location_label) {
+    segments.push(agent.location_label);
+  } else if (agent.device) {
+    segments.push(agent.device);
+  }
   if (
     agent.surface &&
     !segments.some((s) => s.toLowerCase().includes(agent.surface!.toLowerCase()))
@@ -84,7 +110,8 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   onDecideGate,
   onOpenSecurityCenter,
 }) => {
-  const title = agentDisplayName(agent);
+  const title = resolveDesktopAgentName(agent);
+  const kindMeta = getAgentKindMeta(agent, isRu);
   const machineLabel = getAgentMachineLabel(agent);
   const statusText = getAgentStateLabel(agent.state, isRu);
   const gateChoices = pendingGate ? gateOptions(pendingGate).slice(0, 6) : [];
@@ -123,7 +150,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         ? 'text-warning'
         : agent.state === 'work'
           ? 'text-primary'
-          : 'text-success';
+          : 'text-muted';
 
   const statusDotClass =
     agent.state === 'fail'
@@ -132,7 +159,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         ? 'status-dot status-dot-wait'
         : agent.state === 'work'
           ? 'status-dot status-dot-work'
-          : 'status-dot status-dot-ok';
+          : 'status-dot status-dot-idle';
 
   return (
     <section
@@ -142,16 +169,40 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <span className={`${statusDotClass} shrink-0`} aria-hidden="true" />
             <span className="truncate text-xs font-semibold text-body">{title}</span>
-            <span className={`shrink-0 text-2xs font-medium ${statusToneClass}`}>
+            <span
+              data-testid="remote-agent-kind-pill"
+              className={`imp-mobile-status-pill shrink-0 inline-flex items-center gap-1 ${
+                kindMeta.kind === 'cloud'
+                  ? 'imp-mobile-status-pill--primary'
+                  : 'imp-mobile-status-pill--muted'
+              }`}
+            >
+              {kindMeta.kind === 'cloud' ? (
+                <Cloud className="h-2.5 w-2.5 shrink-0" />
+              ) : kindMeta.kind === 'mcp' ? (
+                <Cpu className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <Laptop className="h-2.5 w-2.5 shrink-0" />
+              )}
+              <span>{kindMeta.label}</span>
+            </span>
+            <span
+              data-testid="remote-agent-state-label"
+              className={`shrink-0 text-2xs font-medium ${statusToneClass}`}
+            >
               {statusText}
             </span>
           </div>
           {machineLabel && (
             <div className="mt-0.5 flex items-center gap-1 text-2xs text-muted min-w-0">
-              <Laptop className="h-3 w-3 shrink-0" />
+              {kindMeta.kind === 'cloud' ? (
+                <Cloud className="h-3 w-3 shrink-0" />
+              ) : (
+                <Laptop className="h-3 w-3 shrink-0" />
+              )}
               <span className="truncate">{machineLabel}</span>
             </div>
           )}
@@ -212,7 +263,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
           ) : agent.state === 'work' ? (
             <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
           ) : (
-            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" />
+            <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
           )}
           <span className="line-clamp-2 min-w-0 flex-1 leading-snug">{activeDetail}</span>
         </div>

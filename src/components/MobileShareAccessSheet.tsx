@@ -14,12 +14,14 @@ import {
   Users,
 } from 'lucide-react';
 import { Button, IconButton } from '@imperal/ui-kit/controls';
-import { agentDisplayName } from '@imperal/ui-kit/work';
 import { MobileSheet } from '../features/mobile/MobileSheet';
 import { api } from '../lib/api';
 import { invokeCommand, isTauriEnvironment } from '../lib/bridge';
 import { isPreviewRuntime } from '../lib/ui-helpers';
-import type { LiveAgentSession } from '../features/verification/verificationApi';
+import {
+  resolveDesktopAgentName,
+  type LiveAgentSession,
+} from '../features/verification/verificationApi';
 import type {
   CentralShareGrant,
   CentralShareGranteeKind,
@@ -213,7 +215,7 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
         resource_label: target.title,
         grantee_kind: granteeKind,
         grantee_id: cleanId,
-        grantee_label: matchedAgent ? agentDisplayName(matchedAgent) : cleanId,
+        grantee_label: matchedAgent ? resolveDesktopAgentName(matchedAgent) : cleanId,
         right,
       });
       if (res.ok) {
@@ -373,7 +375,7 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
                 </option>
                 {selectableAgents.map((ag) => (
                   <option key={ag.id} value={ag.id}>
-                    {agentDisplayName(ag)}
+                    {resolveDesktopAgentName(ag)}
                     {ag.device ? ` · ${ag.device}` : ''}
                   </option>
                 ))}

@@ -180,7 +180,7 @@ function asNumber(v: unknown): number | undefined {
 
 function normalizeAgentState(raw: unknown): CanonicalAgentState {
   const val = String(raw ?? '').toLowerCase().trim();
-  if (val === 'work' || val === 'working' || val === 'running' || val === 'executing' || val === 'thinking') {
+  if (val === 'work' || val === 'working' || val === 'executing' || val === 'thinking') {
     return 'work';
   }
   if (val === 'wait' || val === 'waiting' || val === 'blocked' || val === 'needs_user') {
@@ -190,6 +190,60 @@ function normalizeAgentState(raw: unknown): CanonicalAgentState {
     return 'fail';
   }
   return 'idle';
+}
+
+/**
+ * Resolve a human-readable agent name matching Webbee Desktop 1:1:
+ * prefer gateway `label` / `title` / `name` (skipping generic fallback strings),
+ * cleaned of raw session/MCP IDs and XML tags.
+ */
+export function resolveDesktopAgentName(agent: {
+  id?: string;
+  label?: string;
+  name?: string;
+  title?: string;
+  task?: string;
+  summary?: string;
+}): string {
+  const isGeneric = (s: string): boolean => {
+    const low = s.trim().toLowerCase();
+    return (
+      !low ||
+      low === 'agent' ||
+      low === 'агент' ||
+      low === 'session' ||
+      low === 'сессия' ||
+      low === 'webbee' ||
+      low === 'untitled' ||
+      /^(mcp|agent|marathon|conv|sess|run)[-_][0-9a-z_-]{6,}$/i.test(low)
+    );
+  };
+  const clean = (raw?: string): string => {
+    if (!raw) return '';
+    return raw
+      .replace(/<[^>]*>?/g, ' ')
+      .replace(/\b(agent|mcp)[-_][0-9a-z_-]{8,}\b\s*[·:-]?\s*/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .split(' ')
+      .filter((tok) => !/^[0-9a-f]{8,}[:.,;]*$/i.test(tok))
+      .slice(0, 10)
+      .join(' ')
+      .replace(/[\s:;,.\-–—(]+$/, '')
+      .trim();
+  };
+
+  for (const candidate of [agent.label, agent.title, agent.name]) {
+    const cleaned = clean(candidate);
+    if (cleaned && !isGeneric(cleaned)) {
+      return cleaned;
+    }
+  }
+  for (const fallback of [agent.task, agent.summary, agent.label, agent.title, agent.name]) {
+    const cleaned = clean(fallback);
+    if (cleaned) return cleaned;
+  }
+  return agent.id ? agent.id.slice(0, 16) : 'Agent';
 }
 
 export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null {
@@ -448,10 +502,16 @@ export type LiveAgentCategory = 'mcp' | 'terminal' | 'desktop' | 'cloud' | 'shar
 
 export interface LiveAgentSession extends OrchestraAgentSession {
   category?: LiveAgentCategory;
+  label?: string;
   device?: string;
+  location_label?: string;
+  locality?: string;
+  is_local_device?: boolean;
+  owner_label?: string;
   access?: string;
   limits?: string;
   status?: string;
+  activity_state?: string;
   busy?: boolean;
   current_action?: string;
   tandem?: string;
@@ -600,11 +660,9 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const category = normalizeAgentCategory(obj.category, surface, kind, id, obj.shared);
     const summary = asString(obj.summary);
     const statusStr = asString(obj.status);
+    const activityStateStr = asString(obj.activity_state);
     const busy = typeof obj.busy === 'boolean' ? obj.busy : undefined;
     const currentAction = asString(obj.current_action) ?? asString(obj.action);
-    const normalizedState = normalizeAgentState(obj.state ?? obj.status);
-    const effectiveState: CanonicalAgentState =
-      busy === true && normalizedState === 'idle' ? 'work' : normalizedState;
 
     const projectObj =
       obj.project && typeof obj.project === 'object' && !Array.isArray(obj.project)
@@ -617,6 +675,10 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       asString(obj.owner_id) ??
       asString(obj.owner_user_id) ??
       asString(obj.shared_by);
+    const ownerLabel =
+      asString(obj.owner_label) ??
+      asString(obj.owner_email) ??
+      asString(obj.shared_by_label);
     const pendingConsent =
       obj.pending_consent &&
       typeof obj.pending_consent === 'object' &&
@@ -643,6 +705,67 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const question =
       asString(obj.question) ??
       (pendingConsent ? asString(pendingConsent.question) ?? asString(pendingConsent.summary) : undefined);
+    const needStr = asString(obj.need);
+
+    // Honest activity state matching Desktop 1:1:
+    // Generic workflow `status: "running"` / `"open"` / `"active"` means the session is open, NOT actively working!
+    // Show 'work' ONLY when busy===true, activity_state is working, or state explicitly says work/working.
+    // Show 'wait' when waiting for user answer/confirmation (need, question, pending_consent, wait/needs_user).
+    // Otherwise 'idle' (session is standing idle / простаивает).
+    const rawStateLower = (asString(obj.state) ?? '').toLowerCase();
+    const rawStatusLower = (statusStr ?? '').toLowerCase();
+    const rawActivityLower = (activityStateStr ?? '').toLowerCase();
+    const isFailed =
+      rawStateLower === 'fail' ||
+      rawStateLower === 'failed' ||
+      rawStateLower === 'error' ||
+      rawStateLower === 'crashed' ||
+      rawStatusLower === 'fail' ||
+      rawStatusLower === 'failed' ||
+      rawStatusLower === 'error' ||
+      rawStatusLower === 'crashed' ||
+      rawActivityLower === 'fail' ||
+      rawActivityLower === 'failed' ||
+      rawActivityLower === 'error';
+    const isWaiting =
+      !isFailed &&
+      (rawStateLower === 'wait' ||
+        rawStateLower === 'waiting' ||
+        rawStateLower === 'blocked' ||
+        rawStateLower === 'needs_user' ||
+        rawStatusLower === 'wait' ||
+        rawStatusLower === 'waiting' ||
+        rawStatusLower === 'blocked' ||
+        rawStatusLower === 'needs_user' ||
+        rawActivityLower === 'wait' ||
+        rawActivityLower === 'waiting' ||
+        rawActivityLower === 'blocked' ||
+        rawActivityLower === 'needs_user' ||
+        obj.needs_user === true ||
+        Boolean(pendingConsent) ||
+        Boolean(needStr) ||
+        Boolean(question));
+    const isActivelyWorking =
+      !isFailed &&
+      !isWaiting &&
+      (busy === true ||
+        rawActivityLower === 'work' ||
+        rawActivityLower === 'working' ||
+        rawActivityLower === 'executing' ||
+        rawActivityLower === 'thinking' ||
+        (busy !== false &&
+          (rawStateLower === 'work' ||
+            rawStateLower === 'working' ||
+            rawStateLower === 'executing' ||
+            rawStateLower === 'thinking')));
+    const effectiveState: CanonicalAgentState = isFailed
+      ? 'fail'
+      : isWaiting
+        ? 'wait'
+        : isActivelyWorking
+          ? 'work'
+          : 'idle';
+
     const usageObj =
       obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)
         ? (obj.usage as Record<string, unknown>)
@@ -656,10 +779,16 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
         }
       : undefined;
 
+    const labelStr = asString(obj.label);
+    const titleStr = asString(obj.title) ?? labelStr ?? asString(obj.about);
+    const rawNameStr = asString(obj.name) ?? asString(obj.agent_name);
+    const preferredName = labelStr ?? titleStr ?? rawNameStr;
+
     out.push({
       id,
-      name: asString(obj.name) ?? asString(obj.agent_name),
-      title: asString(obj.title) ?? asString(obj.label) ?? asString(obj.about),
+      label: labelStr,
+      name: preferredName,
+      title: titleStr,
       surface,
       state: effectiveState,
       task:
@@ -670,25 +799,30 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       project: summarizeMetaField(obj.project) ?? asString(obj.workspace) ?? asString(obj.repo),
       project_id: projectId,
       owner_id: ownerId,
+      owner_label: ownerLabel,
       roomName: asString(obj.room_name) ?? asString(obj.roomName),
       done,
       all,
       progress:
         asNumber(obj.progress) ??
         (done !== undefined && all && all > 0 ? Math.round((done / all) * 100) : undefined),
-      need: asString(obj.need),
+      need: needStr,
       needs: asNumber(obj.needs),
       error: asString(obj.error),
       moved_at: updatedAt,
       updatedAt,
-      online: typeof obj.online === "boolean" ? obj.online : true,
+      online: typeof obj.online === 'boolean' ? obj.online : true,
       mode: asString(obj.mode) ?? asString(obj.role) ?? kind,
-      source: "live-sessions",
+      source: 'live-sessions',
       category,
       device: summarizeMetaField(obj.device) ?? asString(obj.device_name),
+      location_label: asString(obj.location_label),
+      locality: asString(obj.locality),
+      is_local_device: typeof obj.is_local_device === 'boolean' ? obj.is_local_device : undefined,
       access: summarizeMetaField(obj.access),
       limits: summarizeMetaField(obj.limits),
       status: statusStr,
+      activity_state: activityStateStr,
       busy,
       current_action: currentAction,
       step: asString(obj.step) ?? currentAction,
@@ -731,15 +865,24 @@ export function mergeAgentSessions(
     }
 
     const mergedUpdatedAt = Math.max(existing.updatedAt ?? 0, live.updatedAt ?? 0) || undefined;
-    // the live row is the fresher fact (owner 12-13: a working AI agent showed as waiting from its room record):
-    // working in the live list wins; otherwise the live state fills an idle one
-    const mergedState =
-      live.state === "work" ? "work" : existing.state === "idle" && live.state !== "idle" ? live.state : existing.state;
+    // The live-sessions row is the fresher real-time truth:
+    // - if live explicitly reports busy===false or activity_state==='idle', it is idle (unless it waits on user)
+    // - otherwise live's state takes precedence over stale room records
+    const liveHasExplicitActivity =
+      typeof live.busy === 'boolean' || Boolean(live.activity_state);
+    const mergedState: CanonicalAgentState = liveHasExplicitActivity
+      ? live.state === 'idle' && existing.state === 'wait' && Boolean(existing.need)
+        ? 'wait'
+        : live.state
+      : live.state !== 'idle'
+        ? live.state
+        : existing.state;
 
     byId.set(live.id, {
       ...existing,
-      name: existing.name ?? live.name,
-      title: existing.title ?? live.title,
+      label: live.label ?? existing.label,
+      name: live.label ?? live.title ?? existing.name ?? live.name,
+      title: live.title ?? live.label ?? existing.title,
       surface: existing.surface ?? live.surface,
       state: mergedState,
       task: live.summary ?? existing.task ?? live.task,
@@ -748,18 +891,23 @@ export function mergeAgentSessions(
       done: existing.done ?? live.done,
       all: existing.all ?? live.all,
       progress: existing.progress ?? live.progress,
-      need: existing.need ?? live.need,
+      need: live.need ?? existing.need,
       needs: existing.needs ?? live.needs,
-      error: existing.error ?? live.error,
+      error: live.error ?? existing.error,
       moved_at: mergedUpdatedAt,
       updatedAt: mergedUpdatedAt,
       online: live.online ?? existing.online,
       mode: existing.mode ?? live.mode,
       category: live.category ?? existing.category,
       device: live.device ?? existing.device,
+      location_label: live.location_label ?? existing.location_label,
+      locality: live.locality ?? existing.locality,
+      is_local_device: live.is_local_device ?? existing.is_local_device,
+      owner_label: live.owner_label ?? existing.owner_label,
       access: live.access ?? existing.access,
       limits: live.limits ?? existing.limits,
       status: live.status ?? existing.status,
+      activity_state: live.activity_state ?? existing.activity_state,
       busy: live.busy ?? existing.busy,
       current_action: live.current_action ?? existing.current_action,
       tandem: live.tandem ?? existing.tandem,
@@ -774,7 +922,7 @@ export function mergeAgentSessions(
       options: live.options ?? existing.options,
       pending_consent: live.pending_consent ?? existing.pending_consent,
       usage: live.usage ?? existing.usage,
-      source: "merged",
+      source: 'merged',
     });
   }
 
@@ -1609,8 +1757,8 @@ export function createPreviewVerificationSnapshot(): VerificationSnapshot {
         name: 'Gateway Smoke Runner',
         title: 'Live Terminal Session',
         surface: 'terminal',
-        state: 'work',
-        task: 'Running /opt/gw-w3 full pytest suite',
+        state: 'idle',
+        task: 'Idle after completing /opt/gw-w3 pytest suite',
         project: 'imperal-auth-gateway',
         moved_at: nowSec - 28,
         updatedAt: nowSec - 28,
@@ -1645,11 +1793,21 @@ export const buildPreviewVerificationSnapshot = createPreviewVerificationSnapsho
  * An agent that moved in the last two minutes is working (owner 12-13: "I do not see you two in Working"): the
  * stored state of an AI agent session lags while its steps go on; the last move is the fact.
  */
-export function withLiveState(agents: OrchestraAgentSession[], nowSec = Date.now() / 1000): OrchestraAgentSession[] {
+export function withLiveState(agents: OrchestraAgentSession[], _nowSec = Date.now() / 1000): OrchestraAgentSession[] {
+  // Never promote an idle session to 'work' solely because its heartbeat/updated_at is recent.
+  // A session is 'work' ONLY when Webbee is genuinely working (busy / active turn), and 'wait'
+  // when waiting for user input or approval; idle sessions remain 'idle'.
   return agents.map((a) => {
-    const moved = a.moved_at ?? a.updatedAt;
-    if (a.state === 'idle' && typeof moved === 'number' && nowSec - (moved > 1e12 ? moved / 1000 : moved) < 120) {
-      return { ...a, state: 'work' };
+    const live = a as LiveAgentSession;
+    if (live.pending_consent || (typeof a.need === 'string' && a.need.trim().length > 0)) {
+      return a.state === 'wait' ? a : { ...a, state: 'wait' };
+    }
+    const act = String(live.activity_state || '').trim().toLowerCase();
+    if (live.busy === true || act === 'working' || act === 'busy' || act === 'active' || act === 'streaming') {
+      return a.state === 'work' ? a : { ...a, state: 'work' };
+    }
+    if (live.busy === false || act === 'idle' || act === 'ready' || act === 'standby') {
+      return a.state === 'idle' || a.state === 'fail' ? a : { ...a, state: 'idle' };
     }
     return a;
   });

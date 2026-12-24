@@ -4,6 +4,8 @@ import {
   VerificationApiError,
   buildPreviewVerificationSnapshot,
   normalizeDeviceUserCode,
+  resolveDesktopAgentName,
+  withLiveState,
 } from '../verificationApi';
 
 describe('normalizeDeviceUserCode', () => {
@@ -572,5 +574,68 @@ describe('VerificationApiClient', () => {
     expect(calls[1].url).toBe('https://auth.imperal.io/v1/auth/sessions/revoke-all');
     expect(calls[1].method).toBe('POST');
     expect(rev).toMatchObject({ ok: true, sessions_revoked: 3, device_keys_revoked: 2 });
+  });
+
+  it('keeps idle sessions idle despite fresh heartbeat and marks work/wait strictly from real activity', () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const evaluated = withLiveState(
+      [
+        {
+          id: 'idle-fresh',
+          name: 'Standing Session',
+          state: 'idle',
+          moved_at: nowSec - 5,
+          updatedAt: nowSec - 5,
+          online: true,
+        },
+        {
+          id: 'stale-work-but-not-busy',
+          name: 'Finished Agent',
+          state: 'work',
+          busy: false,
+          activity_state: 'idle',
+          moved_at: nowSec - 3,
+        } as unknown as import('@imperal/ui-kit/work').OrchestraAgentSession,
+        {
+          id: 'really-working',
+          name: 'Active Builder',
+          state: 'idle',
+          busy: true,
+          activity_state: 'working',
+        } as unknown as import('@imperal/ui-kit/work').OrchestraAgentSession,
+        {
+          id: 'waiting-answer',
+          name: 'Needs Reply',
+          state: 'work',
+          need: 'Confirm production deploy',
+        },
+      ],
+      nowSec
+    );
+
+    expect(evaluated.map((a) => [a.id, a.state])).toEqual([
+      ['idle-fresh', 'idle'],
+      ['stale-work-but-not-busy', 'idle'],
+      ['really-working', 'work'],
+      ['waiting-answer', 'wait'],
+    ]);
+  });
+
+  it('resolves agent names in Desktop priority order without raw session IDs when human labels exist', () => {
+    expect(
+      resolveDesktopAgentName({
+        id: 'marathon-imp_u_1-s1234',
+        label: 'Webbee Desktop · UI Kit',
+        title: 'Fallback Title',
+        name: 'Fallback Name',
+      })
+    ).toBe('Webbee Desktop · UI Kit');
+
+    expect(
+      resolveDesktopAgentName({
+        id: 'mcp-imp_u_1-abc',
+        title: 'Gateway Deploy Agent',
+      })
+    ).toBe('Gateway Deploy Agent');
   });
 });

@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ChevronRight,
+  Cloud,
   Cpu,
   Grid2x2,
+  Laptop,
   Lock,
   LogOut,
   Menu,
@@ -21,7 +24,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { NotificationBell } from '@imperal/ui-kit/shell';
-import { isLiveConfirmation, UnifiedSecurityCenter } from '@imperal/ui-kit/work';
+import { isLiveConfirmation, isPersonChat, UnifiedSecurityCenter } from '@imperal/ui-kit/work';
+import { resolveDesktopAgentName } from '../verification/verificationApi';
 import { Button, Checkbox, CountBadge, IconButton, ListRow, Switch } from '@imperal/ui-kit/controls';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { textGroup, tx } from '../../lib/i18n';
@@ -50,6 +54,7 @@ import './mobile.css';
 export type MobileSheetKind =
   | null
   | 'security'
+  | 'activity'
   | 'twostep'
   | 'menu'
   | 'byollm'
@@ -126,6 +131,8 @@ export interface MobileUltraShellProps {
   userLabel?: string;
   /** Title of the currently open chat thread displayed cleanly in the single top row. */
   activeThreadTitle?: string;
+  /** Distinguishes a Cloud/Local/MCP Agent session from a regular chat right in the mobile header. */
+  activeThreadKind?: 'chat' | 'cloud-agent' | 'local-agent' | 'mcp-agent';
   /** Opens the Chat Threads drawer directly from the very top row. */
   onOpenThreads?: () => void;
   /** Starts a fresh conversation from the top row. */
@@ -208,8 +215,22 @@ const IOS_EXTRA_COPY = {
     notifSoundOn: 'Notification sound: On',
     notifSoundOff: 'Notification sound: Off',
     notifSoundSub: 'Webbee chime when a reply arrives',
-    twoStepSub: 'Gate mode & recent 2-step ledger',
-    ledgerTitle: '2-Step Decisions Ledger',
+    twoStepSub: 'AI action confirmation policy',
+    twoStepAboutTitle: 'Why 2-Step Confirmation exists',
+    twoStepAboutBody:
+      'Prevents AI agents from executing sensitive or irreversible actions without your explicit approval. Device logins & sessions live in Security Center; decision logs live in Activity Center.',
+    twoStepPendingTitle: 'Waiting for your AI approval',
+    twoStepPendingEmpty: 'No AI actions are waiting for approval right now.',
+    twoStepOpenActivity: 'View decision logs in Activity Center',
+    activityTitle: 'Activity Center',
+    activitySub: 'Live agents & decision logs',
+    activityAgentsTitle: 'Live Agents & Sessions',
+    activityAgentsEmpty: 'No active or idle cloud agents right now.',
+    activityStateWork: 'Working',
+    activityStateWait: 'Waiting for answer',
+    activityStateFail: 'Failed',
+    activityStateIdle: 'Idle',
+    ledgerTitle: 'Decisions & Activity Log',
     ledgerEmpty: 'No approvals or decisions recorded yet.',
     ledgerOpenSecurity: 'Open Security Center',
     ledgerStatusPending: 'Pending',
@@ -217,6 +238,9 @@ const IOS_EXTRA_COPY = {
     ledgerStatusRejected: 'Rejected',
     ledgerStatusAnswered: 'Answered',
     ledgerStatusDenied: 'Denied',
+    badgeCloudAgent: 'Cloud Agent',
+    badgeLocalAgent: 'Local Agent',
+    badgeMcpAgent: 'MCP Agent',
     popupSignInTitle: 'Sign-in approval needed',
     popupGateTitle: '2-Step approval waiting',
     popupKeyTitle: 'Device key approval needed',
@@ -229,8 +253,22 @@ const IOS_EXTRA_COPY = {
     notifSoundOn: 'Звук уведомлений: Вкл',
     notifSoundOff: 'Звук уведомлений: Выкл',
     notifSoundSub: 'Фирменный сигнал, когда отвечает Webbee',
-    twoStepSub: 'Режим шлюза и журнал решений',
-    ledgerTitle: 'Журнал решений 2-Step',
+    twoStepSub: 'Подтверждение действий AI без девайсов',
+    twoStepAboutTitle: 'Зачем нужен 2-Step Confirmation Gate',
+    twoStepAboutBody:
+      'Не даёт AI выполнять важные или необратимые действия без твоего явного подтверждения. Девайсы и входы находятся в Центре безопасности, а журнал решений и событий — в Activity Center.',
+    twoStepPendingTitle: 'Ожидают твоего подтверждения AI',
+    twoStepPendingEmpty: 'Сейчас нет AI-действий, ожидающих подтверждения.',
+    twoStepOpenActivity: 'Открыть журнал в Activity Center',
+    activityTitle: 'Activity Center',
+    activitySub: 'Живые агенты и журнал решений',
+    activityAgentsTitle: 'Агенты и сессии',
+    activityAgentsEmpty: 'Сейчас нет подключённых облачных агентов.',
+    activityStateWork: 'Работает',
+    activityStateWait: 'Ждёт ответа',
+    activityStateFail: 'Ошибка',
+    activityStateIdle: 'Простаивает',
+    ledgerTitle: 'Журнал решений и событий',
     ledgerEmpty: 'Пока нет ожидающих или завершённых решений.',
     ledgerOpenSecurity: 'Открыть Центр безопасности',
     ledgerStatusPending: 'Ожидает',
@@ -238,6 +276,9 @@ const IOS_EXTRA_COPY = {
     ledgerStatusRejected: 'Отклонено',
     ledgerStatusAnswered: 'Отвечено',
     ledgerStatusDenied: 'Отклонено',
+    badgeCloudAgent: 'Cloud Agent',
+    badgeLocalAgent: 'Local Agent',
+    badgeMcpAgent: 'MCP Agent',
     popupSignInTitle: 'Запрос на вход в аккаунт',
     popupGateTitle: 'Ожидает 2-Step подтверждения',
     popupKeyTitle: 'Запрос ключа устройства',
@@ -273,6 +314,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
   activeModelLabel,
   userLabel,
   activeThreadTitle,
+  activeThreadKind = 'chat',
   onOpenThreads,
   onNewChat,
   onShareChat,
@@ -821,12 +863,39 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
               />
             )}
 
-            <span
-              data-testid="mobile-header-title"
-              className="truncate text-[15px] font-semibold tracking-tight text-body"
-            >
-              {(activeThreadTitle || '').trim() || c.defaultTitle}
-            </span>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                data-testid="mobile-header-title"
+                className="truncate text-[15px] font-semibold tracking-tight text-body"
+              >
+                {(activeThreadTitle || '').trim() || c.defaultTitle}
+              </span>
+              {activeThreadKind !== 'chat' && (
+                <span
+                  data-testid="mobile-header-thread-kind"
+                  className={`imp-mobile-status-pill shrink-0 inline-flex items-center gap-1 ${
+                    activeThreadKind === 'cloud-agent'
+                      ? 'imp-mobile-status-pill--primary'
+                      : 'imp-mobile-status-pill--muted'
+                  }`}
+                >
+                  {activeThreadKind === 'cloud-agent' ? (
+                    <Cloud className="h-2.5 w-2.5 shrink-0" />
+                  ) : activeThreadKind === 'mcp-agent' ? (
+                    <Cpu className="h-2.5 w-2.5 shrink-0" />
+                  ) : (
+                    <Laptop className="h-2.5 w-2.5 shrink-0" />
+                  )}
+                  <span>
+                    {activeThreadKind === 'cloud-agent'
+                      ? extra.badgeCloudAgent
+                      : activeThreadKind === 'mcp-agent'
+                        ? extra.badgeMcpAgent
+                        : extra.badgeLocalAgent}
+                  </span>
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
@@ -1078,7 +1147,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
         </div>
       </MobileSheet>
 
-      {/* 2-Step Gate & Decisions Ledger Sheet */}
+      {/* 2-Step Confirmation Gate Sheet (STRICTLY AI action policy & pending AI approvals — zero devices, zero logs) */}
       <MobileSheet
         open={activeSheet === 'twostep'}
         title={tx('desktopHeaderBar.2_step_confirmation_gate')}
@@ -1205,7 +1274,180 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
             )}
           </div>
 
-          <div className="space-y-2">
+          <div className="imp-mobile-twostep-card space-y-1.5">
+            <div className="text-xs font-semibold text-body">{extra.twoStepAboutTitle}</div>
+            <p className="text-xs leading-relaxed text-muted">{extra.twoStepAboutBody}</p>
+          </div>
+
+          {/* Pending AI action approvals ONLY (never devices / sign-ins) */}
+          <div className="space-y-2" data-testid="mobile-twostep-pending-ai">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-xs font-semibold uppercase tracking-wide text-muted">
+                {extra.twoStepPendingTitle}
+              </span>
+              {pendingGatesCount > 0 && (
+                <CountBadge count={pendingGatesCount} tone="warning" />
+              )}
+            </div>
+
+            {vc.pendingConfirmations.length === 0 ? (
+              <div className="imp-mobile-twostep-card text-xs text-muted">
+                {extra.twoStepPendingEmpty}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {vc.pendingConfirmations.map((g) => (
+                  <div key={g.confirmation_id} className="imp-mobile-ledger-row">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium text-body">
+                        {g.summary || g.action || g.confirmation_id}
+                      </div>
+                      <div className="truncate text-2xs text-muted">
+                        {[g.app_id, formatLedgerTime(typeof g.created_at === 'number' ? g.created_at : undefined)]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </div>
+                    </div>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      onClick={() => setActiveSheet('security')}
+                    >
+                      {extra.popupOpenBtn}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <Button
+            variant="ghost"
+            fullWidth
+            data-testid="mobile-twostep-open-activity"
+            onClick={() => {
+              setActiveSheet('activity');
+              void vc.refresh();
+            }}
+            leading={<Activity className="h-3.5 w-3.5 shrink-0" />}
+          >
+            {extra.twoStepOpenActivity}
+          </Button>
+        </div>
+      </MobileSheet>
+
+      {/* Activity Center Sheet (Live Agents + Decisions & Activity Log moved from 2-Step Gate) */}
+      <MobileSheet
+        open={activeSheet === 'activity'}
+        title={extra.activityTitle}
+        subtitle={extra.activitySub}
+        onClose={() => setActiveSheet(null)}
+        testId="mobile-sheet-activity"
+        headerAction={
+          <IconButton
+            size="lg"
+            onClick={() => void vc.refresh()}
+            disabled={vc.refreshing}
+            label={c.refresh}
+            icon={<RefreshCw className={`h-4 w-4 ${vc.refreshing ? 'animate-spin' : ''}`} />}
+          />
+        }
+      >
+        <div className="space-y-4 p-3">
+          {/* Live Agents & Cloud Sessions */}
+          <div className="space-y-2" data-testid="mobile-activity-agents">
+            {(() => {
+              const agents = vc.agents.filter(
+                (a) => !isPersonChat(a) || Boolean(a.tandem) || Boolean(a.access)
+              );
+              return (
+                <>
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-muted">
+                      {extra.activityAgentsTitle}
+                    </span>
+                    {agents.length > 0 && (
+                      <CountBadge count={agents.length} tone="primary" />
+                    )}
+                  </div>
+
+                  {agents.length === 0 ? (
+                    <div className="imp-mobile-twostep-card text-xs text-muted">
+                      {extra.activityAgentsEmpty}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {agents.map((ag) => {
+                        const name = resolveDesktopAgentName(ag);
+                        const isLocal = Boolean(
+                          ag.is_local_device ||
+                            ag.locality === 'local' ||
+                            ag.category === 'desktop' ||
+                            ag.category === 'terminal'
+                        );
+                        const isMcp = ag.category === 'mcp' || (ag.surface || '').toLowerCase().includes('mcp');
+                        const statePillClass =
+                          ag.state === 'fail'
+                            ? 'imp-mobile-status-pill imp-mobile-status-pill--danger'
+                            : ag.state === 'wait'
+                              ? 'imp-mobile-status-pill imp-mobile-status-pill--warning'
+                              : ag.state === 'work'
+                                ? 'imp-mobile-status-pill imp-mobile-status-pill--primary'
+                                : 'imp-mobile-status-pill imp-mobile-status-pill--muted';
+                        const stateLabel =
+                          ag.state === 'fail'
+                            ? extra.activityStateFail
+                            : ag.state === 'wait'
+                              ? extra.activityStateWait
+                              : ag.state === 'work'
+                                ? extra.activityStateWork
+                                : extra.activityStateIdle;
+                        const kindLabel = isMcp
+                          ? extra.badgeMcpAgent
+                          : isLocal
+                            ? extra.badgeLocalAgent
+                            : extra.badgeCloudAgent;
+                        return (
+                          <button
+                            key={ag.id}
+                            type="button"
+                            data-testid={`activity-agent-row-${ag.id}`}
+                            className="imp-mobile-ledger-row w-full text-left"
+                            onClick={() => {
+                              setActiveSheet(null);
+                              onOpenNotificationTarget?.({ kind: 'agent', agent_id: ag.id });
+                            }}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {isMcp ? (
+                                  <Cpu className="h-3.5 w-3.5 shrink-0 text-muted" />
+                                ) : isLocal ? (
+                                  <Laptop className="h-3.5 w-3.5 shrink-0 text-muted" />
+                                ) : (
+                                  <Cloud className="h-3.5 w-3.5 shrink-0 text-primary" />
+                                )}
+                                <span className="truncate text-xs font-medium text-body">{name}</span>
+                              </div>
+                              <div className="mt-0.5 truncate text-2xs text-muted">
+                                {[kindLabel, ag.location_label || ag.device, ag.need || ag.summary || ag.task]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            </div>
+                            <span className={statePillClass}>{stateLabel}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+
+          {/* Decisions & Activity Log */}
+          <div className="space-y-2" data-testid="mobile-activity-ledger">
             <div className="flex items-center justify-between px-1">
               <span className="text-xs font-semibold uppercase tracking-wide text-muted">
                 {extra.ledgerTitle}
@@ -1227,7 +1469,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
                 {extra.ledgerEmpty}
               </div>
             ) : (
-              <div className="space-y-1.5" data-testid="mobile-twostep-ledger-list">
+              <div className="space-y-1.5" data-testid="mobile-activity-ledger-list">
                 {combinedLedgerRows.map((row) => {
                   const pillClass =
                     row.status === 'pending'
@@ -1308,6 +1550,31 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
 
           <ListRow
             onClick={() => {
+              setActiveSheet('activity');
+              void vc.refresh();
+            }}
+            data-testid="mobile-menu-activity"
+            leading={
+              <span className="imp-mobile-menu-icon">
+                <Activity className="h-4 w-4 text-primary" />
+              </span>
+            }
+            title={extra.activityTitle}
+            description={extra.activitySub}
+            meta={
+              combinedLedgerRows.length > 0 ? (
+                <CountBadge
+                  count={combinedLedgerRows.length}
+                  tone={securityBadge > 0 ? 'warning' : 'primary'}
+                  data-testid="mobile-activity-badge"
+                />
+              ) : undefined
+            }
+            actions={<ChevronRight className="h-4 w-4 shrink-0 text-muted" />}
+          />
+
+          <ListRow
+            onClick={() => {
               setActiveSheet('twostep');
               void loadTwoStepSettings();
             }}
@@ -1332,11 +1599,13 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
                 : tx('desktopHeaderBar.no_asking')
             } · ${extra.twoStepSub}`}
             meta={
-              <CountBadge
-                count={combinedLedgerRows.length}
-                tone={securityBadge > 0 ? 'warning' : 'primary'}
-                data-testid="mobile-twostep-badge"
-              />
+              pendingGatesCount > 0 ? (
+                <CountBadge
+                  count={pendingGatesCount}
+                  tone="warning"
+                  data-testid="mobile-twostep-badge"
+                />
+              ) : undefined
             }
             actions={<ChevronRight className="h-4 w-4 shrink-0 text-muted" />}
           />

@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { DeclarativeRenderer, ImperalUIProvider, type UINode } from '@imperal/ui-kit';
 import { Bot, Layers } from 'lucide-react';
 import { UiBadge, UiEmpty, formatUnixRelative, type ResolvedLocale } from '../../../lib/ui-helpers';
+import { resolveDesktopAgentName } from '../verificationApi';
 import type { VerificationCopy } from '@imperal/ui-kit/work';
 import type { OrchestraAgentSession, OrchestraRoomSummary } from '@imperal/ui-kit/work';
 
@@ -42,7 +43,7 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
       [...agents].sort((a, b) => {
         const diff = STATE_ORDER[a.state] - STATE_ORDER[b.state];
         if (diff !== 0) return diff;
-        return (a.title || a.name || a.id).localeCompare(b.title || b.name || b.id);
+        return resolveDesktopAgentName(a).localeCompare(resolveDesktopAgentName(b));
       }),
     [agents]
   );
@@ -132,7 +133,7 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="truncate text-sm font-semibold text-body">
-                            {agent.title}
+                            {resolveDesktopAgentName(agent)}
                           </h3>
                           <UiBadge
                             label={stateLabel}

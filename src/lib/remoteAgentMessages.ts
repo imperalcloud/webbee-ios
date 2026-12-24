@@ -105,7 +105,12 @@ export function cleanRemoteAgentMessage(
   const rawContent = String(msg.content || '');
   const role = String(msg.role || 'assistant');
 
-  if (!isObservedRemote && !isPureTechnicalRole(role)) {
+  const hasEmbeddedToolMarkers =
+    TOOL_RESULT_XML_RE.test(rawContent) ||
+    /^\[tool_(?:use|result)\b/im.test(rawContent);
+  TOOL_RESULT_XML_RE.lastIndex = 0;
+
+  if (!isObservedRemote && !isPureTechnicalRole(role) && !hasEmbeddedToolMarkers && !looksLikeRawJsonBlob(rawContent)) {
     return { cleanText: rawContent, steps: [], technicalOnly: false };
   }
 

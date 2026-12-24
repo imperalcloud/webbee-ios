@@ -42,11 +42,13 @@ import {
   sanitizeSpeakText,
 } from '../mobile/mobileVoice';
 import {
+  AgentMessageCard,
   DEFAULT_VOICE_SPEED,
   HiveHome,
-  agentDisplayName,
+  isAgentMessage,
   isPersonChat,
   normalizeVoiceSpeed,
+  splitLocalFolderNote,
   type FileAttachmentStatus,
   type Resident,
   type UnifiedSendShortcut,
@@ -97,7 +99,10 @@ import {
 } from './chatProjectsStore';
 import { formatConversationForShare, shareTextContent, type ShareResult } from '../../lib/shareChat';
 import { ShareChatSheet } from './ShareChatSheet';
-import type { LiveAgentSession } from '../verification/verificationApi';
+import {
+  resolveDesktopAgentName,
+  type LiveAgentSession,
+} from '../verification/verificationApi';
 import type {
   CentralShareGrant,
   ChatAttachmentRef,
@@ -137,6 +142,8 @@ export interface ConversationsViewProps {
   shareChatSignal?: number;
   /** Reports the active conversation title back to MobileUltraShell's single top row. */
   onActiveTitleChange?: (title: string | null) => void;
+  /** Reports whether the currently open thread is a regular chat or a Cloud/Local/MCP agent. */
+  onActiveThreadKindChange?: (kind: 'chat' | 'cloud-agent' | 'local-agent' | 'mcp-agent') => void;
   /** Canonical live agents from GET /v1/agents/live-sessions (strictly in left sidebar per ICNLI 2.1). */
   liveAgents?: LiveAgentSession[];
   liveAgentsRefreshing?: boolean;
@@ -413,6 +420,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   openThreadsSignal = 0,
   shareChatSignal = 0,
   onActiveTitleChange,
+  onActiveThreadKindChange,
   liveAgents = [],
   liveAgentsRefreshing: _liveAgentsRefreshing = false,
   pokingAgentId = null,
@@ -811,7 +819,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               resource_label: targetProj?.name || projectId,
               grantee_kind: 'agent',
               grantee_id: agent.id,
-              grantee_label: agentDisplayName(agent),
+              grantee_label: resolveDesktopAgentName(agent),
               right: 'work',
               role: 'work',
               direction: 'outgoing',
@@ -846,7 +854,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             resource_label: targetProj?.name || projectId,
             grantee_kind: 'agent',
             grantee_id: agent.id,
-            grantee_label: agentDisplayName(agent),
+            grantee_label: resolveDesktopAgentName(agent),
             right: 'work',
           });
           if (!created.ok) {
@@ -914,6 +922,41 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [cloudShares]);
 
   const loadMessages = useCallback(async (convId: string, ownerId?: string | null, silent = false) => {
+    if (isPreviewRuntime()) {
+      const now = Date.now();
+      setMessages([
+        {
+          id: 'prev_msg_1',
+          role: 'user',
+          content: isRu
+            ? 'Проверь статус **cloud-агентов** и покажи короткий список задач:\n- 2-step confirmation без девайсов\n- Логи в Activity Center'
+            : 'Check **cloud agents** status and summarize:\n- 2-step confirmation without devices\n- Logs in Activity Center',
+          created_at: new Date(now - 5 * 60_000).toISOString(),
+          surface: 'ios',
+        },
+        {
+          id: 'prev_msg_2',
+          role: 'user',
+          surface: 'agent',
+          content: isRu
+            ? '[MESSAGE FROM ANOTHER AGENT -- Webbee, conversation=marathon-master-sa584e1]\n(about: Контракт Activity Center и статусы сессий)\nВсе 4 префикса Redis ACL обновлены. Простаивающие сессии теперь отдают `busy=false` и `activity_state="idle"`.'
+            : '[MESSAGE FROM ANOTHER AGENT -- Webbee, conversation=marathon-master-sa584e1]\n(about: Activity Center contract & session states)\nAll 4 Redis ACL prefixes updated. Idle sessions now report `busy=false` and `activity_state="idle"`.',
+          created_at: new Date(now - 3 * 60_000).toISOString(),
+        },
+        {
+          id: 'prev_msg_3',
+          role: 'assistant',
+          content: isRu
+            ? 'Готово! Проверила оба контура:\n\n1. **2-Step Confirmation Gate** теперь отвечает только за подтверждения AI-действий.\n2. **Activity Center** показывает живых агентов (с честным статусом `Простаивает` / `Работает` / `Ждёт ответа`) и журнал решений.'
+            : 'Done! Verified both flows:\n\n1. **2-Step Confirmation Gate** now focuses strictly on AI action approvals.\n2. **Activity Center** shows live agents (`Idle` / `Working` / `Waiting`) and the decisions log.',
+          created_at: new Date(now - 60_000).toISOString(),
+          surface: 'ios',
+        },
+      ]);
+      setError(null);
+      setLoadingMessages(false);
+      return;
+    }
     if (!silent) {
       setLoadingMessages(true);
       setError(null);
@@ -943,7 +986,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setLoadingMessages(false);
       }
     }
-  }, []);
+  }, [isRu]);
 
   useEffect(() => {
     loadConversations();
@@ -1036,9 +1079,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   }, [openThreadsSignal]);
 
-  useEffect(() => {
-    onActiveTitleChange?.(selectedConv?.title?.trim() || null);
-  }, [onActiveTitleChange, selectedConv?.title]);
+  // Active title & thread kind (chat vs cloud/local/mcp agent) are synced below once observedAgent is resolved.
 
   // Always open a chat at the very bottom (instant snap on load/switch, and keep pinned
   // while streaming/growing unless the user scrolled up to read history).
@@ -2825,7 +2866,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           id: agent.conversation_id,
           room_id: agent.roomName || '',
           room_name: agent.roomName || agent.project || 'Agent',
-          title: agentDisplayName(agent),
+          title: resolveDesktopAgentName(agent),
           surface: agent.surface || 'terminal',
           updated_at: agentIso,
           message_count: 0,
@@ -2840,7 +2881,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           id: agent.id,
           room_id: 'agent',
           room_name: agent.roomName || agent.project || 'Agent',
-          title: agentDisplayName(agent),
+          title: resolveDesktopAgentName(agent),
           surface: 'agent',
           updated_at: agentIso,
           message_count: 0,
@@ -2861,11 +2902,41 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       const explicit = realLiveAgents.find((a) => a.id === selectedAgentId);
       if (explicit) return explicit;
     }
-    if (selectedConv?.id && selectedConv.room_id === 'agent' && selectedConv.surface === 'agent') {
-      return realLiveAgents.find((a) => a.id === selectedConv.id) ?? null;
+    if (selectedConv?.id) {
+      const byConv = realLiveAgents.find(
+        (a) =>
+          a.id === selectedConv.id ||
+          (a.conversation_id && a.conversation_id === selectedConv.id)
+      );
+      if (byConv) return byConv;
     }
     return null;
-  }, [selectedAgentId, selectedConv?.id, selectedConv?.room_id, selectedConv?.surface, realLiveAgents]);
+  }, [selectedAgentId, selectedConv?.id, realLiveAgents]);
+
+  useEffect(() => {
+    const title = observedAgent
+      ? resolveDesktopAgentName(observedAgent)
+      : selectedConv?.title?.trim() || null;
+    onActiveTitleChange?.(title);
+
+    if (!onActiveThreadKindChange) return;
+    if (!observedAgent) {
+      onActiveThreadKindChange('chat');
+      return;
+    }
+    const surf = (observedAgent.surface || '').toLowerCase();
+    if (observedAgent.category === 'mcp' || surf.includes('mcp') || observedAgent.id.startsWith('mcp-')) {
+      onActiveThreadKindChange('mcp-agent');
+    } else if (
+      (observedAgent.is_local_device && observedAgent.locality === 'local') ||
+      observedAgent.category === 'desktop' ||
+      observedAgent.category === 'terminal'
+    ) {
+      onActiveThreadKindChange('local-agent');
+    } else {
+      onActiveThreadKindChange('cloud-agent');
+    }
+  }, [observedAgent, selectedConv?.title, onActiveTitleChange, onActiveThreadKindChange]);
 
   const observedAgentGate = useMemo(() => {
     if (!observedAgent || !pendingConfirmations.length) return null;
@@ -2886,8 +2957,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         .filter((agent) => agent.state === 'work' || agent.state === 'wait' || agent.state === 'fail')
         .map((agent) => ({
           id: agent.id,
-          name: agentDisplayName(agent),
-          fullName: agent.title || agent.name || agentDisplayName(agent),
+          name: resolveDesktopAgentName(agent),
+          fullName: resolveDesktopAgentName(agent),
           kind: 'agent',
           state:
             agent.state === 'fail'
@@ -3010,7 +3081,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           setShareAccessTarget({
             resourceType: 'agent',
             resourceId: ag.id,
-            title: agentDisplayName(ag),
+            title: resolveDesktopAgentName(ag),
           })
         }
         onOpenSecurityCenter={onOpenSecurityCenter}
@@ -3133,6 +3204,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                   const time = m.created_at ? formatIsoShort(m.created_at) : '';
                   const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
 
+                  if (isAgentMessage(m.content, m.surface)) {
+                    return (
+                      <div key={m.id || `msg_${idx}`} className="flex justify-start mt-2">
+                        <AgentMessageCard content={m.content || ''} time={time} />
+                      </div>
+                    );
+                  }
+
                   const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
                   const savedEntries = isAssistant
                     ? mergeActivityEntries(
@@ -3151,6 +3230,15 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                       ? [...baseSteps, ...cleanedRemote.steps]
                       : baseSteps;
                   if (cleanedRemote?.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
+                    return null;
+                  }
+                  if (
+                    isAssistant &&
+                    !displayContent.trim() &&
+                    stepEntries.length === 0 &&
+                    guideEntries.length === 0 &&
+                    !(Array.isArray(m.attachments) && m.attachments.length > 0)
+                  ) {
                     return null;
                   }
 
@@ -3247,9 +3335,23 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                           )}
 
                           {isUser ? (
-                            <div className="whitespace-pre-wrap break-words text-[13.5px]">
-                              {m.content}
-                            </div>
+                            (() => {
+                              const { folder, text } = splitLocalFolderNote(m.content || '');
+                              return (
+                                <>
+                                  {folder && (
+                                    <div className="imp-user-folder-chip">
+                                      📁 {folder}
+                                    </div>
+                                  )}
+                                  {text.trim().length > 0 && (
+                                    <div className="imp-user-markdown text-[13.5px]">
+                                      <UiMarkdown content={text} />
+                                    </div>
+                                  )}
+                                </>
+                              );
+                            })()
                           ) : displayContent.trim().length > 0 ? (
                             <div className="text-[13.5px]">
                               <UiMarkdown content={displayContent} />
@@ -3508,7 +3610,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               setShareAccessTarget({
                 resourceType: 'agent',
                 resourceId: ag.id,
-                title: agentDisplayName(ag),
+                title: resolveDesktopAgentName(ag),
               })
             }
             onClose={() => setSelectedAgentId(null)}
@@ -3560,8 +3662,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           placeholder={
             observedAgent
               ? isRu
-                ? `Направить ${agentDisplayName(observedAgent)}…`
-                : `Send instruction to ${agentDisplayName(observedAgent)}…`
+                ? `Направить ${resolveDesktopAgentName(observedAgent)}…`
+                : `Send instruction to ${resolveDesktopAgentName(observedAgent)}…`
               : isRu
                 ? 'Спроси о чём угодно...'
                 : 'Ask anything...'

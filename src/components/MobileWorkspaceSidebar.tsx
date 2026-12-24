@@ -1,8 +1,11 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Cloud,
+  Cpu,
   FolderInput,
   Laptop,
   MessageSquare,
+  Monitor,
   Pencil,
   Pin,
   Plus,
@@ -23,11 +26,13 @@ import {
   type WorkspaceSearchItem,
 } from '@imperal/ui-kit/workspace';
 import { Button } from '@imperal/ui-kit/controls';
-import { agentDisplayName as canonicalAgentDisplayName } from '@imperal/ui-kit/work';
 import { PortalPopover } from './PortalPopover';
 import { tx } from '../lib/i18n';
 import type { ChatProject, ConversationSummary } from '../types';
-import type { LiveAgentSession } from '../features/verification/verificationApi';
+import {
+  resolveDesktopAgentName,
+  type LiveAgentSession,
+} from '../features/verification/verificationApi';
 
 export interface MobileWorkspaceSidebarProps {
   open: boolean;
@@ -77,7 +82,7 @@ function agentStatus(agent: LiveAgentSession): WorkspaceItemStatus {
 }
 
 function agentDisplayName(agent: LiveAgentSession): string {
-  return canonicalAgentDisplayName(agent);
+  return resolveDesktopAgentName(agent);
 }
 
 /**
@@ -377,19 +382,56 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   };
 
   const renderAgentRow = (agent: LiveAgentSession) => {
-    const baseName = agentDisplayName(agent);
-    const machineTag = agent.device && !baseName.toLowerCase().includes(agent.device.toLowerCase())
-      ? `${baseName} · ${agent.device}`
-      : baseName;
-    const detailTooltip = [agent.device, agent.task || agent.summary, agent.need]
+    const displayName = agentDisplayName(agent);
+    const isMcp =
+      agent.category === 'mcp' ||
+      agent.surface === 'mcp' ||
+      agent.id.startsWith('mcp-');
+    const isLocal = Boolean(agent.is_local_device && agent.locality === 'local');
+    const agentIcon = isMcp ? (
+      <Cpu size={14} />
+    ) : isLocal ? (
+      <Monitor size={14} />
+    ) : (
+      <Cloud size={14} />
+    );
+    const envLabel = isMcp
+      ? 'MCP'
+      : isLocal
+        ? tx('workspace.sidebar.env_local')
+        : tx('workspace.sidebar.env_cloud');
+    const stateLabel =
+      agent.state === 'work'
+        ? isRu
+          ? 'Работает'
+          : 'Working'
+        : agent.state === 'wait'
+          ? isRu
+            ? 'Ждёт ответа'
+            : 'Waiting for answer'
+          : agent.state === 'fail'
+            ? isRu
+              ? 'Ошибка'
+              : 'Error'
+            : isRu
+              ? 'Простаивает'
+              : 'Idle';
+    const detailTooltip = [
+      envLabel,
+      stateLabel,
+      agent.device,
+      agent.task || agent.summary,
+      agent.need,
+    ]
       .filter(Boolean)
-      .join(' — ');
+      .join(' · ');
     return (
       <WorkspaceItemRow
         key={agent.id}
         id={agent.id}
         kind="agent"
-        name={machineTag}
+        icon={agentIcon}
+        name={displayName}
         active={selectedAgentId === agent.id || focusAgentId === agent.id}
         status={agentStatus(agent)}
         working={agent.state === 'work'}
