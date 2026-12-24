@@ -211,8 +211,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess }) => {
       data-testid="login-screen"
       className="relative flex min-h-[100dvh] w-screen flex-col items-center justify-center overflow-y-auto pane-app px-4 py-8"
     >
-      <HiveAtmosphere density="calm" />
-      <div className="pointer-events-none fixed inset-0 z-[15] bg-app/70" aria-hidden="true" />
+      <HiveAtmosphere density="calm" className="imp-login-hive" />
+      <div className="pointer-events-none fixed inset-0 z-[15] imp-login-scrim" aria-hidden="true" />
 
       <div
         data-suppress-global-glow="true"

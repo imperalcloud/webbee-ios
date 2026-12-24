@@ -8,11 +8,6 @@
 
 @layer base {
   :root {
-    --imp-density-factor: 1;
-    --imp-radius-scale: 1;
-    --imp-font-heading: var(--imp-font-sans);
-    --imp-surface-hue: 285.8;
-    --imp-surface-tint: 0;
     color-scheme: dark;
   }
 
@@ -221,4 +216,22 @@
   border-radius: 1rem;
   background: color-mix(in srgb, var(--imp-color-primary) 15%, transparent);
   border: 1px solid color-mix(in srgb, var(--imp-color-primary) 35%, transparent);
+}
+
+/* Mobile drawer & modal backdrops + user attachment chip on primary bubbles */
+.imp-drawer-scrim {
+  background: var(--imp-ws-bg-scrim);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+}
+
+.imp-modal-scrim {
+  background: var(--imp-sheet-backdrop);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.imp-user-attach-chip {
+  background: color-mix(in srgb, var(--imp-color-text-on-primary) 16%, transparent);
+  color: var(--imp-color-text-on-primary);
 }

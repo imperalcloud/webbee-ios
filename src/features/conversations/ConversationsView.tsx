@@ -2907,7 +2907,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       {/* Mobile Drawer Backdrop */}
       {drawerOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[2px] lg:hidden"
+          className="fixed inset-0 z-30 imp-drawer-scrim lg:hidden"
           aria-hidden="true"
           onClick={() => setDrawerOpen(false)}
         />
@@ -3750,7 +3750,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                                   key={`${att.file_id || att.name}_${aIdx}`}
                                   className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] ${
                                     isUser
-                                      ? 'bg-white/15 text-white'
+                                      ? 'imp-user-attach-chip'
                                       : 'bg-app border border-hair text-muted'
                                   }`}
                                 >
@@ -4157,7 +4157,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       {telegramModalOpen && (
         <div
           data-testid="telegram-connect-modal"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-3 sm:p-4"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center imp-modal-scrim p-3 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label="Telegram"
@@ -4206,7 +4206,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => void openExternalUrl('https://t.me/webbee_tg_bot')}
-                    className="w-full min-h-[42px] rounded-xl bg-[var(--imp-color-primary)] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-95 transition-opacity"
+                    className="w-full min-h-[42px] rounded-xl fill-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-95 transition-opacity"
                   >
                     <SendIcon className="h-3.5 w-3.5" />
                     <span>{isRu ? 'Открыть @webbee_tg_bot' : 'Open @webbee_tg_bot'}</span>
@@ -4226,7 +4226,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     type="button"
                     disabled={telegramBusy}
                     onClick={() => void handleConnectTelegram()}
-                    className="w-full min-h-[42px] rounded-xl bg-[var(--imp-color-primary)] text-white text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-95 transition-opacity disabled:opacity-50"
+                    className="w-full min-h-[42px] rounded-xl fill-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-95 transition-opacity disabled:opacity-50"
                   >
                     <SendIcon className="h-3.5 w-3.5" />
                     <span>

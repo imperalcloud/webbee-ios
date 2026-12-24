@@ -47,7 +47,7 @@ struct WatchSettingsView: View {
                         Spacer(minLength: 4)
                         if settings.mode == option {
                             Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(Color(red: 0.42, green: 0.39, blue: 1.0))
+                                .foregroundColor(ImperalWatchTokens.accent)
                         }
                     }
                 }
@@ -60,7 +60,7 @@ struct WatchSettingsView: View {
                     Spacer()
                     Text(settings.formattedSpeed)
                         .font(.footnote.monospacedDigit().weight(.semibold))
-                        .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                        .foregroundColor(ImperalWatchTokens.info)
                 }
 
                 HStack(spacing: 6) {
@@ -98,7 +98,7 @@ struct WatchSettingsView: View {
                 Text(isRu ? "Озвучивать ответы" : "Speak replies")
                     .font(.footnote)
             }
-            .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+            .tint(ImperalWatchTokens.primary)
         }
     }
 
@@ -150,7 +150,7 @@ struct WatchSettingsView: View {
                 Text(isRu ? "Виброотклик" : "Haptics")
                     .font(.footnote)
             }
-            .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+            .tint(ImperalWatchTokens.primary)
         }
     }
 
@@ -243,7 +243,7 @@ private struct WatchVoicePickerView: View {
                     Spacer()
                     if settings.voiceId.isEmpty {
                         Image(systemName: "checkmark")
-                            .foregroundColor(Color(red: 0.42, green: 0.39, blue: 1.0))
+                            .foregroundColor(ImperalWatchTokens.accent)
                     }
                 }
             }
@@ -277,7 +277,7 @@ private struct WatchVoicePickerView: View {
                         Spacer(minLength: 4)
                         if settings.voiceId == item.id {
                             Image(systemName: "checkmark")
-                                .foregroundColor(Color(red: 0.42, green: 0.39, blue: 1.0))
+                                .foregroundColor(ImperalWatchTokens.accent)
                         }
                     }
                 }
@@ -320,7 +320,7 @@ private struct WatchVadPausePickerView: View {
                         Spacer()
                         if settings.vadPause == item {
                             Image(systemName: "checkmark")
-                                .foregroundColor(Color(red: 0.42, green: 0.39, blue: 1.0))
+                                .foregroundColor(ImperalWatchTokens.accent)
                         }
                     }
                 }
@@ -348,7 +348,7 @@ private struct WatchLanguagePickerView: View {
                         Spacer()
                         if settings.languagePref == item {
                             Image(systemName: "checkmark")
-                                .foregroundColor(Color(red: 0.42, green: 0.39, blue: 1.0))
+                                .foregroundColor(ImperalWatchTokens.accent)
                         }
                     }
                 }

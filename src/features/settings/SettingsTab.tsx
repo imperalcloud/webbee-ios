@@ -469,12 +469,20 @@ export function SettingsTab({
       {/* Left Settings Navigation */}
       {/* the one layout of every screen (components/SidebarSection): same sidebar width, top, rows and page bar */}
       <aside className="w-full md:w-72 border-b md:border-b-0 md:border-r divide-hairline pane-panel flex flex-col shrink-0">
-        <div className={`${PAGE_BAR_H} px-4 border-b divide-hairline flex flex-col justify-center shrink-0`}>
-          <h2 className="text-sm font-semibold text-body">{t('settings.title')}</h2>
-          <p className="hidden md:block text-xs text-muted truncate">{t('settings.subtitle')}</p>
-        </div>
+        {!mobileCompact && (
+          <div className={`${PAGE_BAR_H} px-4 border-b divide-hairline flex flex-col justify-center shrink-0`}>
+            <h2 className="text-sm font-semibold text-body">{t('settings.title')}</h2>
+            <p className="hidden md:block text-xs text-muted truncate">{t('settings.subtitle')}</p>
+          </div>
+        )}
 
-        <nav className="p-2 flex flex-wrap md:flex-nowrap md:flex-col gap-0.5 md:overflow-y-auto md:flex-1">
+        <nav
+          className={
+            mobileCompact
+              ? 'p-2 flex flex-nowrap overflow-x-auto imp-no-scrollbar gap-1 md:flex-col md:overflow-y-auto md:flex-1'
+              : 'p-2 flex flex-wrap md:flex-nowrap md:flex-col gap-0.5 md:overflow-y-auto md:flex-1'
+          }
+        >
           {navItems.map((item) => {
             const active = section === item.id;
             return (
@@ -506,7 +514,13 @@ export function SettingsTab({
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         {/* Sticky Action Bar */}
-        <div className={`${PAGE_BAR_H} px-4 sm:px-6 border-b divide-hairline pane-panel flex items-center justify-between gap-3 shrink-0`}>
+        <div
+          className={
+            mobileCompact
+              ? 'min-h-12 px-3 py-2 border-b divide-hairline pane-panel flex flex-wrap items-center justify-between gap-2 shrink-0'
+              : `${PAGE_BAR_H} px-4 sm:px-6 border-b divide-hairline pane-panel flex items-center justify-between gap-3 shrink-0`
+          }
+        >
           <div className="flex items-center gap-2 min-w-0">
             {savedToast && (
               <span className="inline-flex items-center gap-1.5 text-xs text-body">
@@ -521,7 +535,7 @@ export function SettingsTab({
               </span>
             )}
             {!savedToast && !error && (
-              <span className="text-xs text-muted truncate">
+              <span className="text-xs text-muted">
                 {isDirty ? t('settings.unsaved') : t('settings.synced')}
               </span>
             )}
@@ -536,10 +550,12 @@ export function SettingsTab({
               <RotateCcw className="h-3.5 w-3.5" />
               <span>{t('settings.reset')}</span>
             </Button>
-            <Button variant="primary"
+            <Button
+              variant="primary"
+              size={mobileCompact ? 'xs' : 'sm'}
               onClick={() => handleSave()}
               disabled={saving || !isDirty}
-              className="border text-sm transition-opacity"
+              className="border transition-opacity"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span>{saving ? t('settings.saving') : t('settings.save')}</span>
@@ -1130,7 +1146,7 @@ export function SettingsTab({
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     {(
                       [
                         ['system', t('app.theme_system'), tx('settingsTab.follow_os_theme')],
@@ -1172,17 +1188,19 @@ export function SettingsTab({
                       </Select>
                     </div>
 
-                    <label className="flex items-center justify-between gap-3 p-3 surface border cursor-pointer self-end">
-                      <div>
-                        <div className="text-xs font-semibold text-body">{t('settings.compact_sidebar')}</div>
-                        <div className="text-2xs text-muted">{t('settings.compact_sidebar_desc')}</div>
-                      </div>
-                      <Checkbox
-                        checked={draft.compact_sidebar}
-                        onChange={(e) => patchDraft('compact_sidebar', e.target.checked)}
-                        className="h-4 w-4"
-                      />
-                    </label>
+                    {!mobileCompact && (
+                      <label className="flex items-center justify-between gap-3 p-3 surface border cursor-pointer self-end">
+                        <div>
+                          <div className="text-xs font-semibold text-body">{t('settings.compact_sidebar')}</div>
+                          <div className="text-2xs text-muted">{t('settings.compact_sidebar_desc')}</div>
+                        </div>
+                        <Checkbox
+                          checked={draft.compact_sidebar}
+                          onChange={(e) => patchDraft('compact_sidebar', e.target.checked)}
+                          className="h-4 w-4"
+                        />
+                      </label>
+                    )}
                   </div>
                 </div>
 

@@ -14,6 +14,7 @@ settingGroups:
       PRODUCT_NAME: Webbee
       PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee
       DEVELOPMENT_TEAM: LU466GBQ98
+      CURRENT_PROJECT_VERSION: "1"
       SWIFT_VERSION: "5.0"
       CODE_SIGN_STYLE: Automatic
 targetTemplates:
@@ -63,7 +64,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.2.2
-        CFBundleVersion: "0.2.2"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         ITSAppUsesNonExemptEncryption: false
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
@@ -146,7 +147,7 @@ targets:
       properties:
         CFBundleDisplayName: Webbee Live
         CFBundleShortVersionString: 0.2.2
-        CFBundleVersion: "0.2.2"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
@@ -154,6 +155,7 @@ targets:
         PRODUCT_NAME: WebbeeIsland
         PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.WebbeeIsland
         DEVELOPMENT_TEAM: LU466GBQ98
+        CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: false
@@ -179,7 +181,7 @@ targets:
       properties:
         CFBundleDisplayName: Webbee
         CFBundleShortVersionString: 0.2.2
-        CFBundleVersion: "0.2.2"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSMicrophoneUsageDescription: "Webbee uses the Apple Watch microphone for live voice conversations."
         WKApplication: true
         WKCompanionAppBundleIdentifier: io.imperal.webbee
@@ -194,6 +196,7 @@ targets:
         SKIP_INSTALL: true
         PRODUCT_BUNDLE_IDENTIFIER: io.imperal.webbee.watchkitapp
         DEVELOPMENT_TEAM: LU466GBQ98
+        CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

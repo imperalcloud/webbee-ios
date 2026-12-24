@@ -251,6 +251,31 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         }
     }
 
+    /// Explicitly requests notification permission if not yet asked, then registers for APNs.
+    /// Triggered by Rust once the user is authenticated (`hub_events_start`), avoiding prompts on the login screen.
+    public func requestPushRegistration() {
+        installApnsDelegateHooksIfNeeded()
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                DispatchQueue.main.async {
+                    UIApplication.shared.registerForRemoteNotifications()
+                }
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .badge, .sound]) { granted, _ in
+                    if granted {
+                        DispatchQueue.main.async {
+                            UIApplication.shared.registerForRemoteNotifications()
+                        }
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+
     private func detectApnsEnvironment() -> String {
         #if DEBUG
         return "sandbox"
@@ -258,9 +283,19 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         if let provisionPath = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
            let data = try? Data(contentsOf: URL(fileURLWithPath: provisionPath)),
            let ascii = String(data: data, encoding: .isoLatin1),
-           ascii.contains("<key>aps-environment</key>"),
-           ascii.contains("<string>development</string>") {
-            return "sandbox"
+           let plistStart = ascii.range(of: "<plist"),
+           let plistEnd = ascii.range(of: "</plist>") {
+            let plistString = String(ascii[plistStart.lowerBound..<plistEnd.upperBound])
+            if let plistData = plistString.data(using: .utf8),
+               let parsed = try? PropertyListSerialization.propertyList(
+                   from: plistData,
+                   options: [],
+                   format: nil
+               ) as? [String: Any],
+               let entitlements = parsed["Entitlements"] as? [String: Any],
+               let apsEnv = entitlements["aps-environment"] as? String {
+                return apsEnv.lowercased() == "development" ? "sandbox" : "production"
+            }
         }
         return "production"
         #endif
@@ -1407,6 +1442,11 @@ public func webbee_ios_send_notification(
     let b = body.map { String(cString: $0) } ?? ""
     let m = metadataJson.map { String(cString: $0) } ?? "{}"
     WebbeeIOSBridge.shared.sendLocalNotification(title: t, body: b, metadataJson: m)
+}
+
+@_cdecl("webbee_ios_request_push_registration")
+public func webbee_ios_request_push_registration() {
+    WebbeeIOSBridge.shared.requestPushRegistration()
 }
 
 @_cdecl("webbee_ios_play_notification_sound")

@@ -248,8 +248,8 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
     .filter(Boolean)
     .join(' ');
 
-  const backdropAlpha = dragging && dragOffsetY > 0
-    ? Math.max(0.12, 0.52 * (1 - dragOffsetY / 380))
+  const backdropMixPct = dragging && dragOffsetY > 0
+    ? Math.max(24, Math.round(100 * (1 - dragOffsetY / 380)))
     : undefined;
 
   const panelStyle: React.CSSProperties | undefined = dragging
@@ -267,7 +267,11 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
       aria-label={title}
       data-testid={testId}
       data-sheet-state={expanded ? 'expanded' : 'default'}
-      style={backdropAlpha !== undefined ? { background: `rgba(0, 0, 0, ${backdropAlpha.toFixed(3)})` } : undefined}
+      style={
+        backdropMixPct !== undefined
+          ? { background: `color-mix(in srgb, var(--imp-sheet-backdrop) ${backdropMixPct}%, transparent)` }
+          : undefined
+      }
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

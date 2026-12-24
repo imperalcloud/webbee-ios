@@ -65,7 +65,14 @@ export interface ChatProjectsTransport {
 
 const STORAGE_KEY = 'webbee_chat_projects_v1';
 const MIGRATED_KEY = 'webbee_chat_projects_migrated_v1';
-const DEFAULT_COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ec4899', '#06b6d4', '#8b5cf6'];
+const DEFAULT_COLORS = [
+  'var(--imp-ws-byo-1)',
+  'var(--imp-ws-byo-2)',
+  'var(--imp-ws-byo-3)',
+  'var(--imp-ws-byo-4)',
+  'var(--imp-ws-byo-5)',
+  'var(--imp-ws-byo-6)',
+];
 
 function parseCreatedAtMs(iso?: string | null, fallback?: number): number {
   if (typeof fallback === 'number' && Number.isFinite(fallback)) return fallback;

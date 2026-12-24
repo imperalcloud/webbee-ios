@@ -505,6 +505,7 @@ pub async fn hub_events_start(
     app: AppHandle,
     gateway_url: Option<String>,
 ) -> Result<bool, String> {
+    let _ = crate::mobile_bridge::request_push_notifications();
     let gw_sync = gateway_url.clone();
     tokio::spawn(async move {
         sync_cached_push_device(gw_sync.as_deref()).await;

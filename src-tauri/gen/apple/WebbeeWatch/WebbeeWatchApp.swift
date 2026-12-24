@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// Canonical dark-theme color tokens synced with @imperal/design-tokens v0.11.0.
+enum ImperalWatchTokens {
+    static let surface0 = Color(red: 0.035, green: 0.035, blue: 0.043)      // --imp-color-surface-0
+    static let surfaceCard = Color(red: 0.078, green: 0.078, blue: 0.082)   // --imp-color-surface-card
+    static let borderSubtle = Color(red: 0.196, green: 0.196, blue: 0.227)  // --imp-color-border-subtle
+    static let text = Color(red: 0.980, green: 0.980, blue: 0.980)          // --imp-color-text
+    static let textMuted = Color(red: 0.631, green: 0.631, blue: 0.667)     // --imp-color-text-muted
+    static let primary = Color(red: 0.145, green: 0.388, blue: 0.922)       // --imp-color-primary (--imp-blue-600)
+    static let accent = Color(red: 0.376, green: 0.647, blue: 0.980)        // --imp-color-accent (--imp-blue-400)
+    static let info = Color(red: 0.576, green: 0.773, blue: 0.992)          // --imp-color-info (--imp-blue-300)
+    static let success = Color(red: 0.290, green: 0.871, blue: 0.502)       // --imp-color-success (--imp-green-400)
+    static let warning = Color(red: 0.980, green: 0.800, blue: 0.082)       // --imp-color-warning (--imp-yellow-400)
+    static let danger = Color(red: 0.973, green: 0.443, blue: 0.443)        // --imp-color-danger (--imp-red-400)
+    static let dangerFill = Color(red: 0.937, green: 0.267, blue: 0.267)    // --imp-red-500 (high-energy recording fill)
+}
+
 @main
 struct WebbeeWatchApp: App {
     @StateObject private var authStore = WatchAuthStore()
@@ -47,14 +63,14 @@ struct WatchRootView: View {
             applyDebugSimulatorPreviewIfRequested()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active && authStore.isAuthenticated {
+            if newPhase == .active && authStore.isAuthenticated && !isDebugSimulatorPreview {
                 Task {
                     _ = await authStore.ensureFreshAccessToken(force: false)
                 }
             }
         }
         .task(id: authStore.isAuthenticated) {
-            guard authStore.isAuthenticated else { return }
+            guard authStore.isAuthenticated, !isDebugSimulatorPreview else { return }
             _ = await authStore.ensureFreshAccessToken(force: false)
             await authStore.refreshProfileIfNeeded()
             await voice.loadAvailableVoices()
@@ -97,7 +113,7 @@ struct WatchRootView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+                    .tint(ImperalWatchTokens.primary)
 
                     if !authStore.effectiveSignInAccount.isEmpty {
                         Button(role: .destructive) {
@@ -124,7 +140,7 @@ struct WatchRootView: View {
 
     private var backgroundBackdrop: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            ImperalWatchTokens.surface0.ignoresSafeArea()
             RadialGradient(
                 colors: [orbPrimaryColor.opacity(authStore.isAuthenticated ? 0.22 : 0.16), Color.clear],
                 center: .top,
@@ -143,7 +159,7 @@ struct WatchRootView: View {
             VStack(spacing: 6) {
                 ZStack {
                     Circle()
-                        .fill(Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.24))
+                        .fill(ImperalWatchTokens.primary.opacity(0.24))
                         .frame(width: 46, height: 46)
 
                     Image("WebbeeOrb")
@@ -156,8 +172,8 @@ struct WatchRootView: View {
                                 .stroke(
                                     LinearGradient(
                                         colors: [
-                                            Color(red: 0.42, green: 0.39, blue: 1.0),
-                                            Color(red: 0.22, green: 0.74, blue: 0.97),
+                                            ImperalWatchTokens.primary,
+                                            ImperalWatchTokens.info,
                                         ],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing
@@ -165,12 +181,12 @@ struct WatchRootView: View {
                                     lineWidth: 1.5
                                 )
                         )
-                        .shadow(color: Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.45), radius: 6, y: 1)
+                        .shadow(color: ImperalWatchTokens.primary.opacity(0.45), radius: 6, y: 1)
                 }
 
                 Text("Webbee")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(ImperalWatchTokens.text)
 
                 switch authStore.deviceAuthState {
                 case .idle:
@@ -180,7 +196,7 @@ struct WatchRootView: View {
                             : "Independent Watch session: sign in with code or via iPhone."
                     )
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(ImperalWatchTokens.textMuted)
                     .multilineTextAlignment(.center)
 
                     Button {
@@ -190,7 +206,7 @@ struct WatchRootView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "person.crop.circle")
                                 .font(.caption2)
-                                .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                                .foregroundColor(ImperalWatchTokens.accent)
                             Text(
                                 authStore.effectiveSignInAccount.isEmpty
                                     ? (isRu ? "Указать аккаунт" : "Set account")
@@ -202,12 +218,16 @@ struct WatchRootView: View {
                             Spacer(minLength: 2)
                             Image(systemName: "pencil")
                                 .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(.secondary)
+                                .foregroundColor(ImperalWatchTokens.textMuted)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.09))
+                        .background(ImperalWatchTokens.surfaceCard)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(ImperalWatchTokens.borderSubtle, lineWidth: 0.75)
+                        )
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
                     .buttonStyle(.plain)
@@ -223,7 +243,7 @@ struct WatchRootView: View {
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+                    .tint(ImperalWatchTokens.primary)
 
                     Button {
                         authStore.pairViaPairedPhone()
@@ -263,16 +283,16 @@ struct WatchRootView: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .frame(maxWidth: .infinity)
-                            .background(Color.white.opacity(0.11))
+                            .background(ImperalWatchTokens.surfaceCard)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .stroke(Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.6), lineWidth: 1)
+                                    .stroke(ImperalWatchTokens.accent.opacity(0.65), lineWidth: 1)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                         Text(compactVerificationHost(verificationUri))
                             .font(.caption2)
-                            .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                            .foregroundColor(ImperalWatchTokens.info)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
 
@@ -311,7 +331,7 @@ struct WatchRootView: View {
                 case .authorized:
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(Color(red: 0.06, green: 0.73, blue: 0.51))
+                            .foregroundColor(ImperalWatchTokens.success)
                         Text(isRu ? "Подключено" : "Connected")
                             .font(.footnote.weight(.semibold))
                     }
@@ -319,7 +339,7 @@ struct WatchRootView: View {
                 case .expired:
                     Text(isRu ? "Код истёк. Запроси новый." : "Code expired. Try again.")
                         .font(.caption2)
-                        .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.45))
+                        .foregroundColor(ImperalWatchTokens.danger)
                         .multilineTextAlignment(.center)
 
                     Button {
@@ -330,12 +350,12 @@ struct WatchRootView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+                    .tint(ImperalWatchTokens.primary)
 
                 case .failed(let msg):
                     Text(msg)
                         .font(.caption2)
-                        .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.45))
+                        .foregroundColor(ImperalWatchTokens.danger)
                         .multilineTextAlignment(.center)
 
                     Button {
@@ -346,13 +366,13 @@ struct WatchRootView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.42, green: 0.39, blue: 1.0))
+                    .tint(ImperalWatchTokens.primary)
                 }
 
                 if let err = authStore.lastSyncError, !err.isEmpty {
                     Text(err)
                         .font(.caption2)
-                        .foregroundColor(Color(red: 0.98, green: 0.45, blue: 0.45))
+                        .foregroundColor(ImperalWatchTokens.danger)
                         .multilineTextAlignment(.center)
                 }
             }
@@ -384,8 +404,8 @@ struct WatchRootView: View {
                             Capsule()
                                 .fill(
                                     voice.mode == .live
-                                        ? Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.9)
-                                        : Color.white.opacity(0.16)
+                                        ? ImperalWatchTokens.primary
+                                        : ImperalWatchTokens.surfaceCard
                                 )
                         )
                     }
@@ -397,10 +417,10 @@ struct WatchRootView: View {
                     } label: {
                         Text(settings.formattedSpeed)
                             .font(.caption2.monospacedDigit().weight(.semibold))
-                            .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                            .foregroundColor(ImperalWatchTokens.info)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.white.opacity(0.11)))
+                            .background(Capsule().fill(ImperalWatchTokens.surfaceCard))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(isRu ? "Скорость речи" : "Speech speed")
@@ -482,7 +502,7 @@ struct WatchRootView: View {
 
                 // Live equalizer bars while listening, speaking, or steering a marathon turn
                 if voice.phase == .listening || voice.phase == .speaking || voice.isSteeringMicActive {
-                    WatchAudioBars(level: voice.audioLevel, tint: voice.isSteeringMicActive ? Color(red: 0.94, green: 0.27, blue: 0.38) : orbSecondaryColor)
+                    WatchAudioBars(level: voice.audioLevel, tint: voice.isSteeringMicActive ? ImperalWatchTokens.danger : orbSecondaryColor)
                         .frame(height: 10)
                 }
 
@@ -511,8 +531,8 @@ struct WatchRootView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(
                             voice.isSteeringMicActive
-                                ? Color(red: 0.94, green: 0.27, blue: 0.38)
-                                : Color(red: 0.42, green: 0.39, blue: 1.0)
+                                ? ImperalWatchTokens.dangerFill
+                                : ImperalWatchTokens.primary
                         )
                         .controlSize(.mini)
 
@@ -532,16 +552,20 @@ struct WatchRootView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.turn.down.right")
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
+                            .foregroundColor(ImperalWatchTokens.info)
                         Text(voice.queuedSteerText)
                             .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.9))
+                            .foregroundColor(ImperalWatchTokens.text.opacity(0.92))
                             .lineLimit(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 4)
-                    .background(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14))
+                    .background(ImperalWatchTokens.primary.opacity(0.18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(ImperalWatchTokens.accent.opacity(0.32), lineWidth: 0.75)
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
 
@@ -581,7 +605,7 @@ struct WatchRootView: View {
                             HStack(alignment: .top, spacing: 4) {
                                 if voice.phase == .listening {
                                     Circle()
-                                        .fill(Color(red: 0.94, green: 0.27, blue: 0.38))
+                                        .fill(ImperalWatchTokens.danger)
                                         .frame(width: 5, height: 5)
                                         .padding(.top, 4)
                                 }
@@ -600,10 +624,10 @@ struct WatchRootView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(9)
-                    .background(Color.white.opacity(0.08))
+                    .background(ImperalWatchTokens.surfaceCard)
                     .overlay(
                         RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(Color.white.opacity(0.08), lineWidth: 0.75)
+                            .stroke(ImperalWatchTokens.borderSubtle, lineWidth: 0.75)
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
@@ -624,11 +648,11 @@ struct WatchRootView: View {
             HStack(spacing: 4) {
                 Image(systemName: "safari.fill")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(Color(red: 0.56, green: 0.52, blue: 1.0))
+                    .foregroundColor(ImperalWatchTokens.accent)
 
                 Text(isRu ? "Гид" : "Guide")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(Color(red: 0.72, green: 0.69, blue: 1.0))
+                    .foregroundColor(ImperalWatchTokens.info)
 
                 Spacer(minLength: 2)
 
@@ -673,10 +697,10 @@ struct WatchRootView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
-        .background(Color(red: 0.42, green: 0.39, blue: 1.0).opacity(0.14))
+        .background(ImperalWatchTokens.primary.opacity(0.14))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(red: 0.56, green: 0.52, blue: 1.0).opacity(0.32), lineWidth: 0.8)
+                .stroke(ImperalWatchTokens.accent.opacity(0.32), lineWidth: 0.8)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
@@ -687,23 +711,23 @@ struct WatchRootView: View {
         case .thinking:
             Image(systemName: "brain.head.profile")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundColor(Color(red: 0.72, green: 0.69, blue: 1.0))
+                .foregroundColor(ImperalWatchTokens.info)
         case .guide:
             Image(systemName: "safari.fill")
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundColor(Color(red: 0.56, green: 0.52, blue: 1.0))
+                .foregroundColor(ImperalWatchTokens.accent)
         case .step, .tool:
             if let ok = item.ok {
                 Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(ok ? Color(red: 0.06, green: 0.73, blue: 0.51) : Color(red: 0.98, green: 0.45, blue: 0.45))
+                    .foregroundColor(ok ? ImperalWatchTokens.success : ImperalWatchTokens.danger)
             } else if isWorking {
                 ProgressView()
                     .scaleEffect(0.45)
             } else {
                 Image(systemName: "wrench.and.screwdriver.fill")
                     .font(.system(size: 8.5, weight: .semibold))
-                    .foregroundColor(Color(red: 0.96, green: 0.62, blue: 0.04))
+                    .foregroundColor(ImperalWatchTokens.warning)
             }
         }
     }
@@ -720,21 +744,21 @@ struct WatchRootView: View {
 
     private var orbPrimaryColor: Color {
         switch voice.phase {
-        case .idle: return Color(red: 0.42, green: 0.39, blue: 1.0)
-        case .listening: return Color(red: 0.94, green: 0.27, blue: 0.38)
-        case .transcribing, .thinking: return Color(red: 0.96, green: 0.62, blue: 0.04)
-        case .speaking: return Color(red: 0.06, green: 0.73, blue: 0.51)
-        case .error: return Color(red: 0.94, green: 0.27, blue: 0.27)
+        case .idle: return ImperalWatchTokens.primary
+        case .listening: return ImperalWatchTokens.dangerFill
+        case .transcribing, .thinking: return ImperalWatchTokens.warning
+        case .speaking: return ImperalWatchTokens.success
+        case .error: return ImperalWatchTokens.danger
         }
     }
 
     private var orbSecondaryColor: Color {
         switch voice.phase {
-        case .idle: return Color(red: 0.22, green: 0.74, blue: 0.97)
-        case .listening: return Color(red: 0.98, green: 0.45, blue: 0.09)
-        case .transcribing, .thinking: return Color(red: 0.55, green: 0.36, blue: 0.96)
-        case .speaking: return Color(red: 0.14, green: 0.83, blue: 0.85)
-        case .error: return Color(red: 0.72, green: 0.11, blue: 0.11)
+        case .idle: return ImperalWatchTokens.info
+        case .listening: return ImperalWatchTokens.danger
+        case .transcribing, .thinking: return ImperalWatchTokens.accent
+        case .speaking: return ImperalWatchTokens.info
+        case .error: return ImperalWatchTokens.dangerFill
         }
     }
 
@@ -805,12 +829,20 @@ struct WatchRootView: View {
 
     private var statusColor: Color {
         if case .error = voice.phase {
-            return Color(red: 0.98, green: 0.45, blue: 0.45)
+            return ImperalWatchTokens.danger
         }
-        return .secondary
+        return ImperalWatchTokens.textMuted
     }
 
     // MARK: - Debug-only Simulator Visual Verification Hook
+
+    private var isDebugSimulatorPreview: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--preview-") }
+        #else
+        return false
+        #endif
+    }
 
     private func applyDebugSimulatorPreviewIfRequested() {
         #if DEBUG

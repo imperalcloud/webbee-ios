@@ -37,6 +37,7 @@ pub fn run() {
             mobile_bridge::open_cloud_panel,
             mobile_bridge::update_live_activity,
             mobile_bridge::end_live_activity,
+            mobile_bridge::request_push_notifications,
             mobile_bridge::send_os_notification,
             mobile_bridge::consume_pending_notification_click,
             mobile_bridge::play_notification_sound,

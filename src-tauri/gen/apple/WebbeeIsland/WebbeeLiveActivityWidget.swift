@@ -4,12 +4,27 @@ import WidgetKit
 import ActivityKit
 
 @available(iOS 16.2, *)
+private enum ImperalIslandTokens {
+    // Synced with @imperal/design-tokens v0.11.0 (dark theme sRGB equivalents)
+    static let surfaceCard = Color(red: 0.078, green: 0.078, blue: 0.082)   // --imp-color-surface-card
+    static let borderSubtle = Color(red: 0.196, green: 0.196, blue: 0.227) // --imp-color-border-subtle
+    static let text = Color(red: 0.980, green: 0.980, blue: 0.980)         // --imp-color-text
+    static let textMuted = Color(red: 0.631, green: 0.631, blue: 0.667)    // --imp-color-text-muted
+    static let primary = Color(red: 0.145, green: 0.388, blue: 0.922)      // --imp-color-primary (--imp-blue-600)
+    static let accent = Color(red: 0.376, green: 0.647, blue: 0.980)       // --imp-color-accent (--imp-blue-400)
+    static let info = Color(red: 0.576, green: 0.773, blue: 0.992)         // --imp-color-info (--imp-blue-300)
+    static let success = Color(red: 0.290, green: 0.871, blue: 0.502)      // --imp-color-success (--imp-green-400)
+    static let warning = Color(red: 0.980, green: 0.800, blue: 0.082)      // --imp-color-warning (--imp-yellow-400)
+    static let danger = Color(red: 0.973, green: 0.443, blue: 0.443)       // --imp-color-danger (--imp-red-400)
+}
+
+@available(iOS 16.2, *)
 struct WebbeeLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: WebbeeLiveActivityAttributes.self) { context in
             WebbeeLockScreenBanner(state: context.state)
-                .activityBackgroundTint(Color(red: 0.06, green: 0.07, blue: 0.11))
-                .activitySystemActionForegroundColor(.white)
+                .activityBackgroundTint(ImperalIslandTokens.surfaceCard)
+                .activitySystemActionForegroundColor(ImperalIslandTokens.text)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
@@ -156,13 +171,13 @@ private func phaseSymbol(_ phase: String) -> String {
 
 private func phaseColor(_ phase: String) -> Color {
     switch phase.lowercased() {
-    case "connecting": return Color(red: 0.98, green: 0.72, blue: 0.24)
-    case "listening": return Color(red: 0.98, green: 0.34, blue: 0.40)
-    case "transcribing": return Color(red: 0.98, green: 0.72, blue: 0.24)
-    case "thinking": return Color(red: 0.52, green: 0.65, blue: 1.0)
-    case "speaking": return Color(red: 0.25, green: 0.85, blue: 0.62)
-    case "error": return Color(red: 0.98, green: 0.42, blue: 0.32)
-    default: return Color(red: 0.96, green: 0.78, blue: 0.26)
+    case "connecting": return ImperalIslandTokens.warning
+    case "listening": return ImperalIslandTokens.danger
+    case "transcribing": return ImperalIslandTokens.warning
+    case "thinking": return ImperalIslandTokens.accent
+    case "speaking": return ImperalIslandTokens.success
+    case "error": return ImperalIslandTokens.danger
+    default: return ImperalIslandTokens.accent
     }
 }
 

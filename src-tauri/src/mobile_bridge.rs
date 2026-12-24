@@ -41,6 +41,7 @@ mod ios_live_activity_hooks {
     );
     pub type EndLiveActivityFn = unsafe extern "C" fn();
     pub type SendNotificationFn = unsafe extern "C" fn(*const c_char, *const c_char, *const c_char);
+    pub type RequestPushRegistrationFn = unsafe extern "C" fn();
     pub type PlayNotificationSoundFn = unsafe extern "C" fn() -> bool;
     pub type ShareContentFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
     pub type VoiceAudioStartFn = unsafe extern "C" fn();
@@ -86,6 +87,7 @@ mod ios_live_activity_hooks {
 
     static HOOKS: OnceLock<Hooks> = OnceLock::new();
     static NOTIFY_HOOK: OnceLock<SendNotificationFn> = OnceLock::new();
+    static PUSH_HOOK: OnceLock<RequestPushRegistrationFn> = OnceLock::new();
     static SOUND_HOOK: OnceLock<PlayNotificationSoundFn> = OnceLock::new();
     static SHARE_HOOK: OnceLock<ShareContentFn> = OnceLock::new();
     static VOICE_AUDIO_HOOKS: OnceLock<VoiceAudioHooks> = OnceLock::new();
@@ -98,6 +100,10 @@ mod ios_live_activity_hooks {
 
     pub fn register_notification(send_fn: SendNotificationFn) {
         let _ = NOTIFY_HOOK.set(send_fn);
+    }
+
+    pub fn register_push(request_push_fn: RequestPushRegistrationFn) {
+        let _ = PUSH_HOOK.set(request_push_fn);
     }
 
     pub fn register_sound(sound_fn: PlayNotificationSoundFn) {
@@ -126,6 +132,10 @@ mod ios_live_activity_hooks {
 
     pub fn get_notification() -> Option<SendNotificationFn> {
         NOTIFY_HOOK.get().copied()
+    }
+
+    pub fn get_push() -> Option<RequestPushRegistrationFn> {
+        PUSH_HOOK.get().copied()
     }
 
     pub fn get_sound() -> Option<PlayNotificationSoundFn> {
@@ -166,6 +176,14 @@ pub extern "C" fn webbee_register_ios_notification_hook(
     send_fn: ios_live_activity_hooks::SendNotificationFn,
 ) {
     ios_live_activity_hooks::register_notification(send_fn);
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_register_ios_push_hook(
+    request_push_fn: ios_live_activity_hooks::RequestPushRegistrationFn,
+) {
+    ios_live_activity_hooks::register_push(request_push_fn);
 }
 
 #[cfg(target_os = "ios")]
@@ -367,6 +385,24 @@ pub fn end_live_activity() -> Result<bool, String> {
         };
         unsafe {
             (hooks.end)();
+        }
+        return Ok(true);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn request_push_notifications() -> Result<bool, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let Some(request_fn) = ios_live_activity_hooks::get_push() else {
+            return Ok(false);
+        };
+        unsafe {
+            request_fn();
         }
         return Ok(true);
     }
@@ -706,6 +742,11 @@ pub async fn ios_sign_device_assertion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_ios_push_request_degrades_cleanly() {
+        assert_eq!(request_push_notifications().expect("command returns ok"), false);
+    }
 
     #[test]
     fn non_ios_device_key_info_reports_unsupported_cleanly() {

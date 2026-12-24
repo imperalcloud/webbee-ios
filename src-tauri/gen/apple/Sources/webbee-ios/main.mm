@@ -12,6 +12,7 @@ extern "C" {
 	);
 	void webbee_ios_end_live_activity(void);
 	void webbee_ios_send_notification(const char *title, const char *body, const char *metadata_json);
+	void webbee_ios_request_push_registration(void);
 	bool webbee_ios_play_notification_sound(void);
 	bool webbee_ios_share_content(const char *title, const char *text);
 	void webbee_ios_voice_audio_start_session(void);
@@ -52,6 +53,7 @@ extern "C" {
 	void webbee_register_ios_notification_hook(
 		void (*send_fn)(const char *, const char *, const char *)
 	);
+	void webbee_register_ios_push_hook(void (*request_push_fn)(void));
 	void webbee_register_ios_extra_hooks(
 		bool (*sound_fn)(void),
 		bool (*share_fn)(const char *, const char *),
@@ -80,6 +82,7 @@ int main(int argc, char * argv[]) {
 		&webbee_ios_end_live_activity
 	);
 	webbee_register_ios_notification_hook(&webbee_ios_send_notification);
+	webbee_register_ios_push_hook(&webbee_ios_request_push_registration);
 	webbee_register_ios_extra_hooks(
 		&webbee_ios_play_notification_sound,
 		&webbee_ios_share_content,
