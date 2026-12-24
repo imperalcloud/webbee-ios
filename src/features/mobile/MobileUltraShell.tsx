@@ -596,6 +596,22 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
     [vc, pendingKeySessions, appendLedgerEntry]
   );
 
+  const [confirmingRevokeAll, setConfirmingRevokeAll] = useState(false);
+  const [revokeAllError, setRevokeAllError] = useState<string | null>(null);
+
+  const handleGlobalRevokeAll = useCallback(async () => {
+    setRevokeAllError(null);
+    const res = await vc.revokeAllSessions();
+    if (!res.ok) {
+      setConfirmingRevokeAll(false);
+      setRevokeAllError(res.error || (locale === 'ru' ? 'Не удалось отозвать сессии' : 'Failed to revoke all sessions'));
+      return;
+    }
+    setConfirmingRevokeAll(false);
+    setActiveSheet(null);
+    onLogout?.();
+  }, [vc, locale, onLogout]);
+
   // Programmatic trigger to open Security Center (e.g. explicit tap on a waiting-agent alert)
   // Guard with lastHandledSecuritySignalRef and stable vcRefresh so periodic vc polls never re-open the sheet.
   useEffect(() => {
@@ -1006,6 +1022,59 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
             onApproveSignInRequest={handleApproveSignInRequest}
             onDenySignInRequest={handleDenySignInRequest}
           />
+
+          <div
+            data-testid="security-center-revoke-all-card"
+            className="mt-3 notice notice-danger p-3.5 flex flex-col gap-2.5"
+          >
+            <div>
+              <div className="text-xs font-semibold text-body">
+                {locale === 'ru'
+                  ? 'Экстренный выход со всех устройств'
+                  : 'Revoke all sessions everywhere'}
+              </div>
+              <p className="text-2xs text-muted mt-0.5 leading-relaxed">
+                {locale === 'ru'
+                  ? 'Завершает все активные сессии (включая это устройство) и очищает ключи согласно настройкам Zero-Trust.'
+                  : 'Signs out every active session (including this device) and clears keys per your Zero-Trust settings.'}
+              </p>
+            </div>
+            {revokeAllError && (
+              <div className="text-2xs text-danger">{revokeAllError}</div>
+            )}
+            <div className="flex items-center justify-end gap-2">
+              {confirmingRevokeAll ? (
+                <>
+                  <Button
+                    size="xs"
+                    disabled={vc.revokingAll}
+                    onClick={() => setConfirmingRevokeAll(false)}
+                  >
+                    {locale === 'ru' ? 'Отмена' : 'Cancel'}
+                  </Button>
+                  <Button
+                    variant="danger"
+                    size="xs"
+                    data-testid="security-confirm-revoke-all-btn"
+                    disabled={vc.revokingAll}
+                    onClick={() => void handleGlobalRevokeAll()}
+                  >
+                    {locale === 'ru' ? 'Подтвердить сброс' : 'Confirm revoke all'}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="danger"
+                  size="xs"
+                  data-testid="security-revoke-all-btn"
+                  onClick={() => setConfirmingRevokeAll(true)}
+                  leading={<LogOut className="h-3.5 w-3.5" />}
+                >
+                  {locale === 'ru' ? 'Отозвать все сессии' : 'Revoke all sessions'}
+                </Button>
+              )}
+            </div>
+          </div>
         </div>
       </MobileSheet>
 

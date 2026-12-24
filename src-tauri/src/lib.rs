@@ -53,6 +53,7 @@ pub fn run() {
             device_key::sign_pq_device_assertion,
             auth::check_auth_status,
             auth::auth_login_password,
+            auth::auth_poll_login_approval,
             auth::auth_start_device_flow,
             auth::auth_poll_device_token,
             auth::auth_logout,

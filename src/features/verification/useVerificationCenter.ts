@@ -80,6 +80,7 @@ export interface UseVerificationCenterResult {
   pendingSessionId: string | null;
   pokingAgentId: string | null;
   revokingOthers: boolean;
+  revokingAll: boolean;
   approvingDevice: boolean;
   denyingDevice: boolean;
   refresh: () => Promise<void>;
@@ -96,6 +97,15 @@ export interface UseVerificationCenterResult {
   ) => Promise<{ ok: boolean; panelOnly?: boolean; alreadyResolved?: boolean; error?: string }>;
   revokeSession: (sessionId: string) => Promise<{ ok: boolean; error?: string }>;
   revokeOtherSessions: () => Promise<{ ok: boolean; revokedCount?: number; error?: string }>;
+  revokeAllSessions: () => Promise<{
+    ok: boolean;
+    sessionsRevoked?: number;
+    apiKeysRevoked?: number;
+    oauthTokensRevoked?: number;
+    connectorsDisconnected?: number;
+    deviceKeysRevoked?: number;
+    error?: string;
+  }>;
   /** Approve another device's waiting key here (Touch ID, this Mac's signature); undefined where it cannot sign. */
   approvePendingDeviceKey?: (pendingId: string) => Promise<void>;
   denyPendingDeviceKey: (pendingId: string) => Promise<void>;
@@ -151,6 +161,7 @@ export function useVerificationCenter(
   const [pendingSessionId, setPendingSessionId] = useState<string | null>(null);
   const [pokingAgentId, setPokingAgentId] = useState<string | null>(null);
   const [revokingOthers, setRevokingOthers] = useState<boolean>(false);
+  const [revokingAll, setRevokingAll] = useState<boolean>(false);
   const [approvingDevice, setApprovingDevice] = useState<boolean>(false);
   const [denyingDevice, setDenyingDevice] = useState<boolean>(false);
   const [signInRequests, setSignInRequests] = useState<SignInRequest[]>([]);
@@ -509,6 +520,38 @@ export function useVerificationCenter(
     }
   }, [client, previewMode]);
 
+  const revokeAllSessions = useCallback(async () => {
+    setRevokingAll(true);
+    try {
+      if (previewMode) {
+        setSnapshot((prev) => ({
+          ...prev,
+          sessions: [],
+        }));
+        return { ok: true, sessionsRevoked: snapshotRef.current.sessions.length };
+      }
+      const res = await client.revokeAllSessions();
+      if (mountedRef.current) {
+        setSnapshot((prev) => ({
+          ...prev,
+          sessions: [],
+        }));
+      }
+      return {
+        ok: res.ok,
+        sessionsRevoked: res.sessions_revoked,
+        apiKeysRevoked: res.api_keys_revoked,
+        oauthTokensRevoked: res.oauth_tokens_revoked,
+        connectorsDisconnected: res.connectors_disconnected,
+        deviceKeysRevoked: res.device_keys_revoked,
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (mountedRef.current) setRevokingAll(false);
+    }
+  }, [client, previewMode]);
+
   // another device's key asks or stopped asking (gateway event), or SSE reconnected: refresh at once
   useEffect(() => {
     if (!enabled || previewMode || !isSignedIn || !isTauriEnvironment()) return;
@@ -561,7 +604,7 @@ export function useVerificationCenter(
   const approveSignInRequest = useCallback(
     async (requestId: string, userCode: string) => {
       try {
-        await client.approveDeviceCode(userCode, requestId);
+        await client.approveSignInRequest(requestId, userCode);
       } catch (err) {
         // the gateway's own words on the card (409 code_for_another_request, not_yours, an expired code)
         if (err instanceof VerificationApiError) throw new Error(err.detail && !/^HTTP \d+$/.test(err.detail) ? err.detail : decisionErrorText(err));
@@ -718,6 +761,7 @@ export function useVerificationCenter(
     pendingSessionId,
     pokingAgentId,
     revokingOthers,
+    revokingAll,
     approvingDevice,
     denyingDevice,
     refresh,
@@ -727,6 +771,7 @@ export function useVerificationCenter(
     decideConfirmation,
     revokeSession,
     revokeOtherSessions,
+    revokeAllSessions,
     approvePendingDeviceKey: canReleaseOnThisDevice() && !previewMode ? approvePendingDeviceKey : undefined,
     denyPendingDeviceKey,
     signInRequests,

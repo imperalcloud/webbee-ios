@@ -28,7 +28,12 @@ import {
 } from 'lucide-react';
 import { invokeCommand } from '../../lib/bridge';
 import { DEFAULT_GATEWAY_URL, DEFAULT_PANEL_URL, isValidGatewayUrl } from '../../lib/imperalConfig';
-import { api, type AuthSessionItem } from '../../lib/api';
+import {
+  api,
+  DEFAULT_SECURITY_SETTINGS,
+  type AuthSessionItem,
+  type SecuritySettings,
+} from '../../lib/api';
 import {
   notifyWebbeeAttention,
   playWebbeeNotificationSound,
@@ -147,7 +152,20 @@ export function SettingsTab({
   const [confirmingSessionId, setConfirmingSessionId] = useState<string | null>(null);
   const [confirmingRevokeOthers, setConfirmingRevokeOthers] = useState(false);
   const [revokingOthers, setRevokingOthers] = useState(false);
+  const [confirmingRevokeAll, setConfirmingRevokeAll] = useState(false);
+  const [revokingAll, setRevokingAll] = useState(false);
   const [sessionsFeedback, setSessionsFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Zero-Trust Security Policy (GET/PATCH /v1/settings -> security.*)
+  const [securitySettings, setSecuritySettings] = useState<SecuritySettings>(
+    DEFAULT_SECURITY_SETTINGS
+  );
+  const [loadingSecurity, setLoadingSecurity] = useState(false);
+  const [savingSecurityKey, setSavingSecurityKey] = useState<keyof SecuritySettings | null>(null);
+  const [securityFeedback, setSecurityFeedback] = useState<{
     kind: 'success' | 'error';
     message: string;
   } | null>(null);
@@ -196,6 +214,65 @@ export function SettingsTab({
       setLoadingCloud(false);
     }
   }, []);
+
+  const loadSecuritySettings = useCallback(async () => {
+    setLoadingSecurity(true);
+    try {
+      const sec = await api.getSecuritySettings();
+      setSecuritySettings(sec);
+    } catch {
+      // Keep canonical defaults if endpoint unavailable
+    } finally {
+      setLoadingSecurity(false);
+    }
+  }, []);
+
+  const handleToggleSecuritySetting = useCallback(
+    async (key: keyof SecuritySettings, nextVal: boolean) => {
+      const prev = securitySettings;
+      setSecuritySettings({ ...prev, [key]: nextVal });
+      setSavingSecurityKey(key);
+      setSecurityFeedback(null);
+      try {
+        const updated = await api.updateSecuritySettings({ [key]: nextVal });
+        setSecuritySettings(updated);
+        setSecurityFeedback({
+          kind: 'success',
+          message:
+            locale === 'ru'
+              ? 'Настройки Zero-Trust синхронизированы'
+              : 'Zero-Trust security policy synced',
+        });
+      } catch (err) {
+        setSecuritySettings(prev);
+        setSecurityFeedback({
+          kind: 'error',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setSavingSecurityKey(null);
+      }
+    },
+    [securitySettings, locale]
+  );
+
+  const handleRevokeAllSessions = useCallback(async () => {
+    setRevokingAll(true);
+    setSessionsFeedback(null);
+    try {
+      await api.revokeAllAuthSessions();
+      setConfirmingRevokeAll(false);
+      onLogout();
+    } catch (err) {
+      setConfirmingRevokeAll(false);
+      setSessionsFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRevokingAll(false);
+    }
+  }, [onLogout]);
 
   const loadSessions = useCallback(async () => {
     setLoadingSessions(true);
@@ -350,7 +427,8 @@ export function SettingsTab({
     loadCloudSettings();
     loadVoiceData();
     loadSessions();
-  }, [loadCloudSettings, loadVoiceData, loadSessions]);
+    loadSecuritySettings();
+  }, [loadCloudSettings, loadVoiceData, loadSessions, loadSecuritySettings]);
 
   const isDirty = JSON.stringify(draft) !== JSON.stringify(settings);
 
@@ -872,6 +950,197 @@ export function SettingsTab({
                     )}
                   </div>
                 </section>
+
+                {/* Zero-Trust Security Policy (GET/PATCH /v1/settings -> security.*) */}
+                <section
+                  data-testid="zero-trust-security-panel"
+                  aria-label={locale === 'ru' ? 'Политика Zero-Trust' : 'Zero-Trust Security'}
+                  className="surface border p-4 sm:p-5 flex flex-col gap-3.5"
+                >
+                  <header className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck className="h-4 w-4 text-primary shrink-0" />
+                        <h4 className="text-sm font-semibold text-body">
+                          {locale === 'ru'
+                            ? 'Защита входа и Zero-Trust'
+                            : 'Zero-Trust Sign-In & Revocation'}
+                        </h4>
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted">
+                        {locale === 'ru'
+                          ? 'Контроль новых входов и область глобального сброса сессий.'
+                          : 'Control new login approvals and what global revocation clears.'}
+                      </p>
+                    </div>
+                    <Button
+                      onClick={() => void loadSecuritySettings()}
+                      disabled={loadingSecurity}
+                      size="xs"
+                      className="shrink-0"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loadingSecurity ? 'animate-spin' : ''}`} />
+                      <span>{t('chat.refresh')}</span>
+                    </Button>
+                  </header>
+
+                  {securityFeedback && (
+                    <div
+                      data-testid="security-settings-feedback"
+                      role="status"
+                      aria-live="polite"
+                    >
+                      {securityFeedback.kind === 'success' ? (
+                        <div className="flex items-start gap-2 notice notice-success px-3 py-2 text-xs text-body">
+                          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-success" />
+                          <span>{securityFeedback.message}</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-start gap-2 notice notice-danger px-3 py-2 text-xs text-danger">
+                          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span>{securityFeedback.message}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-2">
+                    {(
+                      [
+                        {
+                          key: 'require_approval_on_new_login',
+                          title:
+                            locale === 'ru'
+                              ? 'Подтверждение нового входа (1A+2A)'
+                              : 'Require approval on new login',
+                          desc:
+                            locale === 'ru'
+                              ? 'Новый вход по паролю требует подтверждения с уже доверенного устройства.'
+                              : 'New password logins must be approved from an already signed-in device.',
+                        },
+                        {
+                          key: 'revoke_all_clears_api_keys',
+                          title:
+                            locale === 'ru'
+                              ? 'Глобальный сброс отзывает API-ключи'
+                              : 'Revoke-all clears API keys',
+                          desc:
+                            locale === 'ru'
+                              ? 'Отзывать все персональные API-ключи при экстренном выходе.'
+                              : 'Revoke all personal API keys on global session revocation.',
+                        },
+                        {
+                          key: 'revoke_all_clears_oauth_tokens',
+                          title:
+                            locale === 'ru'
+                              ? 'Глобальный сброс отзывает OAuth-токены'
+                              : 'Revoke-all clears OAuth tokens',
+                          desc:
+                            locale === 'ru'
+                              ? 'Сбрасывать выданные OAuth-токены сторонних клиентов.'
+                              : 'Invalidate issued OAuth access & refresh tokens.',
+                        },
+                        {
+                          key: 'revoke_all_clears_connectors',
+                          title:
+                            locale === 'ru'
+                              ? 'Глобальный сброс отключает коннекторы'
+                              : 'Revoke-all clears connectors',
+                          desc:
+                            locale === 'ru'
+                              ? 'Отключать привязанные внешние коннекторы (Telegram и др.).'
+                              : 'Disconnect linked external connectors on global revocation.',
+                        },
+                        {
+                          key: 'revoke_all_clears_device_keys',
+                          title:
+                            locale === 'ru'
+                              ? 'Глобальный сброс отзывает ключи устройств'
+                              : 'Revoke-all clears device keys',
+                          desc:
+                            locale === 'ru'
+                              ? 'Сбрасывать криптографические ключи (PoP/PQ) доверенных устройств.'
+                              : 'Revoke cryptographic device PoP/PQ keys across all devices.',
+                        },
+                      ] as Array<{ key: keyof SecuritySettings; title: string; desc: string }>
+                    ).map((item) => (
+                      <label
+                        key={item.key}
+                        className="flex items-center justify-between gap-4 p-3 surface border cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-body">{item.title}</div>
+                          <div className="text-xs text-muted mt-0.5">{item.desc}</div>
+                        </div>
+                        <Checkbox
+                          data-testid={`security-toggle-${item.key}`}
+                          checked={securitySettings[item.key]}
+                          disabled={savingSecurityKey === item.key}
+                          onChange={(e) =>
+                            void handleToggleSecuritySetting(item.key, e.target.checked)
+                          }
+                          className="h-4 w-4 shrink-0"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Global Zero-Trust Kill-Switch (POST /v1/auth/sessions/revoke-all) */}
+                <div
+                  data-testid="revoke-all-killswitch-card"
+                  className="notice notice-danger p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-body">
+                      {locale === 'ru'
+                        ? 'Экстренный выход со всех устройств'
+                        : 'Revoke all sessions everywhere'}
+                    </div>
+                    <p className="text-xs text-muted mt-0.5 leading-relaxed">
+                      {locale === 'ru'
+                        ? 'Немедленно завершает все сессии (включая этот iPhone) и очищает выбранные выше ключи и токены.'
+                        : 'Immediately terminates every active session (including this device) and clears selected keys & tokens.'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {confirmingRevokeAll ? (
+                      <>
+                        <Button
+                          size="xs"
+                          disabled={revokingAll}
+                          onClick={() => setConfirmingRevokeAll(false)}
+                        >
+                          {tx('settingsTab.cancel')}
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="xs"
+                          data-testid="confirm-revoke-all-btn"
+                          disabled={revokingAll}
+                          onClick={() => void handleRevokeAllSessions()}
+                        >
+                          {revokingAll && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                          <span>
+                            {locale === 'ru' ? 'Подтвердить сброс' : 'Confirm revoke all'}
+                          </span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        data-testid="revoke-all-sessions-btn"
+                        onClick={() => setConfirmingRevokeAll(true)}
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        <span>
+                          {locale === 'ru' ? 'Отозвать всё' : 'Revoke all'}
+                        </span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 

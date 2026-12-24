@@ -49,6 +49,29 @@ pub struct DevicePollResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct PasswordLoginResponse {
+    pub signed_in: bool,
+    pub approval_required: bool,
+    pub session: Option<PublicSessionInfo>,
+    pub approval_token: Option<String>,
+    pub user_code: Option<String>,
+    pub request_id: Option<String>,
+    pub expires_in: Option<u64>,
+    pub interval: Option<u64>,
+    pub active_sessions: Option<u64>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LoginApprovalPollResponse {
+    pub status: String,
+    pub pending: bool,
+    pub signed_in: bool,
+    pub session: Option<PublicSessionInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct AuthStatus {
     pub is_authenticated: bool,
     pub email: Option<String>,
@@ -197,14 +220,14 @@ pub async fn check_auth_status() -> Result<AuthStatus, String> {
 }
 
 /// Password login executed entirely inside Rust: tokens are sealed into `session.sealed`,
-/// never returned to WebView/JS.
+/// never returned to WebView/JS. Supports Zero-Trust 1A+2A (`202 Accepted` with `approval_required`).
 #[tauri::command(rename_all = "snake_case")]
 pub async fn auth_login_password(
     email: String,
     password: String,
     gateway_url: Option<String>,
     account: Option<String>,
-) -> Result<PublicSessionInfo, String> {
+) -> Result<PasswordLoginResponse, String> {
     let clean_email = email.trim().to_string();
     if clean_email.is_empty() || password.is_empty() {
         return Err("Email and password are required".to_string());
@@ -256,7 +279,222 @@ pub async fn auth_login_password(
 
     let json: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("Invalid login response: {}", e))?;
-    persist_auth_json_response(&json, &gw, Some(&clean_email), account.as_deref())
+
+    let is_approval_required = status == 202
+        || json
+            .get("approval_required")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || json
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("approval_required"))
+            .unwrap_or(false);
+
+    if is_approval_required {
+        let approval_token = json
+            .get("approval_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .ok_or_else(|| "Gateway approval response missing approval_token".to_string())?;
+        let user_code = json
+            .get("user_code")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let request_id = json
+            .get("request_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let expires_in = json.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(300);
+        let interval = json
+            .get("interval")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3)
+            .max(2);
+        let active_sessions = json.get("active_sessions").and_then(|v| v.as_u64());
+        let message = json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        return Ok(PasswordLoginResponse {
+            signed_in: false,
+            approval_required: true,
+            session: None,
+            approval_token: Some(approval_token),
+            user_code,
+            request_id,
+            expires_in: Some(expires_in),
+            interval: Some(interval),
+            active_sessions,
+            message,
+        });
+    }
+
+    let session = persist_auth_json_response(&json, &gw, Some(&clean_email), account.as_deref())?;
+    Ok(PasswordLoginResponse {
+        signed_in: true,
+        approval_required: false,
+        session: Some(session),
+        approval_token: None,
+        user_code: None,
+        request_id: None,
+        expires_in: None,
+        interval: None,
+        active_sessions: None,
+        message: None,
+    })
+}
+
+/// Polls Zero-Trust login approval (`POST /v1/auth/login/poll`); seals tokens directly in Rust on approval.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn auth_poll_login_approval(
+    approval_token: String,
+    gateway_url: Option<String>,
+    account: Option<String>,
+) -> Result<LoginApprovalPollResponse, String> {
+    let clean_token = approval_token.trim().to_string();
+    if clean_token.is_empty() {
+        return Err("Missing approval_token".to_string());
+    }
+
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let url = format!("{}/v1/auth/login/poll", gw);
+    validate_gateway_url(&url)?;
+    let client = http_client()?;
+
+    let payload = serde_json::json!({
+        "approval_token": clean_token,
+    });
+    let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let req = apply_canonical_headers(
+        client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .body(body_bytes.clone()),
+        account.as_deref(),
+    );
+    let req = attach_pop_header(req, "POST", "/v1/auth/login/poll", &body_bytes);
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Login approval poll failed: {}", e))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+
+    if status == 403 {
+        return Ok(LoginApprovalPollResponse {
+            status: "denied".to_string(),
+            pending: false,
+            signed_in: false,
+            session: None,
+            error: Some("access_denied".to_string()),
+        });
+    }
+    if status == 404 || status == 410 {
+        return Ok(LoginApprovalPollResponse {
+            status: "expired".to_string(),
+            pending: false,
+            signed_in: false,
+            session: None,
+            error: Some("expired_token".to_string()),
+        });
+    }
+
+    if (200..300).contains(&status) {
+        let has_token = json
+            .get("access_token")
+            .or_else(|| json.get("token"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some();
+        if has_token {
+            let session = persist_auth_json_response(&json, &gw, None, account.as_deref())?;
+            return Ok(LoginApprovalPollResponse {
+                status: "approved".to_string(),
+                pending: false,
+                signed_in: true,
+                session: Some(session),
+                error: None,
+            });
+        }
+
+        let poll_status = json
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("pending")
+            .to_ascii_lowercase();
+        if poll_status == "denied" || poll_status == "access_denied" {
+            return Ok(LoginApprovalPollResponse {
+                status: "denied".to_string(),
+                pending: false,
+                signed_in: false,
+                session: None,
+                error: Some("access_denied".to_string()),
+            });
+        }
+        if poll_status == "expired" || poll_status == "expired_token" {
+            return Ok(LoginApprovalPollResponse {
+                status: "expired".to_string(),
+                pending: false,
+                signed_in: false,
+                session: None,
+                error: Some("expired_token".to_string()),
+            });
+        }
+        return Ok(LoginApprovalPollResponse {
+            status: "pending".to_string(),
+            pending: true,
+            signed_in: false,
+            session: None,
+            error: None,
+        });
+    }
+
+    let err_code = json
+        .get("error")
+        .or_else(|| json.get("detail"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if err_code == "authorization_pending" || err_code == "slow_down" {
+        return Ok(LoginApprovalPollResponse {
+            status: "pending".to_string(),
+            pending: true,
+            signed_in: false,
+            session: None,
+            error: if err_code == "slow_down" {
+                Some("slow_down".to_string())
+            } else {
+                None
+            },
+        });
+    }
+
+    Ok(LoginApprovalPollResponse {
+        status: "error".to_string(),
+        pending: false,
+        signed_in: false,
+        session: None,
+        error: Some(if !err_code.is_empty() {
+            err_code.to_string()
+        } else {
+            extract_error_message(&text, status)
+        }),
+    })
 }
 
 /// Starts RFC 8628 device authorization flow with PKCE S256 kept inside Rust.

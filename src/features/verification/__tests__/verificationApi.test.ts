@@ -536,4 +536,41 @@ describe('VerificationApiClient', () => {
     expect(live[0].device).not.toContain('kind:');
     expect(live[1].device).toBeUndefined();
   });
+
+  it('approves sign-in requests via POST /v1/auth/cli/device/requests/{id}/approve and revokes all via POST /v1/auth/sessions/revoke-all', async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method,
+        body: init?.body ? String(init.body) : undefined,
+      });
+      if (String(input).endsWith('/v1/auth/cli/device/requests/req_42/approve')) {
+        return new Response(JSON.stringify({ ok: true, status: 'approved' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (String(input).endsWith('/v1/auth/sessions/revoke-all')) {
+        return new Response(
+          JSON.stringify({ ok: true, sessions_revoked: 3, device_keys_revoked: 2 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const client = new VerificationApiClient('https://auth.imperal.io', 'jwt-token-123');
+    await client.approveSignInRequest('req_42', ' ab12 cd34 ');
+    const rev = await client.revokeAllSessions();
+
+    expect(calls[0]).toEqual({
+      url: 'https://auth.imperal.io/v1/auth/cli/device/requests/req_42/approve',
+      method: 'POST',
+      body: JSON.stringify({ user_code: 'AB12-CD34' }),
+    });
+    expect(calls[1].url).toBe('https://auth.imperal.io/v1/auth/sessions/revoke-all');
+    expect(calls[1].method).toBe('POST');
+    expect(rev).toMatchObject({ ok: true, sessions_revoked: 3, device_keys_revoked: 2 });
+  });
 });

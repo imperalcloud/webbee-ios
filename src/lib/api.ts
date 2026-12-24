@@ -135,6 +135,53 @@ export interface AuthTokenResponse {
   access_expires_at?: number;
 }
 
+export interface LoginApprovalChallenge {
+  approval_required: true;
+  approval_token: string;
+  user_code?: string;
+  request_id?: string;
+  expires_in: number;
+  interval: number;
+  active_sessions?: number;
+  message?: string;
+}
+
+export type LoginPasswordResult =
+  | (AuthTokenResponse & { approval_required?: false })
+  | LoginApprovalChallenge;
+
+export interface LoginApprovalPollResult {
+  status: 'pending' | 'approved' | 'denied' | 'expired' | 'error';
+  pending: boolean;
+  tokens?: AuthTokenResponse;
+  error?: string;
+}
+
+export interface SecuritySettings {
+  require_approval_on_new_login: boolean;
+  revoke_all_clears_api_keys: boolean;
+  revoke_all_clears_oauth_tokens: boolean;
+  revoke_all_clears_connectors: boolean;
+  revoke_all_clears_device_keys: boolean;
+}
+
+export const DEFAULT_SECURITY_SETTINGS: SecuritySettings = {
+  require_approval_on_new_login: true,
+  revoke_all_clears_api_keys: true,
+  revoke_all_clears_oauth_tokens: true,
+  revoke_all_clears_connectors: true,
+  revoke_all_clears_device_keys: true,
+};
+
+export interface RevokeAllSessionsResponse {
+  ok: boolean;
+  sessions_revoked?: number;
+  api_keys_revoked?: number;
+  oauth_tokens_revoked?: number;
+  connectors_disconnected?: number;
+  device_keys_revoked?: number;
+}
+
 export interface AuthSessionItem {
   session_id: string;
   device_name?: string;
@@ -257,20 +304,42 @@ class ApiClient {
     return { verifier, challenge: base64url };
   }
 
-  async loginWithPassword(email: string, password: string): Promise<AuthTokenResponse> {
+  async loginWithPassword(email: string, password: string): Promise<LoginPasswordResult> {
     if (isTauriEnvironment()) {
       // Zero-trust: login executes in Rust (`auth.rs`), sealing tokens directly in OS Keychain.
-      await invokeCommand('auth_login_password', {
+      const res = await invokeCommand<{
+        signed_in?: boolean;
+        approval_required?: boolean;
+        approval_token?: string | null;
+        user_code?: string | null;
+        request_id?: string | null;
+        expires_in?: number | null;
+        interval?: number | null;
+        active_sessions?: number | null;
+        message?: string | null;
+      }>('auth_login_password', {
         email,
         password,
         gateway_url: this.baseUrl,
       });
+      if (res?.approval_required && res.approval_token) {
+        return {
+          approval_required: true,
+          approval_token: res.approval_token,
+          user_code: res.user_code || undefined,
+          request_id: res.request_id || undefined,
+          expires_in: typeof res.expires_in === 'number' && res.expires_in > 0 ? res.expires_in : 300,
+          interval: typeof res.interval === 'number' && res.interval >= 2 ? res.interval : 3,
+          active_sessions: typeof res.active_sessions === 'number' ? res.active_sessions : undefined,
+          message: res.message || undefined,
+        };
+      }
       this.setToken(null);
       return { access_token: '', refresh_token: '' };
     }
     const identity: DeviceIdentityPayload = getDeviceIdentitySync();
     const kind = clientKindOf(identity);
-    return this.request<AuthTokenResponse>('/v1/auth/login', {
+    const data = await this.request<Record<string, unknown>>('/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({
         email,
@@ -285,11 +354,118 @@ class ApiClient {
         ...(identity.device_id ? { device_id: identity.device_id } : {}),
       }),
     });
+    const isApproval =
+      data?.approval_required === true ||
+      String(data?.status || '').toLowerCase() === 'approval_required';
+    if (isApproval && typeof data?.approval_token === 'string' && data.approval_token.trim()) {
+      return {
+        approval_required: true,
+        approval_token: data.approval_token.trim(),
+        user_code: typeof data.user_code === 'string' && data.user_code.trim() ? data.user_code.trim() : undefined,
+        request_id: typeof data.request_id === 'string' && data.request_id.trim() ? data.request_id.trim() : undefined,
+        expires_in: typeof data.expires_in === 'number' && data.expires_in > 0 ? data.expires_in : 300,
+        interval: typeof data.interval === 'number' && data.interval >= 2 ? data.interval : 3,
+        active_sessions: typeof data.active_sessions === 'number' ? data.active_sessions : undefined,
+        message: typeof data.message === 'string' && data.message.trim() ? data.message.trim() : undefined,
+      };
+    }
+    return data as unknown as AuthTokenResponse;
   }
 
   // Alias for compatibility
-  async loginPassword(email: string, password: string): Promise<AuthTokenResponse> {
+  async loginPassword(email: string, password: string): Promise<LoginPasswordResult> {
     return this.loginWithPassword(email, password);
+  }
+
+  /** Polls Zero-Trust login approval (`POST /v1/auth/login/poll`). */
+  async pollLoginApproval(approvalToken: string): Promise<LoginApprovalPollResult> {
+    const cleanToken = approvalToken.trim();
+    if (!cleanToken) {
+      return { status: 'error', pending: false, error: 'Missing approval_token' };
+    }
+    if (isTauriEnvironment()) {
+      const res = await invokeCommand<{
+        status?: string;
+        pending?: boolean;
+        signed_in?: boolean;
+        error?: string | null;
+      }>('auth_poll_login_approval', {
+        approval_token: cleanToken,
+        gateway_url: this.baseUrl,
+      });
+      if (res?.signed_in) {
+        this.setToken(null);
+        return {
+          status: 'approved',
+          pending: false,
+          tokens: { access_token: '', refresh_token: '' },
+        };
+      }
+      if (res?.pending) {
+        return { status: 'pending', pending: true, error: res.error || undefined };
+      }
+      const st = (res?.status || '').toLowerCase();
+      if (st === 'denied' || res?.error === 'access_denied') {
+        return { status: 'denied', pending: false, error: 'access_denied' };
+      }
+      if (st === 'expired' || res?.error === 'expired_token') {
+        return { status: 'expired', pending: false, error: 'expired_token' };
+      }
+      return { status: 'error', pending: false, error: res?.error || 'Approval poll failed' };
+    }
+
+    const url = `${this.baseUrl}/v1/auth/login/poll`;
+    const identity: DeviceIdentityPayload = getDeviceIdentitySync();
+    const response = await gatewayFetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Imperal-Surface': getClientSurface(),
+        ...buildDeviceIdentityHeaders(identity),
+      },
+      body: JSON.stringify({ approval_token: cleanToken }),
+    });
+
+    if (response.status === 403) {
+      return { status: 'denied', pending: false, error: 'access_denied' };
+    }
+    if (response.status === 404 || response.status === 410) {
+      return { status: 'expired', pending: false, error: 'expired_token' };
+    }
+
+    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    if (response.ok) {
+      const accessToken =
+        (typeof data.access_token === 'string' && data.access_token.trim()) ||
+        (typeof data.token === 'string' && data.token.trim()) ||
+        '';
+      if (accessToken) {
+        return {
+          status: 'approved',
+          pending: false,
+          tokens: {
+            ...(data as unknown as AuthTokenResponse),
+            access_token: accessToken,
+            refresh_token: typeof data.refresh_token === 'string' ? data.refresh_token : '',
+          },
+        };
+      }
+      const st = String(data.status || 'pending').toLowerCase();
+      if (st === 'denied' || st === 'access_denied') {
+        return { status: 'denied', pending: false, error: 'access_denied' };
+      }
+      if (st === 'expired' || st === 'expired_token') {
+        return { status: 'expired', pending: false, error: 'expired_token' };
+      }
+      return { status: 'pending', pending: true };
+    }
+
+    const errCode = String(data.error || data.detail || '').trim();
+    if (errCode === 'authorization_pending' || errCode === 'slow_down') {
+      return { status: 'pending', pending: true, error: errCode };
+    }
+    return { status: 'error', pending: false, error: errCode || `HTTP ${response.status}` };
   }
 
   async startDeviceFlow(account?: string): Promise<DeviceAuthResponse> {
@@ -1435,6 +1611,68 @@ class ApiClient {
     });
   }
 
+  /** Reads canonical Zero-Trust security settings (`GET /v1/settings` -> `security.*`). */
+  async getSecuritySettings(): Promise<SecuritySettings> {
+    const raw = await this.request<Record<string, unknown>>('/v1/settings', { method: 'GET' });
+    const root = raw && typeof raw === 'object' ? raw : {};
+    const nested =
+      root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
+        ? (root.settings as Record<string, unknown>)
+        : root;
+    const sec =
+      nested.security && typeof nested.security === 'object' && !Array.isArray(nested.security)
+        ? (nested.security as Record<string, unknown>)
+        : {};
+    const boolOrTrue = (v: unknown) => (typeof v === 'boolean' ? v : true);
+    return {
+      require_approval_on_new_login: boolOrTrue(sec.require_approval_on_new_login),
+      revoke_all_clears_api_keys: boolOrTrue(sec.revoke_all_clears_api_keys),
+      revoke_all_clears_oauth_tokens: boolOrTrue(sec.revoke_all_clears_oauth_tokens),
+      revoke_all_clears_connectors: boolOrTrue(sec.revoke_all_clears_connectors),
+      revoke_all_clears_device_keys: boolOrTrue(sec.revoke_all_clears_device_keys),
+    };
+  }
+
+  /** Updates canonical Zero-Trust security settings (`PATCH /v1/settings` with `{ security: patch }`). */
+  async updateSecuritySettings(patch: Partial<SecuritySettings>): Promise<SecuritySettings> {
+    const raw = await this.request<Record<string, unknown>>('/v1/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ security: patch }),
+    });
+    const root = raw && typeof raw === 'object' ? raw : {};
+    const nested =
+      root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
+        ? (root.settings as Record<string, unknown>)
+        : root;
+    const sec =
+      nested.security && typeof nested.security === 'object' && !Array.isArray(nested.security)
+        ? (nested.security as Record<string, unknown>)
+        : {};
+    const boolOr = (v: unknown, fallback: boolean) => (typeof v === 'boolean' ? v : fallback);
+    return {
+      require_approval_on_new_login: boolOr(
+        sec.require_approval_on_new_login,
+        patch.require_approval_on_new_login ?? true
+      ),
+      revoke_all_clears_api_keys: boolOr(
+        sec.revoke_all_clears_api_keys,
+        patch.revoke_all_clears_api_keys ?? true
+      ),
+      revoke_all_clears_oauth_tokens: boolOr(
+        sec.revoke_all_clears_oauth_tokens,
+        patch.revoke_all_clears_oauth_tokens ?? true
+      ),
+      revoke_all_clears_connectors: boolOr(
+        sec.revoke_all_clears_connectors,
+        patch.revoke_all_clears_connectors ?? true
+      ),
+      revoke_all_clears_device_keys: boolOr(
+        sec.revoke_all_clears_device_keys,
+        patch.revoke_all_clears_device_keys ?? true
+      ),
+    };
+  }
+
   /**
    * Canonical one-bell notification feed (`GET /v1/me/notifications`), shared with Panel & Desktop.
    */
@@ -2211,6 +2449,22 @@ class ApiClient {
     return {
       ok: res?.ok !== false,
       revoked_count: typeof res?.revoked_count === 'number' ? res.revoked_count : res?.revoked,
+    };
+  }
+
+  /** Global Zero-Trust kill-switch (`POST /v1/auth/sessions/revoke-all`). */
+  async revokeAllAuthSessions(): Promise<RevokeAllSessionsResponse> {
+    const res = await this.request<Record<string, unknown>>('/v1/auth/sessions/revoke-all', {
+      method: 'POST',
+    });
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+    return {
+      ok: res?.ok !== false,
+      sessions_revoked: num(res?.sessions_revoked) ?? num(res?.revoked_count) ?? num(res?.revoked),
+      api_keys_revoked: num(res?.api_keys_revoked),
+      oauth_tokens_revoked: num(res?.oauth_tokens_revoked),
+      connectors_disconnected: num(res?.connectors_disconnected),
+      device_keys_revoked: num(res?.device_keys_revoked),
     };
   }
 

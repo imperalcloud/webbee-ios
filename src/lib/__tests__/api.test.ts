@@ -713,4 +713,145 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
       voice: 'nova',
     });
   });
+
+  it('handles Zero-Trust 1A+2A 202 login approval and polls POST /v1/auth/login/poll', async () => {
+    const seen: Array<{ url: string; method?: string; body: Record<string, unknown> }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
+      seen.push({
+        url: String(url),
+        method: opts?.method,
+        body: JSON.parse(String(opts?.body || '{}')) as Record<string, unknown>,
+      });
+      if (String(url).endsWith('/v1/auth/login')) {
+        return new Response(
+          JSON.stringify({
+            approval_required: true,
+            approval_token: 'appr_tok_0123456789abcdef',
+            user_code: 'ABCD-1234',
+            request_id: 'req_zt_1',
+            expires_in: 300,
+            interval: 3,
+          }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (String(url).endsWith('/v1/auth/login/poll') && seen.length === 2) {
+        return new Response(JSON.stringify({ status: 'pending' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (String(url).endsWith('/v1/auth/login/poll') && seen.length === 3) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'jwt_approved_access',
+            refresh_token: 'jwt_approved_refresh',
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const loginRes = await api.loginWithPassword('admin@imperal.io', 'secret');
+    expect('approval_required' in loginRes && loginRes.approval_required).toBe(true);
+    if ('approval_required' in loginRes && loginRes.approval_required) {
+      expect(loginRes.approval_token).toBe('appr_tok_0123456789abcdef');
+      expect(loginRes.user_code).toBe('ABCD-1234');
+      expect(loginRes.interval).toBe(3);
+      expect(loginRes.expires_in).toBe(300);
+
+      const pendingPoll = await api.pollLoginApproval(loginRes.approval_token);
+      expect(pendingPoll).toMatchObject({ status: 'pending', pending: true });
+
+      const approvedPoll = await api.pollLoginApproval(loginRes.approval_token);
+      expect(approvedPoll.status).toBe('approved');
+      expect(approvedPoll.pending).toBe(false);
+      expect(approvedPoll.tokens?.access_token).toBe('jwt_approved_access');
+    }
+
+    expect(seen[1].url).toBe(`${DEFAULT_GATEWAY_URL}/v1/auth/login/poll`);
+    expect(seen[1].body).toEqual({ approval_token: 'appr_tok_0123456789abcdef' });
+  });
+
+  it('reads and updates the 5 canonical security.* keys via GET/PATCH /v1/settings and triggers POST /v1/auth/sessions/revoke-all', async () => {
+    const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, opts) => {
+      calls.push({
+        url: String(url),
+        method: opts?.method,
+        body: opts?.body ? JSON.parse(String(opts.body)) : undefined,
+      });
+      if (String(url).endsWith('/v1/settings') && opts?.method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            security: {
+              require_approval_on_new_login: true,
+              revoke_all_clears_api_keys: false,
+              revoke_all_clears_oauth_tokens: true,
+              revoke_all_clears_connectors: true,
+              revoke_all_clears_device_keys: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (String(url).endsWith('/v1/settings') && opts?.method === 'PATCH') {
+        return new Response(
+          JSON.stringify({
+            security: {
+              require_approval_on_new_login: false,
+              revoke_all_clears_api_keys: false,
+              revoke_all_clears_oauth_tokens: true,
+              revoke_all_clears_connectors: true,
+              revoke_all_clears_device_keys: false,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (String(url).endsWith('/v1/auth/sessions/revoke-all')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            sessions_revoked: 4,
+            api_keys_revoked: 2,
+            oauth_tokens_revoked: 1,
+            connectors_disconnected: 1,
+            device_keys_revoked: 3,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    api.setToken('zt_test_token');
+    const sec = await api.getSecuritySettings();
+    expect(sec).toEqual({
+      require_approval_on_new_login: true,
+      revoke_all_clears_api_keys: false,
+      revoke_all_clears_oauth_tokens: true,
+      revoke_all_clears_connectors: true,
+      revoke_all_clears_device_keys: false,
+    });
+
+    const patched = await api.updateSecuritySettings({ require_approval_on_new_login: false });
+    expect(patched.require_approval_on_new_login).toBe(false);
+    expect(calls[1]).toEqual({
+      url: `${DEFAULT_GATEWAY_URL}/v1/settings`,
+      method: 'PATCH',
+      body: { security: { require_approval_on_new_login: false } },
+    });
+
+    const rev = await api.revokeAllAuthSessions();
+    expect(rev).toMatchObject({
+      ok: true,
+      sessions_revoked: 4,
+      api_keys_revoked: 2,
+      device_keys_revoked: 3,
+    });
+    expect(calls[2].url).toBe(`${DEFAULT_GATEWAY_URL}/v1/auth/sessions/revoke-all`);
+  });
 });

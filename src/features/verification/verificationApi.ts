@@ -713,6 +713,15 @@ export interface VerificationClientOptions {
   fetchImpl?: FetchLike;
 }
 
+export interface RevokeAllSessionsResult {
+  ok: boolean;
+  sessions_revoked?: number;
+  api_keys_revoked?: number;
+  oauth_tokens_revoked?: number;
+  connectors_disconnected?: number;
+  device_keys_revoked?: number;
+}
+
 export class VerificationApiClient {
   private readonly baseUrl: string;
   private readonly accessToken: string;
@@ -1020,6 +1029,44 @@ export class VerificationApiClient {
     return list.map(normalizeSignInRequest).filter((r): r is SignInRequest => r !== null);
   }
 
+  /** POST /v1/auth/cli/device/requests/{id}/approve: canonical approval for an incoming sign-in request (gateway aab2116). */
+  async approveSignInRequest(requestId: string, rawUserCode?: string): Promise<DeviceApproveResponse> {
+    const id = requestId.trim();
+    if (!id) {
+      throw new VerificationApiError(422, 'Missing request id', 'invalid_request_id');
+    }
+    const cleanCode = rawUserCode?.trim() ? normalizeDeviceUserCode(rawUserCode) : '';
+    if (cleanCode && !isValidDeviceUserCode(cleanCode)) {
+      throw new VerificationApiError(422, 'Invalid device code format', 'invalid_user_code');
+    }
+    try {
+      const raw = await this.request<unknown>(
+        `/v1/auth/cli/device/requests/${encodeURIComponent(id)}/approve`,
+        {
+          method: 'POST',
+          body: JSON.stringify(cleanCode ? { user_code: cleanCode } : {}),
+        }
+      );
+      const obj = asRecord(raw);
+      return {
+        ok: obj.ok !== false,
+        status: asString(obj.status) ?? 'approved',
+        user_code: asString(obj.user_code) ?? cleanCode,
+        message: asString(obj.message),
+        client_name: asString(obj.client_name) ?? asString(obj.device_name),
+      };
+    } catch (err) {
+      if (
+        cleanCode &&
+        err instanceof VerificationApiError &&
+        (err.status === 404 || err.status === 405)
+      ) {
+        return this.approveDeviceCode(cleanCode, id);
+      }
+      throw err;
+    }
+  }
+
   /** POST /v1/auth/cli/device/requests/{id}/deny: refuse a sign-in without its code. */
   async denySignInRequest(requestId: string): Promise<void> {
     await this.request<unknown>(`/v1/auth/cli/device/requests/${encodeURIComponent(requestId.trim())}/deny`, {
@@ -1107,6 +1154,22 @@ export class VerificationApiClient {
     return {
       ok: obj.ok !== false,
       revoked_count: asNumber(obj.revoked_count) ?? asNumber(obj.revoked),
+    };
+  }
+
+  /** POST /v1/auth/sessions/revoke-all — global Zero-Trust kill-switch (revokes ALL sessions including current). */
+  async revokeAllSessions(): Promise<RevokeAllSessionsResult> {
+    const raw = await this.request<unknown>('/v1/auth/sessions/revoke-all', {
+      method: 'POST',
+    });
+    const obj = asRecord(raw);
+    return {
+      ok: obj.ok !== false,
+      sessions_revoked: asNumber(obj.sessions_revoked) ?? asNumber(obj.revoked_count) ?? asNumber(obj.revoked),
+      api_keys_revoked: asNumber(obj.api_keys_revoked),
+      oauth_tokens_revoked: asNumber(obj.oauth_tokens_revoked),
+      connectors_disconnected: asNumber(obj.connectors_disconnected),
+      device_keys_revoked: asNumber(obj.device_keys_revoked),
     };
   }
 

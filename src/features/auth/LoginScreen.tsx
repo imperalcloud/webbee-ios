@@ -1,15 +1,16 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { AlertCircle, Eye, EyeOff, RefreshCw } from 'lucide-react';
+import { AlertCircle, Copy, Eye, EyeOff, RefreshCw, ShieldCheck } from 'lucide-react';
 import { HiveAtmosphere } from '@imperal/ui-kit';
 import { ImperalLogo } from '@imperal/ui-kit/shell';
 import { Button, IconButton, Input } from '@imperal/ui-kit/controls';
-import { api, DeviceAuthResponse } from '../../lib/api';
+import { api, DeviceAuthResponse, LoginApprovalChallenge } from '../../lib/api';
 import { isAuthRejectionError } from '../../lib/authBootstrap';
 import { DEFAULT_PANEL_URL } from '../../lib/imperalConfig';
 import { openExternalUrl } from '../../lib/bridge';
 import { DevicePairingCard } from '../../components/DevicePairingCard';
 import { PortalDots } from '../../components/PortalLoader';
 import { tx } from '../../lib/i18n';
+import { useI18n } from '../../lib/ui-helpers';
 import { lastAccount, rememberLastAccount } from '../../lib/lastAccount';
 import { UserAccount } from '../../types';
 
@@ -45,15 +46,25 @@ export function signInErrorText(err: unknown): string {
   return tx('loginScreen.could_not_sign_in_try');
 }
 
-type Step = 'email' | 'device' | 'password';
+type Step = 'email' | 'device' | 'password' | 'approval';
+
+function formatCountdown(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(totalSec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
 
 /**
  * Canonical Lit Hive Login Screen (1:1 parity with Webbee Desktop v0.2.30):
  *  1. Email step (pre-filled when remembered) -> Continue;
  *  2. Device confirmation step (code sent to the person's open devices / verification URL);
- *  3. Quiet fallback link to sign in with password when no other device is at hand.
+ *  3. Quiet fallback link to sign in with password when no other device is at hand;
+ *  4. Zero-Trust 1A+2A approval step when password login returns 202 approval_required.
  */
 export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) => {
+  const { locale } = useI18n();
+  const isRu = locale === 'ru';
   const [email, setEmail] = useState(() => lastAccount());
   const [step, setStep] = useState<Step>(() => (lastAccount() ? 'device' : 'email'));
   const [loading, setLoading] = useState(false);
@@ -61,6 +72,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [deviceFlow, setDeviceFlow] = useState<DeviceAuthResponse | null>(null);
+  const [approvalChallenge, setApprovalChallenge] = useState<LoginApprovalChallenge | null>(null);
+  const [approvalRemainingSec, setApprovalRemainingSec] = useState<number>(0);
+  const [copiedApprovalCode, setCopiedApprovalCode] = useState(false);
 
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelledRef = useRef(false);
@@ -76,6 +90,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
     cancelledRef.current = true;
     clearPollTimer();
     setDeviceFlow(null);
+    setApprovalChallenge(null);
+    setApprovalRemainingSec(0);
+    setCopiedApprovalCode(false);
     setLoading(false);
   };
 
@@ -85,6 +102,27 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
       clearPollTimer();
     };
   }, []);
+
+  useEffect(() => {
+    if (step !== 'approval' || !approvalChallenge) return;
+    if (approvalRemainingSec <= 0) {
+      cancelledRef.current = true;
+      clearPollTimer();
+      setApprovalChallenge(null);
+      setStep('password');
+      setLoading(false);
+      setError(
+        isRu
+          ? 'Время подтверждения входа истекло. Попробуй войти снова.'
+          : 'Sign-in approval expired. Please try signing in again.'
+      );
+      return;
+    }
+    const id = setTimeout(() => {
+      setApprovalRemainingSec((sec) => Math.max(0, sec - 1));
+    }, 1000);
+    return () => clearTimeout(id);
+  }, [step, approvalChallenge, approvalRemainingSec, isRu]);
 
   useEffect(() => {
     if (email) return;
@@ -215,6 +253,109 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
     void startDeviceFlow(cleaned);
   };
 
+  const completeLoginWithTokens = async (
+    tokens: { access_token: string; refresh_token: string; expires_in?: number },
+    fallbackEmail?: string
+  ) => {
+    if (tokens.access_token) {
+      api.setToken(tokens.access_token);
+      await api.saveCredentialsLocally(
+        tokens.access_token,
+        tokens.refresh_token,
+        tokens.expires_in,
+        fallbackEmail
+      );
+    }
+    const me = await api.getMe();
+    const userId =
+      me.user_id ||
+      (me as unknown as { imperal_id?: string }).imperal_id ||
+      me.id ||
+      '';
+    if (!me || !me.email || !userId) throw new Error('profile not confirmed');
+    rememberLastAccount(me.email);
+    if (tokens.access_token) {
+      await api.saveCredentialsLocally(
+        tokens.access_token,
+        tokens.refresh_token,
+        tokens.expires_in,
+        me.email,
+        userId
+      );
+    }
+    onSuccess(me);
+  };
+
+  const startApprovalPolling = (challenge: LoginApprovalChallenge, cleanedEmail: string) => {
+    clearPollTimer();
+    cancelledRef.current = false;
+    setApprovalChallenge(challenge);
+    setApprovalRemainingSec(Math.max(10, Math.floor(challenge.expires_in || 300)));
+    setCopiedApprovalCode(false);
+    setStep('approval');
+    setLoading(true);
+    setError(null);
+
+    const intervalSec = Math.max(2, Math.floor(challenge.interval || 3));
+    const poll = async () => {
+      if (cancelledRef.current) return;
+      try {
+        const res = await api.pollLoginApproval(challenge.approval_token);
+        if (cancelledRef.current) return;
+
+        if (res.status === 'approved' && res.tokens) {
+          try {
+            await completeLoginWithTokens(res.tokens, cleanedEmail);
+          } catch (err) {
+            if (isAuthRejectionError(err)) {
+              await api.clearStoredCredentials().catch(() => {});
+            }
+            setApprovalChallenge(null);
+            setStep('password');
+            setError(signInErrorText(err));
+            setLoading(false);
+          }
+          return;
+        }
+
+        if (res.pending) {
+          const nextDelay =
+            res.error === 'slow_down' ? (intervalSec + 3) * 1000 : intervalSec * 1000;
+          pollTimerRef.current = setTimeout(poll, nextDelay);
+          return;
+        }
+
+        setApprovalChallenge(null);
+        setStep('password');
+        setLoading(false);
+        if (res.status === 'denied') {
+          setError(
+            isRu
+              ? 'Вход был отклонён на доверенном устройстве.'
+              : 'Sign-in was declined on your trusted device.'
+          );
+        } else if (res.status === 'expired') {
+          setError(
+            isRu
+              ? 'Время подтверждения входа истекло. Попробуй войти снова.'
+              : 'Sign-in approval expired. Please try signing in again.'
+          );
+        } else {
+          setError(signInErrorText(new Error(res.error || 'Approval failed')));
+        }
+      } catch (err: unknown) {
+        if (!cancelledRef.current) {
+          setApprovalChallenge(null);
+          setStep('password');
+          setError(signInErrorText(err));
+          setLoading(false);
+        }
+      }
+    };
+
+    pollTimerRef.current = setTimeout(poll, intervalSec * 1000);
+  };
+
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     clearPollTimer();
@@ -223,42 +364,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
     setError(null);
 
     const cleanedEmail = email.trim();
+    let enteredApproval = false;
     try {
-      const tokens = await api.loginPassword(cleanedEmail, password);
-      if (tokens.access_token) {
-        api.setToken(tokens.access_token);
-        await api.saveCredentialsLocally(
-          tokens.access_token,
-          tokens.refresh_token,
-          tokens.expires_in,
-          cleanedEmail
-        );
+      const result = await api.loginPassword(cleanedEmail, password);
+      if ('approval_required' in result && result.approval_required) {
+        enteredApproval = true;
+        startApprovalPolling(result, cleanedEmail);
+        return;
       }
-      const me = await api.getMe();
-      const userId =
-        me.user_id ||
-        (me as unknown as { imperal_id?: string }).imperal_id ||
-        me.id ||
-        '';
-      if (!me || !me.email || !userId) throw new Error('profile not confirmed');
-      rememberLastAccount(me.email);
-      if (tokens.access_token) {
-        await api.saveCredentialsLocally(
-          tokens.access_token,
-          tokens.refresh_token,
-          tokens.expires_in,
-          me.email,
-          userId
-        );
-      }
-      onSuccess(me);
+      await completeLoginWithTokens(result, cleanedEmail);
     } catch (err: unknown) {
       if (isAuthRejectionError(err)) {
         await api.clearStoredCredentials().catch(() => {});
       }
       setError(signInErrorText(err));
     } finally {
-      setLoading(false);
+      if (!enteredApproval) {
+        setLoading(false);
+      }
     }
   };
 
@@ -290,7 +413,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
               {tx('loginScreen.welcome')}
             </h1>
             <p className="mt-1 text-xs text-muted">
-              {step === 'device' && email.trim()
+              {(step === 'device' || step === 'approval') && email.trim()
                 ? tx('loginScreen.signing_in_as', { email: email.trim() })
                 : tx('loginScreen.to_imperal_cloud_your_ai')}
             </p>
@@ -448,8 +571,79 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
             </form>
           )}
 
+          {step === 'approval' && approvalChallenge && (
+            <div
+              data-testid="login-approval-step"
+              className="flex flex-col items-center gap-3.5 text-center"
+            >
+              <div className="flex items-center justify-center gap-2 text-xs font-semibold text-body">
+                <ShieldCheck className="h-4 w-4 text-primary" />
+                <span>
+                  {isRu
+                    ? 'Подтверди вход на доверенном устройстве'
+                    : 'Approve sign-in on a trusted device'}
+                </span>
+              </div>
+
+              <p className="text-xs leading-relaxed text-muted">
+                {approvalChallenge.message ||
+                  (isRu
+                    ? 'Открой Webbee на другом устройстве или в веб-панели Imperal и подтверди этот вход.'
+                    : 'Open Webbee on an already signed-in device or the Imperal Web Panel and approve this login.')}
+              </p>
+
+              {approvalChallenge.user_code && (
+                <div className="flex flex-col items-center gap-1.5">
+                  <span className="text-2xs uppercase tracking-wider text-muted">
+                    {tx('devicePairingCard.confirmation_code')}
+                  </span>
+                  <Button
+                    size="lg"
+                    data-testid="login-approval-code-btn"
+                    onClick={() => {
+                      void navigator.clipboard
+                        ?.writeText(approvalChallenge.user_code || '')
+                        .then(() => {
+                          setCopiedApprovalCode(true);
+                          window.setTimeout(() => setCopiedApprovalCode(false), 1500);
+                        });
+                    }}
+                    title={tx('devicePairingCard.copy_the_code')}
+                    className="font-mono text-xl font-bold tracking-widest"
+                    trailing={<Copy className="h-3.5 w-3.5 text-muted" />}
+                  >
+                    {approvalChallenge.user_code}
+                  </Button>
+                  {copiedApprovalCode && (
+                    <span className="text-2xs text-success">
+                      {tx('devicePairingCard.copied')}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-center gap-2 text-xs text-muted">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-primary" />
+                <span>{tx('devicePairingCard.waiting_for_approval')}</span>
+                <span className="font-mono tabular-nums text-body">
+                  {formatCountdown(approvalRemainingSec)}
+                </span>
+              </div>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="login-approval-cancel-btn"
+                onClick={() => goTo('password')}
+                className="text-muted"
+              >
+                {isRu ? 'Отменить и вернуться к паролю' : 'Cancel and return to password'}
+              </Button>
+            </div>
+          )}
+
           <div className="mt-5 flex justify-center border-t divide-hairline pt-4">
-            {step === 'password' ? (
+            {step === 'password' || step === 'approval' ? (
               <Button
                 variant="ghost"
                 size="xs"
