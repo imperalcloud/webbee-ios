@@ -289,7 +289,7 @@ describe('Static Cross-Language Gateway Contract Guard (TS + Rust + Watch Swift)
     expect(methodMismatches, 'HTTP method drift against live auth.imperal.io').toEqual([]);
   });
 
-  it('guards fixed payload regressions in Rust voice_set_reply_pref and TS Telegram/Extensions/Settings', () => {
+  it('guards fixed payload regressions in Rust voice_set_reply_pref and TS Telegram/Extensions/Settings/Billing/Marketplace', () => {
     const roomsRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'rooms.rs'), 'utf8');
     const fnStart = roomsRs.indexOf('pub async fn voice_set_reply_pref');
     expect(fnStart).toBeGreaterThan(-1);
@@ -301,6 +301,117 @@ describe('Static Cross-Language Gateway Contract Guard (TS + Rust + Watch Swift)
     expect(apiTs).not.toContain("'/v1/settings'");
     expect(apiTs).not.toContain("'/v1/auth/sessions/device-key'");
     expect(apiTs).not.toContain("'/v1/agent/sessions/active'");
+    expect(apiTs).not.toContain('/reviews?limit=');
+    expect(apiTs).toContain('/reviews?per_page=');
+  });
+
+  it('matches local OpenAPI dump (/tmp/imperal-gateway-openapi-live.json or /tmp/imperal-gateway-openapi.json) for methods, queryParams, bodyRequired, and strictBodyAllowed when present', () => {
+    const dumpPath = fs.existsSync('/tmp/imperal-gateway-openapi-live.json')
+      ? '/tmp/imperal-gateway-openapi-live.json'
+      : '/tmp/imperal-gateway-openapi.json';
+    if (!fs.existsSync(dumpPath)) return;
+
+    type OpenApiSchema = {
+      $ref?: string;
+      additionalProperties?: boolean;
+      required?: string[];
+      properties?: Record<string, unknown>;
+    };
+    const raw = JSON.parse(fs.readFileSync(dumpPath, 'utf8')) as {
+      openapi?: {
+        paths?: Record<string, Record<string, {
+          parameters?: Array<{ in?: string; name?: string }>;
+          requestBody?: { content?: Record<string, { schema?: OpenApiSchema }> };
+        }>>;
+        components?: { schemas?: Record<string, OpenApiSchema> };
+      };
+    };
+    const oa = raw.openapi;
+    const oaPaths = oa?.paths ?? {};
+    const schemas = oa?.components?.schemas ?? {};
+
+    const resolveSchema = (s?: OpenApiSchema): OpenApiSchema | undefined => {
+      if (!s) return undefined;
+      if (s.$ref && s.$ref.startsWith('#/components/schemas/')) {
+        return schemas[s.$ref.slice('#/components/schemas/'.length)];
+      }
+      return s;
+    };
+
+    const byNorm = new Map<string, Array<{ methods: Record<string, {
+      parameters?: Array<{ in?: string; name?: string }>;
+      requestBody?: { content?: Record<string, { schema?: OpenApiSchema }> };
+    }> }>>();
+    for (const [oaPath, ops] of Object.entries(oaPaths)) {
+      const norm = normalizeGatewayPath(oaPath);
+      const bucket = byNorm.get(norm) ?? [];
+      bucket.push({ methods: ops });
+      byNorm.set(norm, bucket);
+    }
+
+    const drift: string[] = [];
+    for (const route of GATEWAY_CONTRACT_ROUTES) {
+      if (route.methods.includes('WS')) continue;
+      const matches = byNorm.get(route.path);
+      if (!matches || matches.length === 0) {
+        drift.push(`Missing route in OpenAPI dump: ${route.path}`);
+        continue;
+      }
+      const mergedOps: Record<string, {
+        parameters?: Array<{ in?: string; name?: string }>;
+        requestBody?: { content?: Record<string, { schema?: OpenApiSchema }> };
+      }> = {};
+      for (const m of matches) {
+        for (const [k, v] of Object.entries(m.methods)) {
+          const upper = k.toUpperCase();
+          if (['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(upper)) {
+            mergedOps[upper] = v;
+          }
+        }
+      }
+
+      for (const method of route.methods) {
+        if (!mergedOps[method]) {
+          drift.push(`Method ${method} missing in OpenAPI for ${route.path}`);
+        }
+      }
+
+      if (route.queryParams) {
+        const oaQuery = new Set<string>();
+        for (const op of Object.values(mergedOps)) {
+          for (const p of op.parameters ?? []) {
+            if (p.in === 'query' && p.name) oaQuery.add(p.name);
+          }
+        }
+        for (const q of route.queryParams) {
+          if (!oaQuery.has(q)) {
+            drift.push(`Query param "${q}" not in OpenAPI for ${route.path}`);
+          }
+        }
+      }
+
+      const writeOp = mergedOps.POST ?? mergedOps.PUT ?? mergedOps.PATCH;
+      const jsonSchema = resolveSchema(writeOp?.requestBody?.content?.['application/json']?.schema);
+      if (route.bodyRequired && jsonSchema) {
+        const oaReq = new Set(jsonSchema.required ?? []);
+        for (const reqKey of route.bodyRequired) {
+          if (!oaReq.has(reqKey)) {
+            drift.push(`bodyRequired "${reqKey}" not required in OpenAPI for ${route.path}`);
+          }
+        }
+      }
+      if (jsonSchema?.additionalProperties === false) {
+        const oaAllowed = Object.keys(jsonSchema.properties ?? {}).sort();
+        const manifestAllowed = [...(route.strictBodyAllowed ?? [])].sort();
+        if (JSON.stringify(manifestAllowed) !== JSON.stringify(oaAllowed)) {
+          drift.push(
+            `strictBodyAllowed drift on ${route.path}: manifest=${JSON.stringify(manifestAllowed)} vs OpenAPI=${JSON.stringify(oaAllowed)}`,
+          );
+        }
+      }
+    }
+
+    expect(drift, 'Manifest drifted from local OpenAPI dump').toEqual([]);
   });
 });
 
@@ -313,14 +424,47 @@ function mockJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function assertMatchesLiveContract(url: string, method: string) {
+function assertMatchesLiveContract(url: string, method: string, body?: unknown) {
   const parsed = new URL(url);
+  const upperMethod = method.toUpperCase() as GatewayHttpMethod;
   const contract = findGatewayRouteContract(parsed.pathname);
   expect(contract, `Route ${method} ${parsed.pathname} is missing from live gateway contract manifest`).toBeDefined();
   expect(
-    contract?.methods.includes(method.toUpperCase() as GatewayHttpMethod),
+    contract?.methods.includes(upperMethod),
     `Method ${method} is not allowed on live gateway for ${parsed.pathname} (allowed: ${contract?.methods.join(', ')})`,
   ).toBe(true);
+
+  if (contract?.queryParams) {
+    for (const qKey of parsed.searchParams.keys()) {
+      expect(
+        contract.queryParams.includes(qKey),
+        `Query param "${qKey}" on ${upperMethod} ${parsed.pathname} is not in OpenAPI contract (allowed: ${contract.queryParams.join(', ')})`,
+      ).toBe(true);
+    }
+  }
+
+  const isWriteMethod = upperMethod === 'POST' || upperMethod === 'PUT' || upperMethod === 'PATCH';
+  if (isWriteMethod && body && typeof body === 'object' && !Array.isArray(body)) {
+    const rec = body as Record<string, unknown>;
+    if (contract?.bodyRequired) {
+      for (const reqKey of contract.bodyRequired) {
+        expect(
+          rec[reqKey],
+          `Required JSON body field "${reqKey}" missing on ${upperMethod} ${parsed.pathname}`,
+        ).toBeDefined();
+      }
+    }
+    const allowedBodyKeys = contract?.strictBodyAllowed ?? contract?.bodyAllowed;
+    if (allowedBodyKeys) {
+      for (const sentKey of Object.keys(rec)) {
+        expect(
+          allowedBodyKeys.includes(sentKey),
+          `Unknown JSON body field "${sentKey}" on ${upperMethod} ${parsed.pathname} (OpenAPI schema allows: ${allowedBodyKeys.join(', ')})`,
+        ).toBe(true);
+      }
+    }
+  }
+
   return { parsed, contract: contract! };
 }
 
@@ -351,7 +495,7 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
         }
       }
       recorded.push({ url, method, body: parsedBody, headers });
-      assertMatchesLiveContract(url, method);
+      assertMatchesLiveContract(url, method, parsedBody);
       return mockJsonResponse({ ok: true, status: 'ok', projects: [], shares: [], sessions: [], items: [], settings: {} });
     });
   });
@@ -415,17 +559,23 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
     });
     expect(recorded[1].method).toBe('PUT');
     expect(new URL(recorded[1].url).pathname).toBe('/v1/voice/reply-pref');
-    expect(recorded[1].body).toEqual({ mode: 'on' });
+    expect(recorded[1].body).toEqual({ mode: 'when_spoken' });
+    expect(recorded[1].body).not.toHaveProperty('voice');
+
+    await api.setVoiceReplyPref('always', 'nova');
+    expect(recorded[2].method).toBe('PUT');
+    expect(recorded[2].body).toEqual({ mode: 'always' });
+    expect(recorded[2].body).not.toHaveProperty('voice');
 
     await api.setVoiceReplyPref('off');
-    expect(recorded[2].method).toBe('PUT');
-    expect(recorded[2].body).toEqual({ mode: 'off' });
+    expect(recorded[3].method).toBe('PUT');
+    expect(recorded[3].body).toEqual({ mode: 'off' });
 
     await api.listVoices();
-    expect(new URL(recorded[3].url).pathname).toBe('/v1/voice/voices');
+    expect(new URL(recorded[4].url).pathname).toBe('/v1/voice/voices');
     await api.createVoiceLiveTicket();
-    expect(recorded[4].method).toBe('POST');
-    expect(new URL(recorded[4].url).pathname).toBe('/v1/voice/live/ticket');
+    expect(recorded[5].method).toBe('POST');
+    expect(new URL(recorded[5].url).pathname).toBe('/v1/voice/live/ticket');
   });
 
   it('Telegram connector & Extensions: canonical HTTP methods (GET status, POST disable, DELETE disable/{app_id})', async () => {
@@ -471,17 +621,50 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
     expect(recorded[3].method).toBe('DELETE');
     expect(new URL(recorded[3].url).pathname).toBe('/v1/chat/projects/proj_1');
 
+    gatewayFetchMock.mockImplementationOnce(async (url: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      recorded.push({ url, method, body: undefined, headers: {} });
+      assertMatchesLiveContract(url, method, undefined);
+      return mockJsonResponse({
+        project_id: 'proj_1',
+        owner_id: 'imp_u_owner',
+        my_role: 'owner',
+        members: [
+          { share_id: null, kind: 'user', label: 'Owner', role: 'owner', status: 'active', is_you: true, user_id: 'imp_u_owner' },
+          { share_id: 'shr_ag_1', kind: 'agent', label: 'Webbee Desktop', role: 'work', status: 'active', is_you: false },
+        ],
+      });
+    });
+    const membersRes = await api.getProjectMembers('proj_1');
+    expect(recorded[4].method).toBe('GET');
+    expect(new URL(recorded[4].url).pathname).toBe('/v1/chat/projects/proj_1/members');
+    expect(membersRes).toMatchObject({
+      ok: true,
+      project_id: 'proj_1',
+      owner_id: 'imp_u_owner',
+      my_role: 'owner',
+    });
+    expect(membersRes.members).toHaveLength(2);
+    expect(membersRes.members[1]).toMatchObject({
+      share_id: 'shr_ag_1',
+      kind: 'agent',
+      label: 'Webbee Desktop',
+      role: 'work',
+      status: 'active',
+      is_you: false,
+    });
+
     await api.revokeAuthSession('sess_42');
-    expect(recorded[4].method).toBe('POST');
-    expect(new URL(recorded[4].url).pathname).toBe('/v1/auth/sessions/sess_42/revoke');
+    expect(recorded[5].method).toBe('POST');
+    expect(new URL(recorded[5].url).pathname).toBe('/v1/auth/sessions/sess_42/revoke');
 
     await api.revokeOtherAuthSessions();
-    expect(recorded[5].method).toBe('POST');
-    expect(new URL(recorded[5].url).pathname).toBe('/v1/auth/sessions/revoke-others');
+    expect(recorded[6].method).toBe('POST');
+    expect(new URL(recorded[6].url).pathname).toBe('/v1/auth/sessions/revoke-others');
 
     await api.revokeAllAuthSessions();
-    expect(recorded[6].method).toBe('POST');
-    expect(new URL(recorded[6].url).pathname).toBe('/v1/auth/sessions/revoke-all');
+    expect(recorded[7].method).toBe('POST');
+    expect(new URL(recorded[7].url).pathname).toBe('/v1/auth/sessions/revoke-all');
   });
 
   it('VerificationApiClient: confirmations, device pairing, device-key pending, shares, live agents & poke/inject without legacy /wake', async () => {
@@ -491,7 +674,7 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
       const method = (init?.method || 'GET').toUpperCase();
       const body = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
       vCalls.push({ url, method, body });
-      assertMatchesLiveContract(url, method);
+      assertMatchesLiveContract(url, method, body);
       if (url.includes('/v1/agents/sess_fallback/poke')) {
         return mockJsonResponse({ detail: 'Not Found' }, 404);
       }
@@ -512,6 +695,7 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
 
     await client.listActiveConfirmations();
     await client.decideConfirmation('conf_1', 'confirm');
+    await client.decideConfirmation('conf_2', 'answer', { answer: 'Proceed with deploy' });
     await client.approveDeviceCode('ABCD-1234');
     await client.denyDeviceCode('ABCD-1234');
     await client.getPendingDeviceKey('pend_1234567890123456');
@@ -542,5 +726,59 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
     // Fallback on 404 from /poke with prompt uses /inject (never non-existent /wake)
     expect(paths).toContain('POST /v1/agent/sessions/sess_fallback/inject');
     expect(paths.some((p) => p.includes('/wake'))).toBe(false);
+  });
+
+  it('Billing subscribe fallback, Marketplace reviews per_page & strict (additionalProperties=false) write routes', async () => {
+    await api.createBillingCheckoutSession('pro', 'monthly');
+    expect(recorded[0].method).toBe('POST');
+    expect(new URL(recorded[0].url).pathname).toBe('/v1/billing/checkout');
+    expect(recorded[0].body).toEqual({ plan: 'pro', period: 'monthly' });
+
+    // Force 404 on /v1/billing/checkout to exercise /v1/billing/subscribe fallback (must send plan_id, not plan)
+    gatewayFetchMock.mockImplementationOnce(async (url: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      const parsedBody = typeof init?.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
+      recorded.push({ url, method, body: parsedBody, headers: {} });
+      assertMatchesLiveContract(url, method, parsedBody);
+      return mockJsonResponse({ detail: 'Not Found' }, 404);
+    });
+    await api.createBillingCheckoutSession('pro', 'yearly');
+    expect(new URL(recorded[1].url).pathname).toBe('/v1/billing/checkout');
+    expect(recorded[2].method).toBe('POST');
+    expect(new URL(recorded[2].url).pathname).toBe('/v1/billing/subscribe');
+    expect(recorded[2].body).toEqual({ plan_id: 'pro', period: 'yearly' });
+
+    // Marketplace reviews must use canonical `per_page` query parameter (OpenAPI rejects unknown `limit`)
+    await api.getMarketplaceAppReviews('notes', 15);
+    const reviewsUrl = new URL(recorded[3].url);
+    expect(reviewsUrl.pathname).toBe('/v1/marketplace/apps/notes/reviews');
+    expect(reviewsUrl.searchParams.get('per_page')).toBe('15');
+    expect(reviewsUrl.searchParams.has('limit')).toBe(false);
+
+    // Strict additionalProperties=false routes in ApiClient
+    await api.createConversation('Contract Check', undefined, 'proj_1');
+    expect(recorded[4].method).toBe('POST');
+    expect(new URL(recorded[4].url).pathname).toBe('/v1/conversations');
+    expect(recorded[4].body).toEqual({
+      title: 'Contract Check',
+      primary_surface: expect.any(String),
+      project_id: 'proj_1',
+    });
+
+    await api.updateCentralShare('shr_1', { right: 'work', expires_at: null });
+    expect(recorded[5].method).toBe('PATCH');
+    expect(new URL(recorded[5].url).pathname).toBe('/v1/shares/shr_1');
+    expect(recorded[5].body).toEqual({ right: 'work', expires_at: null });
+
+    await api.actOrchestraRoom({ op: 'join', room: 'room_1', version: 2, session: 'sess_1', role: 'member' });
+    expect(recorded[6].method).toBe('POST');
+    expect(new URL(recorded[6].url).pathname).toBe('/v1/agents/rooms/act');
+    expect(recorded[6].body).toEqual({
+      op: 'join',
+      room: 'room_1',
+      version: 2,
+      session: 'sess_1',
+      role: 'member',
+    });
   });
 });

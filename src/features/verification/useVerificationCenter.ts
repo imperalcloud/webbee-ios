@@ -32,6 +32,7 @@ export function decisionErrorText(err: { status: number; detail: string; code?: 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildPreviewVerificationSnapshot,
+  isRealLiveAgent,
   VerificationApiClient,
   VerificationApiError,
   normalizeSignInRequest,
@@ -86,7 +87,8 @@ export interface UseVerificationCenterResult {
   refresh: () => Promise<void>;
   pokeAgent: (
     sessionId: string,
-    prompt?: string
+    prompt?: string,
+    ownerId?: string | null
   ) => Promise<{ ok: boolean; status?: string; attachHint?: string; error?: string }>;
   approveDeviceCode: (rawCode: string) => Promise<DeviceApproveResponse>;
   denyDeviceCode: (rawCode: string) => Promise<DeviceDenyResponse>;
@@ -562,6 +564,8 @@ export function useVerificationCenter(
       'hub_events_reconnect',
       'hub_notifications',
       'hub_agents_poke',
+      'hub_collab_share',
+      'hub_presence_updated',
     ]) {
       void listenEvent(evName, () => void refresh()).then((u) => {
         if (gone) u();
@@ -666,7 +670,7 @@ export function useVerificationCenter(
   );
 
   const pokeAgent = useCallback(
-    async (sessionId: string, prompt?: string) => {
+    async (sessionId: string, prompt?: string, ownerId?: string | null) => {
       const id = sessionId.trim();
       if (!id) return { ok: false, error: 'Missing session id' };
       setPokingAgentId(id);
@@ -680,7 +684,19 @@ export function useVerificationCenter(
           }));
           return { ok: true, status: 'poked' };
         }
-        const res = await client.pokeAgentSession(id, prompt);
+        const matched = snapshotRef.current.agents.find((a) => a.id === id) as
+          | LiveAgentSession
+          | undefined;
+        const explicitOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
+        const derivedOwner =
+          matched &&
+          (matched.resource_access?.kind === 'shared_in' ||
+            matched.access_kind === 'shared_in' ||
+            matched.access_kind === 'shared' ||
+            matched.shared)
+            ? matched.resource_access?.owner_id || matched.owner_id || null
+            : null;
+        const res = await client.pokeAgentSession(id, prompt, explicitOwner ?? derivedOwner);
         void refresh();
         return { ok: res.ok, status: res.status, attachHint: res.attach_hint };
       } catch (err) {
@@ -702,7 +718,10 @@ export function useVerificationCenter(
   );
 
   const waitingAgentsCount = useMemo(
-    () => snapshot.agents.filter((a) => a.state === 'wait' || a.state === 'fail').length,
+    () =>
+      snapshot.agents.filter(
+        (a) => isRealLiveAgent(a as LiveAgentSession) && (a.state === 'wait' || a.state === 'fail')
+      ).length,
     [snapshot.agents]
   );
 

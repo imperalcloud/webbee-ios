@@ -10,13 +10,11 @@ import {
   VolumeX,
   Check,
   X,
-  Sparkles,
   Coins,
   PanelLeftOpen,
   AlertCircle,
   Paperclip,
   Copy,
-  ArrowDown,
   Share2,
   Zap,
   ChevronRight,
@@ -43,12 +41,17 @@ import {
 } from '../mobile/mobileVoice';
 import {
   AgentMessageCard,
+  ChatAttachmentChips,
+  ChatBubble,
+  ChatFeed,
+  ChatFeedItemWrapper,
   DEFAULT_VOICE_SPEED,
   HiveHome,
   isAgentMessage,
-  isPersonChat,
   normalizeVoiceSpeed,
   splitLocalFolderNote,
+  type ChatAttachmentChipItem,
+  type ChatMessageSurface,
   type FileAttachmentStatus,
   type Resident,
   type UnifiedSendShortcut,
@@ -67,7 +70,16 @@ import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel
 import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar';
 import { MobileRemoteAgentBar } from '../../components/MobileRemoteAgentBar';
 import { MobileShareAccessSheet, type MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
+import { MobileSharedWithMeSheet } from '../../components/MobileSharedWithMeSheet';
+import { MobileProjectFilesSheet } from '../../components/MobileProjectFilesSheet';
 import { NewProjectDialog } from '../../components/NewProjectDialog';
+import {
+  formatAccessRoleLabel,
+  formatAccessViaLabel,
+  hasCapability,
+  resolveCrossAccountOwnerId,
+  resolveResourceAccess,
+} from '../../lib/access';
 import { cleanRemoteAgentMessage } from '../../lib/remoteAgentMessages';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
@@ -100,6 +112,7 @@ import {
 import { formatConversationForShare, shareTextContent, type ShareResult } from '../../lib/shareChat';
 import { ShareChatSheet } from './ShareChatSheet';
 import {
+  isRealLiveAgent,
   resolveDesktopAgentName,
   type LiveAgentSession,
 } from '../verification/verificationApi';
@@ -107,13 +120,16 @@ import type {
   CentralShareGrant,
   ChatAttachmentRef,
   ChatFileUploadResult,
+  ChatProject,
   ChatSendResponse,
+  PresenceParticipant,
   ConversationMessage,
   ConversationSummary,
   DesktopSettings,
   NavSection,
   RoomGroup,
   RoomsSnapshot,
+  SharedWithMeItem,
   VoiceReplyPref,
   WorkspaceProject,
 } from '../../types';
@@ -144,6 +160,8 @@ export interface ConversationsViewProps {
   onActiveTitleChange?: (title: string | null) => void;
   /** Reports whether the currently open thread is a regular chat or a Cloud/Local/MCP agent. */
   onActiveThreadKindChange?: (kind: 'chat' | 'cloud-agent' | 'local-agent' | 'mcp-agent') => void;
+  /** Reports whether the active thread allows managing shares (gates MobileUltraShell Share action). */
+  onActiveCanShareChange?: (canShare: boolean) => void;
   /** Canonical live agents from GET /v1/agents/live-sessions (strictly in left sidebar per ICNLI 2.1). */
   liveAgents?: LiveAgentSession[];
   liveAgentsRefreshing?: boolean;
@@ -151,7 +169,8 @@ export interface ConversationsViewProps {
   onRefreshLiveAgents?: () => void;
   onPokeAgent?: (
     sessionId: string,
-    prompt?: string
+    prompt?: string,
+    ownerId?: string | null
   ) => Promise<{ ok: boolean; status?: string; attachHint?: string; error?: string }>;
   /** Opens Security Center when tapping an agent waiting on user confirmation. */
   onOpenSecurityCenter?: () => void;
@@ -300,32 +319,15 @@ function getMessageChips(msg?: ConversationMessage | null, fallbackChips?: NextS
   return fallbackChips && fallbackChips.length > 0 ? fallbackChips : [];
 }
 
-const WebbeeAvatar: React.FC<{ size?: 'sm' | 'lg'; pulsing?: boolean }> = ({
-  size = 'sm',
-  pulsing = false,
-}) => {
-  const [imgFailed, setImgFailed] = useState(false);
-  const dim = size === 'lg' ? 'h-14 w-14' : 'h-7 w-7';
-  const iconDim = size === 'lg' ? 'h-7 w-7' : 'h-3.5 w-3.5';
-  return (
-    <div
-      className={`${dim} rounded-full overflow-hidden bg-[var(--imp-color-primary)]/14 border border-[var(--imp-color-primary)]/35 flex items-center justify-center text-primary shrink-0 shadow-xs ${
-        pulsing ? 'ring-2 ring-[var(--imp-color-primary)]/40 animate-pulse' : ''
-      }`}
-    >
-      {imgFailed ? (
-        <Sparkles className={iconDim} />
-      ) : (
-        <img
-          src="/icons/webbee.png"
-          alt="Webbee"
-          className="h-full w-full object-cover"
-          onError={() => setImgFailed(true)}
-        />
-      )}
-    </div>
-  );
-};
+function resolveMessageAuthorLabel(msg: ConversationMessage): string | undefined {
+  const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : null;
+  if (!meta) return undefined;
+  for (const key of ['author_label', 'sender_label', 'user_label', 'author_name', 'sender_name', 'author']) {
+    const val = meta[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  }
+  return undefined;
+}
 
 function buildPreviewConversations(isRu: boolean): ConversationSummary[] {
   const now = Date.now();
@@ -421,6 +423,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   shareChatSignal = 0,
   onActiveTitleChange,
   onActiveThreadKindChange,
+  onActiveCanShareChange,
   liveAgents = [],
   liveAgentsRefreshing: _liveAgentsRefreshing = false,
   pokingAgentId = null,
@@ -478,6 +481,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   // Cloud-first Chat Projects (Desktop 1:1 tree), Pinning, Remote Agents & Share state
   const [projectsState, setProjectsState] = useState<ChatProjectsState>(() => loadChatProjectsState());
   const [cloudShares, setCloudShares] = useState<CentralShareGrant[]>([]);
+  const [projectMemberCounts, setProjectMemberCounts] = useState<Record<string, number>>({});
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const skipNextLoadForConvIdRef = useRef<string | null>(null);
@@ -485,6 +489,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [creatingProject, setCreatingProject] = useState(false);
   const [shareToast, setShareToast] = useState<string | null>(null);
   const [shareAccessTarget, setShareAccessTarget] = useState<MobileShareAccessTarget | null>(null);
+  const [sharedWithMeOpen, setSharedWithMeOpen] = useState(false);
+  const [sharedWithMeCount, setSharedWithMeCount] = useState(0);
+  const [projectFilesTarget, setProjectFilesTarget] = useState<ChatProject | null>(null);
   const [liveDictationTranscript, setLiveDictationTranscript] = useState('');
   const dictationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const dictationBusyRef = useRef(false);
@@ -605,7 +612,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [telegramBusy, setTelegramBusy] = useState(false);
   const [telegramError, setTelegramError] = useState<string | null>(null);
   const [telegramCopied, setTelegramCopied] = useState(false);
-  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [activityExpanded, setActivityExpanded] = useState(false);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -614,33 +620,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const streamAbortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
-  const feedContentRef = useRef<HTMLDivElement | null>(null);
-  const feedEndRef = useRef<HTMLDivElement>(null);
-  const stickToBottomRef = useRef(true);
-  const pendingInitialScrollRef = useRef(true);
-  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
-
-  const scrollFeedToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
-    const el = feedScrollRef.current;
-    if (!el) {
-      feedEndRef.current?.scrollIntoView({ behavior });
-      return;
-    }
-    if (behavior === 'smooth') {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    } else {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, []);
-
-  const handleFeedScroll = useCallback(() => {
-    const el = feedScrollRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= 80;
-    stickToBottomRef.current = nearBottom;
-    setShowScrollToBottom(distanceFromBottom > 180);
-  }, []);
 
   useEffect(() => {
     onStatusChange?.({ running: sending, waiting: false });
@@ -721,6 +700,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   const loadCloudShares = useCallback(async () => {
     if (isPreviewRuntime()) {
+      setSharedWithMeCount(2);
       setCloudShares([
         {
           id: 'shr_preview_proj_ag_1',
@@ -770,11 +750,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       return;
     }
     try {
-      const res = await api.listCentralShares({ direction: 'all' });
+      const [res, swm] = await Promise.all([
+        api.listCentralShares({ direction: 'all' }),
+        api.listSharedWithMe(),
+      ]);
       if (res.ok) {
         setCloudShares(
           res.shares.filter((s) => !s.revoked && s.status !== 'revoked' && s.status !== 'expired')
         );
+      }
+      if (swm.ok) {
+        setSharedWithMeCount(swm.items.length);
       }
     } catch {
       // keep previous shares on transient network failure
@@ -897,18 +883,47 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return map;
   }, [cloudShares]);
 
+  const loadProjectMemberCounts = useCallback(async (projects: ChatProjectsState['projects']) => {
+    if (isPreviewRuntime() || projects.length === 0) return;
+    const entries = await Promise.all(
+      projects.map(async (proj) => {
+        const res = await api.getProjectMembers(proj.id).catch(() => null);
+        if (!res?.ok) return null;
+        const activeCount = res.members.filter(
+          (m) => m.status !== 'revoked' && m.status !== 'expired'
+        ).length;
+        // Show unified member count (people + agents) for shared projects or projects with >1 member
+        if (activeCount > 1 || proj.shared || (res.my_role && res.my_role !== 'owner')) {
+          return [proj.id, activeCount] as const;
+        }
+        return [proj.id, 0] as const;
+      })
+    );
+    const next: Record<string, number> = {};
+    for (const pair of entries) {
+      if (pair && pair[1] > 0) {
+        next[pair[0]] = pair[1];
+      }
+    }
+    setProjectMemberCounts(next);
+  }, []);
+
+  useEffect(() => {
+    void loadProjectMemberCounts(projectsState.projects);
+  }, [projectsState.projects, loadProjectMemberCounts]);
+
   const projectShareCounts = useMemo<Record<string, number>>(() => {
     const sets = new Map<string, Set<string>>();
     for (const s of cloudShares) {
       if (
         s.resource_type === 'project' &&
-        s.grantee_kind === 'user' &&
+        (s.grantee_kind === 'user' || s.grantee_kind === 'agent') &&
         s.resource_id &&
         !s.revoked &&
         s.status !== 'revoked' &&
         s.status !== 'expired'
       ) {
-        const key = (s.grantee_id || s.invite_email || s.id).toLowerCase();
+        const key = `${s.grantee_kind}:${(s.grantee_id || s.invite_email || s.id).toLowerCase()}`;
         const cur = sets.get(s.resource_id) ?? new Set<string>();
         cur.add(key);
         sets.set(s.resource_id, cur);
@@ -918,8 +933,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     for (const [pid, set] of sets.entries()) {
       counts[pid] = set.size;
     }
+    // Canonical GET /v1/chat/projects/{project_id}/members count (unified people + agents) takes precedence
+    for (const [pid, count] of Object.entries(projectMemberCounts)) {
+      if (count > 0) {
+        counts[pid] = count;
+      }
+    }
     return counts;
-  }, [cloudShares]);
+  }, [cloudShares, projectMemberCounts]);
 
   const loadMessages = useCallback(async (convId: string, ownerId?: string | null, silent = false) => {
     if (isPreviewRuntime()) {
@@ -994,8 +1015,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     if (!isPreviewRuntime()) {
       invokeCommand<VoiceReplyPref>('voice_get_reply_pref')
         .then((pref) => {
-          if (pref && typeof pref === 'object' && pref.reply_mode) {
-            setVoicePref(pref);
+          if (pref && typeof pref === 'object') {
+            const canonicalMode = pref.voice_reply_mode || pref.reply_mode;
+            if (canonicalMode) {
+              setVoicePref({ ...pref, reply_mode: canonicalMode });
+            }
           }
         })
         .catch(() => {});
@@ -1037,9 +1061,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [recording]);
 
   useEffect(() => {
-    stickToBottomRef.current = true;
-    pendingInitialScrollRef.current = true;
-    setShowScrollToBottom(false);
     if (selectedConv?.id) {
       if (skipNextLoadForConvIdRef.current === selectedConv.id) {
         skipNextLoadForConvIdRef.current = null;
@@ -1080,68 +1101,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [openThreadsSignal]);
 
   // Active title & thread kind (chat vs cloud/local/mcp agent) are synced below once observedAgent is resolved.
-
-  // Always open a chat at the very bottom (instant snap on load/switch, and keep pinned
-  // while streaming/growing unless the user scrolled up to read history).
-  useEffect(() => {
-    if (loadingMessages) return;
-    const hasFeedContent =
-      messages.length > 0 || Boolean(streamingText) || sending || liveActivityEntries.length > 0;
-    if (!hasFeedContent) return;
-
-    if (pendingInitialScrollRef.current) {
-      pendingInitialScrollRef.current = false;
-      stickToBottomRef.current = true;
-      setShowScrollToBottom(false);
-      scrollFeedToBottom('auto');
-      let raf2 = 0;
-      const raf1 = requestAnimationFrame(() => {
-        scrollFeedToBottom('auto');
-        raf2 = requestAnimationFrame(() => {
-          if (stickToBottomRef.current) {
-            scrollFeedToBottom('auto');
-          }
-        });
-      });
-      const settleTimer = window.setTimeout(() => {
-        if (stickToBottomRef.current) {
-          scrollFeedToBottom('auto');
-        }
-      }, 180);
-      return () => {
-        cancelAnimationFrame(raf1);
-        if (raf2) cancelAnimationFrame(raf2);
-        window.clearTimeout(settleTimer);
-      };
-    }
-
-    if (stickToBottomRef.current) {
-      scrollFeedToBottom('auto');
-    }
-  }, [
-    selectedConv?.id,
-    loadingMessages,
-    messages,
-    streamingText,
-    sending,
-    liveActivityEntries.length,
-    scrollFeedToBottom,
-  ]);
-
-  // Keep pinned to the very bottom as Markdown blocks, code blocks, or images settle layout
-  useEffect(() => {
-    const contentEl = feedContentRef.current;
-    if (!contentEl || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      if (stickToBottomRef.current) {
-        scrollFeedToBottom('auto');
-      } else {
-        handleFeedScroll();
-      }
-    });
-    observer.observe(contentEl);
-    return () => observer.disconnect();
-  }, [scrollFeedToBottom, handleFeedScroll]);
+  // Scroll-to-bottom pinning and resize tracking are handled canonically by ChatFeed (@imperal/ui-kit v0.19.0).
 
   useEffect(() => {
     return () => {
@@ -1173,7 +1133,22 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     };
     window.addEventListener('focus', refreshIfVisible);
     document.addEventListener('visibilitychange', onVisibility);
+    let gone = false;
+    const offs: Array<() => void> = [];
+    if (isTauriEnvironment()) {
+      for (const evName of ['hub_collab_share', 'hub_presence_updated', 'hub_agents_poke']) {
+        void listenEvent(evName, () => {
+          void loadConversations();
+          void loadCloudShares();
+        }).then((unlisten) => {
+          if (gone) unlisten();
+          else offs.push(unlisten);
+        });
+      }
+    }
     return () => {
+      gone = true;
+      offs.forEach((u) => u());
       window.removeEventListener('focus', refreshIfVisible);
       document.removeEventListener('visibilitychange', onVisibility);
     };
@@ -1478,6 +1453,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           resourceType: 'conversation',
           resourceId: cur.id,
           title: cur.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat'),
+          access: cur.access ?? null,
+          ownerId: cur.owner_id ?? null,
+          ownerLabel: cur.owner_label ?? null,
+          myRole: cur.my_role ?? null,
+          myRight: cur.my_right ?? null,
+          shared: Boolean(cur.shared),
         });
       } else {
         void handleShareConversationRef.current();
@@ -1574,6 +1555,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(t('chat.attach_waiting'));
         return;
       }
+      if (selectedConv && !hasCapability(selectedConv, 'write')) {
+        const owner = resolveResourceAccess(selectedConv).owner_label;
+        setError(
+          isRu
+            ? owner
+              ? `Только просмотр · ${owner}`
+              : 'Только просмотр: нет права на отправку сообщений'
+            : owner
+              ? `View only · ${owner}`
+              : 'View only: you do not have permission to send messages'
+        );
+        return;
+      }
       if (!text && readyAttachments.length === 0 && (!attachments || attachments.length === 0)) return;
       if (sending) return;
 
@@ -1620,17 +1614,20 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
         const sendAttachments = readyAttachments.length > 0 ? readyAttachments.slice(0, 20) : undefined;
         const voiceModeParam = usedVoiceInput ? ('live' as const) : undefined;
+        const crossAccountOwnerId = resolveCrossAccountOwnerId(conv);
         const sendRes = isTauriEnvironment()
           ? await invokeCommand<ChatSendResponse>('chat_send_message', {
               text: outboundText,
               conversation_id: conv.id,
               attachments: sendAttachments,
+              ...(crossAccountOwnerId ? { owner_id: crossAccountOwnerId } : {}),
               ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
             })
           : await api.sendChatMessage({
               text: outboundText,
               conversation_id: conv.id,
               attachments: sendAttachments,
+              ...(crossAccountOwnerId ? { owner_id: crossAccountOwnerId } : {}),
               ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
             });
 
@@ -2820,10 +2817,29 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return getMessageChips(lastAssistantMsg, lastTurnChips);
   }, [sending, lastAssistantMsg, lastTurnChips]);
 
+  const realLiveAgents = useMemo<LiveAgentSession[]>(
+    () => liveAgents.filter((a) => isRealLiveAgent(a)),
+    [liveAgents]
+  );
+
   const handlePokeSidebarAgent = useCallback(
-    async (agentId: string, prompt?: string) => {
+    async (agentId: string, prompt?: string, explicitOwnerId?: string | null) => {
       if (!onPokeAgent) return;
-      const res = await onPokeAgent(agentId, prompt);
+      const matched = realLiveAgents.find((a) => a.id === agentId || a.conversation_id === agentId);
+      if (matched && !hasCapability(matched, 'poke')) {
+        setError(
+          isRu
+            ? 'Нет права на управление этим агентом (только просмотр).'
+            : 'View-only access: you do not have permission to poke or steer this agent.'
+        );
+        return;
+      }
+      const resolvedOwner =
+        (typeof explicitOwnerId === 'string' && explicitOwnerId.trim()
+          ? explicitOwnerId.trim()
+          : null) ??
+        (matched ? resolveCrossAccountOwnerId(matched) : null);
+      const res = await onPokeAgent(agentId, prompt, resolvedOwner);
       if (res?.ok) {
         showShareToast(
           prompt
@@ -2843,7 +2859,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(res.error);
       }
     },
-    [onPokeAgent, showShareToast, isRu, _onRefreshLiveAgents, loadMessages]
+    [onPokeAgent, realLiveAgents, showShareToast, isRu, _onRefreshLiveAgents, loadMessages]
   );
 
   const handleSelectSidebarAgent = useCallback(
@@ -2892,11 +2908,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     [conversations, loadConversations]
   );
 
-  const realLiveAgents = useMemo<LiveAgentSession[]>(
-    () => liveAgents.filter((a) => !isPersonChat(a) || Boolean(a.tandem) || Boolean(a.access)),
-    [liveAgents]
-  );
-
   const observedAgent = useMemo<LiveAgentSession | null>(() => {
     if (selectedAgentId) {
       const explicit = realLiveAgents.find((a) => a.id === selectedAgentId);
@@ -2919,6 +2930,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       : selectedConv?.title?.trim() || null;
     onActiveTitleChange?.(title);
 
+    const activeCanShare = observedAgent
+      ? hasCapability(observedAgent, 'manage_shares')
+      : selectedConv
+        ? hasCapability(selectedConv, 'manage_shares')
+        : false;
+    onActiveCanShareChange?.(activeCanShare);
+
     if (!onActiveThreadKindChange) return;
     if (!observedAgent) {
       onActiveThreadKindChange('chat');
@@ -2927,8 +2945,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     const surf = (observedAgent.surface || '').toLowerCase();
     if (observedAgent.category === 'mcp' || surf.includes('mcp') || observedAgent.id.startsWith('mcp-')) {
       onActiveThreadKindChange('mcp-agent');
+    } else if (observedAgent.locality === 'cloud' || observedAgent.is_local_device === false) {
+      onActiveThreadKindChange('cloud-agent');
     } else if (
-      (observedAgent.is_local_device && observedAgent.locality === 'local') ||
+      observedAgent.is_local_device === true ||
+      observedAgent.locality === 'local' ||
       observedAgent.category === 'desktop' ||
       observedAgent.category === 'terminal'
     ) {
@@ -2936,7 +2957,91 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     } else {
       onActiveThreadKindChange('cloud-agent');
     }
-  }, [observedAgent, selectedConv?.title, onActiveTitleChange, onActiveThreadKindChange]);
+  }, [observedAgent, selectedConv, onActiveTitleChange, onActiveThreadKindChange, onActiveCanShareChange]);
+
+  const activeConvProject = useMemo<ChatProject | null>(() => {
+    const pid =
+      selectedConv?.project_id ||
+      (selectedConv?.id ? projectsState.convProjectMap[selectedConv.id] : undefined) ||
+      selectedProjectId ||
+      null;
+    if (!pid) return null;
+    return projectsState.projects.find((p) => p.id === pid) ?? null;
+  }, [selectedConv, projectsState.convProjectMap, projectsState.projects, selectedProjectId]);
+
+  const activeThreadAccess = useMemo(() => {
+    if (observedAgent) return resolveResourceAccess(observedAgent);
+    if (selectedConv) return resolveResourceAccess(selectedConv);
+    if (activeConvProject) return resolveResourceAccess(activeConvProject);
+    return null;
+  }, [observedAgent, selectedConv, activeConvProject]);
+
+  const canWriteActiveThread = useMemo(() => {
+    if (observedAgent) {
+      return hasCapability(observedAgent, 'poke') || hasCapability(observedAgent, 'steer');
+    }
+    if (selectedConv) {
+      return hasCapability(selectedConv, 'write');
+    }
+    return true;
+  }, [observedAgent, selectedConv]);
+
+  const [activePresence, setActivePresence] = useState<PresenceParticipant[]>([]);
+
+  useEffect(() => {
+    const resourceType = observedAgent ? 'agent' : selectedConv ? 'conversation' : null;
+    const resourceId = observedAgent ? observedAgent.id : selectedConv ? selectedConv.id : null;
+    const accessKind = activeThreadAccess?.kind;
+    const isCollaborative = accessKind === 'shared_in' || accessKind === 'shared_out';
+    if (!resourceType || !resourceId || !isCollaborative || isPreviewRuntime()) {
+      setActivePresence([]);
+      return;
+    }
+    const ownerId = observedAgent
+      ? resolveCrossAccountOwnerId(observedAgent)
+      : resolveCrossAccountOwnerId(selectedConv);
+    let cancelled = false;
+
+    const refreshPresence = async () => {
+      const snap = await api.getResourcePresence(resourceType, resourceId, ownerId);
+      if (!cancelled && snap.ok) {
+        setActivePresence(snap.participants);
+      }
+    };
+
+    const beat = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      await api.sendPresenceHeartbeat({
+        resource_type: resourceType,
+        resource_id: resourceId,
+        owner_id: ownerId,
+        surface: getClientSurface(),
+        status: 'active',
+      });
+    };
+
+    void beat().then(() => refreshPresence());
+    const timer = window.setInterval(() => {
+      void beat();
+      void refreshPresence();
+    }, 25_000);
+
+    let unlisten: (() => void) | null = null;
+    if (isTauriEnvironment()) {
+      void listenEvent('hub_presence_updated', () => {
+        void refreshPresence();
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      unlisten?.();
+    };
+  }, [observedAgent, selectedConv, activeThreadAccess?.kind]);
 
   const observedAgentGate = useMemo(() => {
     if (!observedAgent || !pendingConfirmations.length) return null;
@@ -3062,12 +3167,21 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           if (existing) setSelectedConv(existing);
           else void loadConversations(conversationId);
         }}
-        onPokeAgent={(aid) => void handlePokeSidebarAgent(aid)}
+        onPokeAgent={(aid) => {
+          const ag = realLiveAgents.find((a) => a.id === aid);
+          void handlePokeSidebarAgent(aid, undefined, ag ? resolveCrossAccountOwnerId(ag) : null);
+        }}
         onShareConversation={(conv) =>
           setShareAccessTarget({
             resourceType: 'conversation',
             resourceId: conv.id,
             title: conv.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat'),
+            access: conv.access ?? null,
+            ownerId: conv.owner_id ?? null,
+            ownerLabel: conv.owner_label ?? null,
+            myRole: conv.my_role ?? null,
+            myRight: conv.my_right ?? null,
+            shared: Boolean(conv.shared),
           })
         }
         onShareProject={(proj) =>
@@ -3075,6 +3189,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             resourceType: 'project',
             resourceId: proj.id,
             title: proj.name,
+            access: proj.access ?? null,
+            ownerId: proj.owner_id ?? null,
+            ownerLabel: proj.owner_label ?? null,
+            myRole: proj.my_role ?? null,
+            myRight: proj.my_right ?? null,
+            shared: Boolean(proj.shared),
           })
         }
         onShareAgent={(ag) =>
@@ -3082,8 +3202,22 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             resourceType: 'agent',
             resourceId: ag.id,
             title: resolveDesktopAgentName(ag),
+            access: ag.resource_access ?? null,
+            ownerId: ag.owner_id ?? null,
+            ownerLabel: ag.owner_label ?? null,
+            myRight: ag.access_right ?? null,
+            shared: Boolean(ag.shared),
           })
         }
+        onOpenProjectFiles={(proj) => {
+          setDrawerOpen(false);
+          setProjectFilesTarget(proj);
+        }}
+        onOpenSharedWithMe={() => {
+          setDrawerOpen(false);
+          setSharedWithMeOpen(true);
+        }}
+        sharedWithMeCount={sharedWithMeCount}
         onOpenSecurityCenter={onOpenSecurityCenter}
       />
 
@@ -3170,431 +3304,428 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           </div>
         )}
 
-        {/* Message Feed Area — Panel Hub Bubbles & Chips */}
-        <div className="relative flex-1 min-h-0 flex flex-col">
-          <div
-            ref={feedScrollRef}
-            onScroll={handleFeedScroll}
-            data-testid="hub-message-feed"
-            className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 md:px-6 pt-4 pb-6"
-          >
-            <div ref={feedContentRef} className="mx-auto max-w-3xl min-h-full flex flex-col gap-1.5">
-            {messages.length === 0 && !sending && !loadingMessages ? (
-              <div data-testid="hub-chat-welcome" className="w-full flex-1 flex flex-col justify-center py-4 sm:py-8">
-                <HiveHome
-                  canReleaseHere={canReleaseOnThisDevice()}
-                  userName={userName}
-                  greetingName={userName}
-                  residents={hiveResidents}
-                  gates={pendingConfirmations}
-                  busyGateId={pendingGateId}
-                  onDecide={onDecideConfirmation}
-                />
+        {activeThreadAccess &&
+          (activeThreadAccess.kind === 'shared_in' || activeThreadAccess.kind === 'shared_out' || activeConvProject) && (
+            <div
+              data-testid="chat-access-context-bar"
+              className="mx-3 mt-1.5 flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 shrink-0 imp-cowork-bar"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                {activeConvProject && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 font-medium text-body truncate imp-cowork-pill imp-cowork-pill--proj">
+                    {activeConvProject.name}
+                  </span>
+                )}
+                {activeThreadAccess.kind === 'shared_in' && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 font-medium text-primary imp-cowork-pill--accent">
+                    {isRu ? 'Расшарено' : 'Shared'}
+                    {activeThreadAccess.owner_label ? ` · ${activeThreadAccess.owner_label}` : ''}
+                  </span>
+                )}
+                {activeThreadAccess.kind === 'shared_out' && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 font-medium text-primary imp-cowork-pill--accent">
+                    {isRu ? 'Общий доступ' : 'Shared out'}
+                  </span>
+                )}
+                <span className="px-1.5 py-0.5 text-muted imp-cowork-pill">
+                  {formatAccessRoleLabel(activeThreadAccess.role || activeThreadAccess.right, isRu)}
+                </span>
+                {formatAccessViaLabel(activeThreadAccess.via, isRu) && (
+                  <span className="text-muted imp-cowork-meta">
+                    {formatAccessViaLabel(activeThreadAccess.via, isRu)}
+                  </span>
+                )}
+                {activePresence.length > 0 && (
+                  <span
+                    data-testid="chat-presence-pill"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-body imp-cowork-pill"
+                  >
+                    <span>●</span>
+                    <span>
+                      {activePresence.length}{' '}
+                      {isRu ? 'онлайн' : 'online'}
+                    </span>
+                  </span>
+                )}
               </div>
-            ) : (
-              <div data-testid="hub-message-feed" className="flex flex-col gap-2">
-                {messages.map((m, idx) => {
-                  const isUser = m.role === 'user';
-                  const isAssistant = !isUser;
-                  const pos = getGroupPosition(messages, idx);
-                  const showAvatar = isAssistant && (pos === 'last' || pos === 'single');
-                  const showTimestamp = pos === 'last' || pos === 'single';
-                  const radius = getBubbleRadius(isUser ? 'user' : 'assistant', pos);
-                  const gap = pos === 'first' || pos === 'single' ? 'mt-2' : 'mt-0.5';
-                  const time = m.created_at ? formatIsoShort(m.created_at) : '';
-                  const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
+              {activeConvProject && (
+                <button
+                  type="button"
+                  data-testid="chat-open-project-files"
+                  onClick={() => setProjectFilesTarget(activeConvProject)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 font-medium text-body transition-colors shrink-0 imp-cowork-pill--btn"
+                >
+                  <Paperclip className="h-3 w-3 text-primary" />
+                  <span>{isRu ? 'Файлы' : 'Files'}</span>
+                </button>
+              )}
+            </div>
+          )}
 
-                  if (isAgentMessage(m.content, m.surface)) {
-                    return (
-                      <div key={m.id || `msg_${idx}`} className="flex justify-start mt-2">
-                        <AgentMessageCard content={m.content || ''} time={time} />
-                      </div>
-                    );
-                  }
+        {/* Canonical Adaptive Chat Feed (@imperal/ui-kit v0.19.0) — zero horizontal overflow down to 375px */}
+        {(() => {
+          const liveGuideEntries = sending
+            ? liveActivityEntries.filter((e) => e.kind === 'guide' && e.text?.trim())
+            : [];
+          const liveStepEntries = sending
+            ? liveActivityEntries.filter((e) => e.kind !== 'guide')
+            : [];
+          const hasFeedNodes =
+            messages.length > 0 ||
+            sending ||
+            liveGuideEntries.length > 0 ||
+            liveStepEntries.length > 0;
+          const isSharedThread =
+            activeThreadAccess?.kind === 'shared_in' || activeThreadAccess?.kind === 'shared_out';
+          const showStreamingPill =
+            sending && !streamingText.trim() && liveStepEntries.length === 0;
+          const feedResetKey =
+            selectedConv?.id || (observedAgent ? `agent:${observedAgent.id}` : 'new');
 
-                  const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
-                  const savedEntries = isAssistant
-                    ? mergeActivityEntries(
-                        m.id ? turnActivityByMsgId[m.id] : undefined,
-                        persistedEntries
-                      )
-                    : [];
-                  const cleanedRemote = isAssistant
-                    ? cleanRemoteAgentMessage(m, Boolean(observedAgent))
-                    : null;
-                  const displayContent = cleanedRemote ? cleanedRemote.cleanText : m.content || '';
-                  const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
-                  const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
-                  const stepEntries =
-                    cleanedRemote && cleanedRemote.steps.length > 0
-                      ? [...baseSteps, ...cleanedRemote.steps]
-                      : baseSteps;
-                  if (cleanedRemote?.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
-                    return null;
-                  }
-                  if (
-                    isAssistant &&
-                    !displayContent.trim() &&
-                    stepEntries.length === 0 &&
-                    guideEntries.length === 0 &&
-                    !(Array.isArray(m.attachments) && m.attachments.length > 0)
-                  ) {
-                    return null;
-                  }
+          return (
+            <ChatFeed
+              testId="hub-message-feed"
+              layout="standard"
+              safeArea
+              scrollRef={feedScrollRef}
+              resetKey={feedResetKey}
+              stickToBottom
+              showJumpToBottom
+              jumpToBottomLabel={isRu ? 'В самый низ' : 'Jump to latest'}
+              loading={loadingMessages && messages.length === 0 && !sending}
+              streaming={
+                showStreamingPill
+                  ? { label: formatTurnPhaseLabel(typingPhase, isRu) }
+                  : false
+              }
+              ariaLabel={selectedConv?.title || t('chat.title')}
+              emptyState={
+                <div
+                  data-testid="hub-chat-welcome"
+                  className="w-full flex-1 flex flex-col justify-center py-4 sm:py-8"
+                >
+                  <HiveHome
+                    canReleaseHere={canReleaseOnThisDevice()}
+                    userName={userName}
+                    greetingName={userName}
+                    residents={hiveResidents}
+                    gates={pendingConfirmations}
+                    busyGateId={pendingGateId}
+                    onDecide={onDecideConfirmation}
+                  />
+                </div>
+              }
+            >
+              {hasFeedNodes ? (
+                <>
+                  {messages.map((m, idx) => {
+                    const isUser = m.role === 'user';
+                    const isAssistant = !isUser;
+                    const pos = getGroupPosition(messages, idx);
+                    const showAvatar = isAssistant && (pos === 'last' || pos === 'single');
+                    const showTimestamp = pos === 'last' || pos === 'single';
+                    const radius = getBubbleRadius(isUser ? 'user' : 'assistant', pos);
+                    const gap = pos === 'first' || pos === 'single' ? 'mt-2' : 'mt-0.5';
+                    const time = m.created_at ? formatIsoShort(m.created_at) : '';
+                    const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
 
-                  return (
-                    <React.Fragment key={m.id || `msg_${idx}`}>
-                      {isAssistant && guideEntries.length > 0 && (
-                        <div className="flex flex-col gap-1.5 mt-2" data-testid="hub-guide-stream">
-                          {guideEntries.map((g) => (
-                            <div key={g.id} className="flex justify-start">
-                              <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
-                                <div className="mb-0.5">
-                                  <WebbeeAvatar size="sm" />
-                                </div>
-                              </div>
-                              <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
-                                <GuideMessageBubble
-                                  text={g.text || ''}
-                                  isRu={isRu}
-                                  phase={g.phase || g.guideKind}
+                    if (isAgentMessage(m.content, m.surface)) {
+                      return (
+                        <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
+                          <AgentMessageCard content={m.content || ''} time={time} />
+                        </ChatFeedItemWrapper>
+                      );
+                    }
+
+                    const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
+                    const savedEntries = isAssistant
+                      ? mergeActivityEntries(
+                          m.id ? turnActivityByMsgId[m.id] : undefined,
+                          persistedEntries
+                        )
+                      : [];
+                    const cleanedRemote = isAssistant
+                      ? cleanRemoteAgentMessage(m, Boolean(observedAgent))
+                      : null;
+                    const displayContent = cleanedRemote ? cleanedRemote.cleanText : m.content || '';
+                    const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
+                    const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
+                    const stepEntries =
+                      cleanedRemote && cleanedRemote.steps.length > 0
+                        ? [...baseSteps, ...cleanedRemote.steps]
+                        : baseSteps;
+                    if (cleanedRemote?.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
+                      return null;
+                    }
+                    if (
+                      isAssistant &&
+                      !displayContent.trim() &&
+                      stepEntries.length === 0 &&
+                      guideEntries.length === 0 &&
+                      !(Array.isArray(m.attachments) && m.attachments.length > 0)
+                    ) {
+                      return null;
+                    }
+
+                    const attachmentItems: ChatAttachmentChipItem[] = Array.isArray(m.attachments)
+                      ? m.attachments.map((att, aIdx) => ({
+                          id: `${att.file_id || att.name}_${aIdx}`,
+                          name: att.name,
+                          icon: <Paperclip className="h-3 w-3 shrink-0" />,
+                        }))
+                      : [];
+
+                    const userSplit = isUser ? splitLocalFolderNote(m.content || '') : null;
+                    const userCustomContent =
+                      isUser && userSplit?.folder ? (
+                        <div className="flex flex-col gap-1.5 min-w-0">
+                          <div className="imp-user-folder-chip">📁 {userSplit.folder}</div>
+                          {userSplit.text.trim().length > 0 && (
+                            <div className="imp-user-markdown">
+                              <UiMarkdown content={userSplit.text} />
+                            </div>
+                          )}
+                        </div>
+                      ) : undefined;
+
+                    const hasMergedActivity =
+                      isAssistant &&
+                      ((m.id && (turnActivityByMsgId[m.id]?.length ?? 0) > 0) ||
+                        persistedEntries.length > 0);
+                    const showLegacyActions =
+                      isAssistant && !hasMergedActivity && isLastMessage && lastTurnActions.length > 0;
+
+                    const extraNode =
+                      attachmentItems.length > 0 || showLegacyActions ? (
+                        <>
+                          {attachmentItems.length > 0 && (
+                            <ChatAttachmentChips
+                              items={attachmentItems}
+                              align={isUser ? 'end' : 'start'}
+                            />
+                          )}
+                          {showLegacyActions && (
+                            <div className="mt-1.5 pt-1 border-t border-hair">
+                              <button
+                                type="button"
+                                onClick={() => setActivityExpanded((v) => !v)}
+                                className="inline-flex items-center gap-1 text-xs text-muted hover:text-body transition-colors"
+                              >
+                                <Zap className="h-3 w-3 text-warning" />
+                                <span>
+                                  {lastTurnActions.length}{' '}
+                                  {isRu
+                                    ? lastTurnActions.length === 1
+                                      ? 'действие'
+                                      : 'действия'
+                                    : lastTurnActions.length === 1
+                                      ? 'action'
+                                      : 'actions'}
+                                </span>
+                                <ChevronRight
+                                  className={`h-3 w-3 transition-transform ${
+                                    activityExpanded ? 'rotate-90' : ''
+                                  }`}
                                 />
-                              </div>
+                              </button>
+                              {activityExpanded && (
+                                <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
+                                  {lastTurnActions.map((act) => (
+                                    <span
+                                      key={act.id}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-mono text-muted imp-cowork-pill"
+                                    >
+                                      <Wrench className="h-2.5 w-2.5 text-primary" />
+                                      <span>{act.tool}</span>
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </div>
-                          ))}
-                        </div>
-                      )}
-                      <div
-                        className={`flex ${isUser ? 'justify-end' : 'justify-start'} ${
-                          isAssistant && guideEntries.length > 0 ? 'mt-1' : gap
-                        }`}
-                      >
-                      {isAssistant && (
-                        <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
-                          {showAvatar && (
-                            <div className="mb-0.5">
-                              <WebbeeAvatar size="sm" />
+                          )}
+                        </>
+                      ) : undefined;
+
+                    const usageLine = isAssistant
+                      ? chargedLineOf(m as unknown as Parameters<typeof chargedLineOf>[0], isRu)
+                      : null;
+                    const authorLabel = isSharedThread ? resolveMessageAuthorLabel(m) : undefined;
+                    const surfaceBadge = m.surface
+                      ? (m.surface as ChatMessageSurface)
+                      : undefined;
+
+                    const footerNode =
+                      showTimestamp || usageLine || isAssistant || (isLastMessage && latestChips.length > 0) ? (
+                        <div className="flex flex-col gap-1.5 min-w-0">
+                          {(showTimestamp || usageLine || isAssistant) && (
+                            <div
+                              className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-subtle ${
+                                isUser ? 'justify-end' : 'justify-start'
+                              }`}
+                            >
+                              {showTimestamp && m.surface && (
+                                <span>{getChannelLabel({ surface: m.surface }, isRu)}</span>
+                              )}
+                              {showTimestamp && m.surface && time && <span>·</span>}
+                              {showTimestamp && time && <span className="tabular-nums">{time}</span>}
+                              {usageLine && (
+                                <span
+                                  data-testid="turn-charged-usage"
+                                  className="tabular-nums text-subtle"
+                                  title={isRu ? 'Ход по записям списания' : 'This turn as charged'}
+                                >
+                                  · {usageLine}
+                                </span>
+                              )}
+                              {isAssistant && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleShareMessage(m)}
+                                  className="inline-flex items-center gap-1 text-muted hover:text-body transition-colors"
+                                  title={isRu ? 'Поделиться' : 'Share'}
+                                  aria-label={isRu ? 'Поделиться' : 'Share'}
+                                >
+                                  <Share2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                          {isLastMessage && latestChips.length > 0 && (
+                            <div
+                              data-testid="hub-suggested-chips"
+                              className="flex flex-wrap gap-1.5"
+                              role="group"
+                              aria-label={isRu ? 'Быстрые ответы' : 'Suggested replies'}
+                            >
+                              {latestChips.map((chip, cIdx) => (
+                                <button
+                                  key={`${chip.label}-${cIdx}`}
+                                  type="button"
+                                  onClick={() => void handleSendText(chip.send)}
+                                  className="chip inline-flex items-center gap-1.5 px-3 py-1 text-xs text-body transition-all active:scale-95"
+                                >
+                                  {chip.n !== null && (
+                                    <span
+                                      data-step-badge
+                                      aria-hidden="true"
+                                      className="badge badge-primary inline-flex items-center justify-center w-4 h-4 p-0 text-2xs font-semibold"
+                                    >
+                                      {chip.n}
+                                    </span>
+                                  )}
+                                  <span>{chip.label}</span>
+                                </button>
+                              ))}
                             </div>
                           )}
                         </div>
-                      )}
+                      ) : undefined;
 
-                      <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
-                        <div
-                          className={`group relative px-3.5 py-2.5 text-sm leading-relaxed ${radius} ${
-                            isUser
-                              ? 'fill-primary'
-                              : 'surface border text-body'
-                          }`}
-                        >
-                          {isAssistant && (
-                            <div className="opacity-85 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity absolute -top-3 right-2 flex items-center gap-0.5 surface-overlay px-1 py-0.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  navigator.clipboard?.writeText(m.content || '').catch(() => {});
-                                  setCopiedMsgId(m.id);
-                                  setTimeout(() => setCopiedMsgId(null), 1500);
-                                }}
-                                className="p-1 text-muted hover:text-body"
-                                title={isRu ? 'Копировать' : 'Copy'}
-                              >
-                                {copiedMsgId === m.id ? (
-                                  <Check className="h-3 w-3 text-success" />
-                                ) : (
-                                  <Copy className="h-3 w-3" />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleShareMessage(m)}
-                                className="p-1 rounded text-muted hover:text-body"
-                                title={isRu ? 'Поделиться' : 'Share'}
-                              >
-                                <Share2 className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleSpeakMessage(m.id, m.content || '')}
-                                className="p-1 rounded text-muted hover:text-body"
-                                title={t('chat.voice_speak')}
-                              >
-                                <Volume2 className="h-3 w-3" />
-                              </button>
-                            </div>
-                          )}
-
-                          {!isUser && stepEntries.length > 0 && (
-                            <div className="mb-2 pb-2 border-b border-hair/60">
+                    return (
+                      <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
+                        {isAssistant && guideEntries.length > 0 && (
+                          <div className="flex flex-col gap-1.5 mb-1.5" data-testid="hub-guide-stream">
+                            {guideEntries.map((g) => (
+                              <GuideMessageBubble
+                                key={g.id}
+                                text={g.text || ''}
+                                isRu={isRu}
+                                phase={g.phase || g.guideKind}
+                              />
+                            ))}
+                          </div>
+                        )}
+                        <ChatBubble
+                          role={isUser ? 'user' : 'assistant'}
+                          content={isUser ? userSplit?.text || m.content || '' : displayContent}
+                          userContent={userCustomContent}
+                          radiusClass={radius}
+                          showAvatar={showAvatar}
+                          gapClass={isAssistant && guideEntries.length > 0 ? 'mt-1' : gap}
+                          speaking={isAssistant && speakingMsgId === m.id}
+                          onSpeak={
+                            isAssistant
+                              ? () => void handleSpeakMessage(m.id, displayContent || m.content || '')
+                              : undefined
+                          }
+                          speakLabel={t('chat.voice_speak')}
+                          authorLabel={authorLabel}
+                          surfaceBadge={isSharedThread ? surfaceBadge : undefined}
+                          above={
+                            isAssistant && stepEntries.length > 0 ? (
                               <TurnActivityBlock
                                 entries={stepEntries}
                                 isRu={isRu}
                                 live={false}
                               />
-                            </div>
-                          )}
+                            ) : undefined
+                          }
+                          extra={extraNode}
+                          footer={footerNode}
+                          isLast={isLastMessage}
+                        />
+                      </ChatFeedItemWrapper>
+                    );
+                  })}
 
-                          {isUser ? (
-                            (() => {
-                              const { folder, text } = splitLocalFolderNote(m.content || '');
-                              return (
-                                <>
-                                  {folder && (
-                                    <div className="imp-user-folder-chip">
-                                      📁 {folder}
-                                    </div>
-                                  )}
-                                  {text.trim().length > 0 && (
-                                    <div className="imp-user-markdown text-[13.5px]">
-                                      <UiMarkdown content={text} />
-                                    </div>
-                                  )}
-                                </>
-                              );
-                            })()
-                          ) : displayContent.trim().length > 0 ? (
-                            <div className="text-[13.5px]">
-                              <UiMarkdown content={displayContent} />
-                            </div>
-                          ) : null}
+                  {/* Live Guide Dialogue Replies + Streaming Assistant Bubble */}
+                  {sending && liveGuideEntries.length > 0 && (
+                    <ChatFeedItemWrapper testId="hub-live-guide-stream">
+                      <div className="flex flex-col gap-1.5">
+                        {liveGuideEntries.map((g, gIdx) => (
+                          <GuideMessageBubble
+                            key={g.id}
+                            text={g.text || ''}
+                            isRu={isRu}
+                            phase={g.phase || g.guideKind}
+                            live={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
+                          />
+                        ))}
+                      </div>
+                    </ChatFeedItemWrapper>
+                  )}
 
-                          {Array.isArray(m.attachments) && m.attachments.length > 0 && (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {m.attachments.map((att, aIdx) => (
+                  {sending && (streamingText.trim() || liveStepEntries.length > 0 || liveActions.length > 0) && (
+                    <ChatFeedItemWrapper>
+                      <ChatBubble
+                        role="assistant"
+                        content={streamingText.trim()}
+                        showAvatar
+                        isLast
+                        above={
+                          liveStepEntries.length > 0 ? (
+                            <TurnActivityBlock
+                              entries={liveStepEntries}
+                              isRu={isRu}
+                              live
+                              phase={typingPhase}
+                              defaultOpen
+                            />
+                          ) : undefined
+                        }
+                        extra={
+                          liveStepEntries.length === 0 && liveActions.length > 0 ? (
+                            <div className="mt-2 pt-1.5 border-t border-hair flex flex-wrap gap-1.5">
+                              {liveActions.map((act) => (
                                 <span
-                                  key={`${att.file_id || att.name}_${aIdx}`}
-                                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] ${
-                                    isUser
-                                      ? 'imp-user-attach-chip'
-                                      : 'bg-app border border-hair text-muted'
-                                  }`}
+                                  key={act.id}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-mono text-muted imp-cowork-pill"
                                 >
-                                  <Paperclip className="h-3 w-3 shrink-0" />
-                                  <span className="truncate max-w-[160px]">{att.name}</span>
+                                  <Wrench className="h-2.5 w-2.5 text-primary" />
+                                  <span>{act.tool}</span>
                                 </span>
                               ))}
                             </div>
-                          )}
-
-                          {!isUser && (() => {
-                            const hasMergedActivity =
-                              (m.id && (turnActivityByMsgId[m.id]?.length ?? 0) > 0) ||
-                              extractPersistedMessageActivity(m).length > 0;
-                            if (!hasMergedActivity && isLastMessage && lastTurnActions.length > 0) {
-                              return (
-                                <div className="mt-1.5 pt-1 border-t border-hair/60">
-                                  <button
-                                    type="button"
-                                    onClick={() => setActivityExpanded((v) => !v)}
-                                    className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-body transition-colors"
-                                  >
-                                    <Zap className="h-3 w-3 text-warning" />
-                                    <span>
-                                      {lastTurnActions.length}{' '}
-                                      {isRu
-                                        ? lastTurnActions.length === 1
-                                          ? 'действие'
-                                          : 'действия'
-                                        : lastTurnActions.length === 1
-                                          ? 'action'
-                                          : 'actions'}
-                                    </span>
-                                    <ChevronRight
-                                      className={`h-3 w-3 transition-transform ${
-                                        activityExpanded ? 'rotate-90' : ''
-                                      }`}
-                                    />
-                                  </button>
-                                  {activityExpanded && (
-                                    <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
-                                      {lastTurnActions.map((act) => (
-                                        <span
-                                          key={act.id}
-                                          className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2 py-0.5 text-[11px] font-mono text-muted"
-                                        >
-                                          <Wrench className="h-2.5 w-2.5 text-primary" />
-                                          <span>{act.tool}</span>
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            }
-                            return null;
-                          })()}
-                        </div>
-
-                        {showTimestamp && (time || m.surface) && (
-                          <div
-                            className={`mt-1 flex items-center gap-1.5 text-[10px] text-subtle ${
-                              isUser ? 'justify-end pr-1' : 'justify-start pl-1'
-                            }`}
-                          >
-                            {m.surface && <span>{getChannelLabel({ surface: m.surface }, isRu)}</span>}
-                            {m.surface && time && <span>·</span>}
-                            {time && <span className="tabular-nums">{time}</span>}
-                          </div>
-                        )}
-
-                        {!isUser && (() => {
-                          const usageLine = chargedLineOf(m as unknown as Parameters<typeof chargedLineOf>[0], isRu);
-                          return usageLine ? (
-                            <div
-                              data-testid="turn-charged-usage"
-                              className="mt-0.5 pl-1 text-[10px] tabular-nums text-subtle"
-                              title={isRu ? 'Ход по записям списания' : 'This turn as charged'}
-                            >
-                              {usageLine}
-                            </div>
-                          ) : null;
-                        })()}
-
-                        {isLastMessage && latestChips.length > 0 && (
-                          <div
-                            data-testid="hub-suggested-chips"
-                            className="mt-2 flex flex-wrap gap-1.5"
-                            role="group"
-                            aria-label={isRu ? 'Быстрые ответы' : 'Suggested replies'}
-                          >
-                            {latestChips.map((chip, cIdx) => (
-                              <button
-                                key={`${chip.label}-${cIdx}`}
-                                type="button"
-                                onClick={() => void handleSendText(chip.send)}
-                                className="chip inline-flex items-center gap-1.5 px-3 py-1 text-xs text-body transition-all active:scale-95"
-                              >
-                                {chip.n !== null && (
-                                  <span
-                                    data-step-badge
-                                    aria-hidden="true"
-                                    className="badge badge-primary inline-flex items-center justify-center w-4 h-4 p-0 text-2xs font-semibold"
-                                  >
-                                    {chip.n}
-                                  </span>
-                                )}
-                                <span>{chip.label}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                    </React.Fragment>
-                  );
-                })}
-
-                {/* Live Guide Dialogue Replies + Streaming Assistant Bubble */}
-                {sending && (() => {
-                  const liveGuideEntries = liveActivityEntries.filter(
-                    (e) => e.kind === 'guide' && e.text?.trim()
-                  );
-                  const liveStepEntries = liveActivityEntries.filter((e) => e.kind !== 'guide');
-                  return (
-                    <>
-                      {liveGuideEntries.length > 0 && (
-                        <div className="flex flex-col gap-1.5 mt-2" data-testid="hub-live-guide-stream">
-                          {liveGuideEntries.map((g, gIdx) => (
-                            <div key={g.id} className="flex justify-start">
-                              <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
-                                <div className="mb-0.5">
-                                  <WebbeeAvatar
-                                    size="sm"
-                                    pulsing={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
-                                  />
-                                </div>
-                              </div>
-                              <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
-                                <GuideMessageBubble
-                                  text={g.text || ''}
-                                  isRu={isRu}
-                                  phase={g.phase || g.guideKind}
-                                  live={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
-                                />
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                      <div className="flex justify-start mt-1.5">
-                        <div className="w-8 shrink-0 hidden sm:flex items-end justify-center mr-1">
-                          <div className="mb-0.5">
-                            <WebbeeAvatar size="sm" pulsing />
-                          </div>
-                        </div>
-                        <div className="flex flex-col max-w-[90%] sm:max-w-[82%] md:max-w-[75%]">
-                          <div className="rounded-2xl rounded-bl-sm bg-panel border border-hair px-3.5 py-2.5 text-sm text-body">
-                            {(liveStepEntries.length > 0 || !streamingText.trim()) && (
-                              <div className={streamingText.trim() ? 'mb-2 pb-2 border-b border-hair/60' : ''}>
-                                {liveStepEntries.length > 0 ? (
-                                  <TurnActivityBlock
-                                    entries={liveStepEntries}
-                                    isRu={isRu}
-                                    live
-                                    phase={typingPhase}
-                                    defaultOpen
-                                  />
-                                ) : (
-                                  <div className="flex items-center gap-2 text-xs text-muted py-0.5">
-                                    <span className="flex items-center gap-1" aria-hidden="true">
-                                      <span className="typing-dot" />
-                                      <span className="typing-dot" />
-                                      <span className="typing-dot" />
-                                    </span>
-                                    <span>{formatTurnPhaseLabel(typingPhase, isRu)}</span>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                            {streamingText.trim() && (
-                              <div className="text-[13.5px]">
-                                <UiMarkdown content={streamingText} />
-                              </div>
-                            )}
-                            {liveStepEntries.length === 0 && liveActions.length > 0 && (
-                              <div className="mt-2 pt-1.5 border-t border-hair/60 flex flex-wrap gap-1.5">
-                                {liveActions.map((act) => (
-                                  <span
-                                    key={act.id}
-                                    className="inline-flex items-center gap-1 rounded-md border border-hair bg-app px-2 py-0.5 text-[10px] font-mono text-muted"
-                                  >
-                                    <Wrench className="h-2.5 w-2.5 text-primary" />
-                                    <span>{act.tool}</span>
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </>
-                  );
-                })()}
-              </div>
-            )}
-
-            <div ref={feedEndRef} />
-          </div>
-        </div>
-
-        {/* Floating Scroll-to-Bottom Button when user scrolled up in history */}
-        {showScrollToBottom && (
-          <button
-            type="button"
-            data-testid="chat-scroll-to-bottom"
-            onClick={() => {
-              stickToBottomRef.current = true;
-              setShowScrollToBottom(false);
-              scrollFeedToBottom('smooth');
-            }}
-            aria-label={isRu ? 'В самый низ' : 'Scroll to bottom'}
-            title={isRu ? 'В самый низ' : 'Scroll to bottom'}
-            className="absolute right-4 bottom-3 z-20 inline-flex h-11 w-11 items-center justify-center rounded-full border border-hair bg-panel/95 text-body shadow-lg backdrop-blur-md transition-all hover:border-[var(--imp-color-primary)] hover:text-primary active:scale-95"
-          >
-            <ArrowDown className="h-4.5 w-4.5" />
-          </button>
-        )}
-        </div>
+                          ) : undefined
+                        }
+                      />
+                    </ChatFeedItemWrapper>
+                  )}
+                </>
+              ) : null}
+            </ChatFeed>
+          );
+        })()}
 
         {/* Compact Remote Agent Status Banner (only when explicitly inspecting an agent — never duplicates the prompt input) */}
         {observedAgent && (
@@ -3604,13 +3735,24 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             pendingGate={observedAgentGate}
             poking={pokingAgentId === observedAgent.id}
             decidingGate={Boolean(observedAgentGate && pendingGateId === observedAgentGate.confirmation_id)}
-            onWake={(sessionId) => handlePokeSidebarAgent(sessionId)}
+            onWake={(sessionId) =>
+              handlePokeSidebarAgent(
+                sessionId,
+                undefined,
+                resolveCrossAccountOwnerId(observedAgent)
+              )
+            }
             onRefresh={_onRefreshLiveAgents}
             onShareAgent={(ag) =>
               setShareAccessTarget({
                 resourceType: 'agent',
                 resourceId: ag.id,
                 title: resolveDesktopAgentName(ag),
+                access: ag.resource_access ?? null,
+                ownerId: ag.owner_id ?? null,
+                ownerLabel: ag.owner_label ?? null,
+                myRight: ag.access_right ?? null,
+                shared: Boolean(ag.shared),
               })
             }
             onClose={() => setSelectedAgentId(null)}
@@ -3629,7 +3771,23 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           />
         )}
 
-        {/* Canonical Floating Composer Island (1:1 Desktop WorkspaceComposerIsland, single bottom row) */}
+        {/* Canonical Floating Composer Island — strictly gated by access.capabilities (write / poke) */}
+        {!canWriteActiveThread ? (
+          <div
+            data-testid="chat-readonly-banner"
+            className="mx-3 mb-3 px-4 py-3 text-center imp-cowork-readonly"
+          >
+            <div className="text-xs font-semibold text-body">
+              {isRu ? 'Только просмотр' : 'View only'}
+              {activeThreadAccess?.owner_label ? ` · ${activeThreadAccess.owner_label}` : ''}
+            </div>
+            <div className="text-muted mt-0.5 imp-cowork-submeta">
+              {isRu
+                ? 'У вас права просмотра этого ресурса. Отправка сообщений и управление отключены.'
+                : 'You have view-only access to this resource. Messaging and steering are disabled.'}
+            </div>
+          </div>
+        ) : (
         <MobileComposerIsland
           value={draftText}
           onChange={setDraftText}
@@ -3652,7 +3810,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                   surface: clientSurface,
                 },
               ]);
-              void handlePokeSidebarAgent(observedAgent.id, trimmed);
+              void handlePokeSidebarAgent(
+                observedAgent.id,
+                trimmed,
+                resolveCrossAccountOwnerId(observedAgent)
+              );
               return;
             }
             void submitDraft();
@@ -3792,7 +3954,88 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           stopLabel={t('chat.stop')}
           testId="ws-composer-island"
         />
+        )}
       </div>
+
+      {/* Unified Shared With Me Sheet (GET /v1/shared-with-me + accept/decline/open) */}
+      <MobileSharedWithMeSheet
+        open={sharedWithMeOpen}
+        isRu={isRu}
+        onClose={() => setSharedWithMeOpen(false)}
+        onChanged={() => {
+          void loadCloudShares();
+          void loadConversations();
+          _onRefreshLiveAgents?.();
+        }}
+        onOpenResource={(item: SharedWithMeItem) => {
+          setSharedWithMeOpen(false);
+          if (item.resource_type === 'conversation') {
+            const existing = conversations.find((c) => c.id === item.resource_id);
+            if (existing) {
+              setSelectedAgentId(null);
+              setSelectedConv(existing);
+            } else {
+              void loadConversations(item.resource_id);
+            }
+          } else if (item.resource_type === 'project') {
+            const proj = projectsState.projects.find((p) => p.id === item.resource_id);
+            if (proj) {
+              setSelectedProjectId(proj.id);
+              setProjectFilesTarget(proj);
+            } else {
+              setSelectedProjectId(item.resource_id);
+              setDrawerOpen(true);
+            }
+          } else if (item.resource_type === 'agent') {
+            const ag = realLiveAgents.find(
+              (a) => a.id === item.resource_id || a.conversation_id === item.resource_id
+            );
+            if (ag) {
+              handleSelectSidebarAgent(ag);
+            } else {
+              _onRefreshLiveAgents?.();
+            }
+          } else if (item.resource_type === 'file') {
+            void (async () => {
+              try {
+                const { fetchFileContent } = await import('../../lib/files');
+                const dl = await fetchFileContent(item.resource_id, {
+                  ownerId: item.owner_id,
+                });
+                if (!dl.ok || !dl.blob) {
+                  setError(dl.error || (isRu ? 'Не удалось открыть файл' : 'Failed to open file'));
+                  return;
+                }
+                const url = URL.createObjectURL(dl.blob);
+                window.open(url, '_blank', 'noopener,noreferrer');
+                setTimeout(() => URL.revokeObjectURL(url), 60_000);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              }
+            })();
+          }
+        }}
+      />
+
+      {/* Mobile Project Files Sheet (GET /v1/files + /v1/projects/{pid}/sources* with owner_id) */}
+      <MobileProjectFilesSheet
+        open={Boolean(projectFilesTarget)}
+        project={projectFilesTarget}
+        isRu={isRu}
+        onClose={() => setProjectFilesTarget(null)}
+        onShareFile={(file) => {
+          setProjectFilesTarget(null);
+          setShareAccessTarget({
+            resourceType: 'file',
+            resourceId: file.file_id,
+            title: file.filename || file.name || file.file_id,
+            access: file.access ?? null,
+            ownerId: file.owner_id ?? projectFilesTarget?.owner_id ?? null,
+            ownerLabel: file.owner_label ?? projectFilesTarget?.owner_label ?? null,
+            shared: Boolean(file.access && file.access.kind !== 'own'),
+          });
+        }}
+      />
 
       {/* Centralized Sharing & Access Sheet (view who has access, grant/update/revoke, create share link) */}
       <MobileShareAccessSheet
@@ -3803,6 +4046,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         onClose={() => setShareAccessTarget(null)}
         onChanged={() => {
           void loadCloudShares();
+          void loadProjectMemberCounts(projectsStateRef.current.projects);
           void loadConversations();
         }}
         onExportTranscript={

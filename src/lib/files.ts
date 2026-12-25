@@ -11,8 +11,9 @@
 // (`receive_files`) when talking to a gateway build where `/v1/files` is not mounted yet (404/405/501).
 
 import { api, DEFAULT_GATEWAY_URL } from './api';
+import { normalizeResourceAccess } from './access';
 import { applyBrowserAuthHeader, gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
-import type { ChatAttachmentRef, ChatFileUploadResult, FileRef } from '../types';
+import type { ChatAttachmentRef, ChatFileUploadResult, FileRef, ResourceAccess } from '../types';
 
 export const MAX_UNIFIED_FILE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB on /v1/files
 export const MAX_LEGACY_FILE_READER_BYTES = 29 * 1024 * 1024; // 29 MB legacy file-reader limit
@@ -25,7 +26,52 @@ export interface UnifiedFileUploadInput {
   data_base64?: string;
   purpose?: string;
   conversation_id?: string;
+  project_id?: string;
+  owner_id?: string;
   user_id?: string;
+}
+
+export interface FileQueryOptions {
+  baseUrl?: string;
+  token?: string | null;
+  ownerId?: string | null;
+}
+
+export interface UnifiedFileListOptions extends FileQueryOptions {
+  projectId?: string | null;
+  conversationId?: string | null;
+  limit?: number;
+}
+
+export interface UnifiedFileListResult {
+  ok: boolean;
+  status: number;
+  files: FileRef[];
+  unsupported?: boolean;
+  error?: string;
+}
+
+export interface ProjectSourceInfo {
+  id: string;
+  name: string;
+  kind: string;
+  status?: string;
+  readonly?: boolean;
+  owner_id?: string | null;
+  access?: ResourceAccess | null;
+}
+
+export interface ProjectSourceFileEntry {
+  path: string;
+  name: string;
+  kind: 'file' | 'dir';
+  size_bytes?: number;
+  mime_type?: string;
+  updated_at?: string | null;
+  file_id?: string | null;
+  owner_id?: string | null;
+  owner_label?: string | null;
+  access?: ResourceAccess | null;
 }
 
 export interface UnifiedFileUploadOptions {
@@ -196,7 +242,13 @@ export function normalizeFileRef(
     null;
   const sha256 = asNonEmptyString(obj.sha256) ?? null;
   const status = asNonEmptyString(obj.status) ?? 'ready';
+  const access = normalizeResourceAccess(obj.access ?? root.access);
+  const ownerId = asNonEmptyString(obj.owner_id) ?? access?.owner_id ?? null;
+  const ownerLabel = asNonEmptyString(obj.owner_label) ?? access?.owner_label ?? null;
 
+  const projectId = asNonEmptyString(obj.project_id);
+  const conversationId = asNonEmptyString(obj.conversation_id);
+  const createdAt = asNonEmptyString(obj.created_at);
   return {
     file_id: fileId,
     document_id: documentId,
@@ -205,6 +257,12 @@ export function normalizeFileRef(
     size_bytes: sizeBytes,
     sha256,
     status,
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(conversationId ? { conversation_id: conversationId } : {}),
+    ...(ownerId ? { owner_id: ownerId } : {}),
+    ...(ownerLabel ? { owner_label: ownerLabel } : {}),
+    ...(createdAt ? { created_at: createdAt } : {}),
+    ...(access ? { access } : {}),
     name: filename,
     size: sizeBytes,
   };
@@ -311,8 +369,15 @@ export async function uploadFile(
         form.append('mime_type', mime);
         if (input.purpose) form.append('purpose', input.purpose);
         if (input.conversation_id) form.append('conversation_id', input.conversation_id);
+        if (input.project_id) form.append('project_id', input.project_id);
+        if (input.owner_id) form.append('owner_id', input.owner_id);
 
-        const resp = await gatewayFetch(`${baseUrl}/v1/files`, {
+        const uploadQuery = new URLSearchParams();
+        if (input.owner_id && input.owner_id.trim()) {
+          uploadQuery.set('owner_id', input.owner_id.trim());
+        }
+        const uploadQs = uploadQuery.toString() ? `?${uploadQuery.toString()}` : '';
+        const resp = await gatewayFetch(`${baseUrl}/v1/files${uploadQs}`, {
           method: 'POST',
           headers: authHeaders(token, { Accept: 'application/json' }),
           body: form,
@@ -449,12 +514,63 @@ export async function uploadFile(
   };
 }
 
+function appendOwnerQuery(path: string, ownerId?: string | null): string {
+  const cleanOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : '';
+  if (!cleanOwner) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}owner_id=${encodeURIComponent(cleanOwner)}`;
+}
+
+/**
+ * GET /v1/files — lists files filtered by project_id, conversation_id, and/or owner_id.
+ */
+export async function listFiles(
+  options: UnifiedFileListOptions = {}
+): Promise<UnifiedFileListResult> {
+  const baseUrl = resolveBaseUrl(options.baseUrl);
+  const token = resolveToken(options.token);
+  const params = new URLSearchParams();
+  if (options.projectId && options.projectId.trim()) {
+    params.set('project_id', options.projectId.trim());
+  }
+  if (options.conversationId && options.conversationId.trim()) {
+    params.set('conversation_id', options.conversationId.trim());
+  }
+  if (options.ownerId && options.ownerId.trim()) {
+    params.set('owner_id', options.ownerId.trim());
+  }
+  if (typeof options.limit === 'number' && options.limit > 0) {
+    params.set('limit', String(Math.round(options.limit)));
+  }
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const resp = await gatewayFetch(`${baseUrl}/v1/files${qs}`, {
+    method: 'GET',
+    headers: authHeaders(token, { Accept: 'application/json' }),
+  });
+  if (isUnsupportedRouteStatus(resp.status)) {
+    return { ok: false, status: resp.status, files: [], unsupported: true, error: `HTTP ${resp.status}` };
+  }
+  const payload = asRecord(await resp.json().catch(() => ({})));
+  if (!resp.ok) {
+    return { ok: false, status: resp.status, files: [], error: extractGatewayError(payload, resp.status) };
+  }
+  const rawList = Array.isArray(payload.files)
+    ? payload.files
+    : Array.isArray(payload.items)
+      ? payload.items
+      : [];
+  const files = rawList
+    .map((item) => normalizeFileRef(item))
+    .filter((item): item is FileRef => item !== null);
+  return { ok: true, status: resp.status, files };
+}
+
 /**
  * GET /v1/files/{file_id} — fetches canonical FileRef metadata.
  */
 export async function getFileMetadata(
   fileId: string,
-  options: { baseUrl?: string; token?: string | null } = {}
+  options: FileQueryOptions = {}
 ): Promise<{ ok: boolean; status: number; file?: FileRef; unsupported?: boolean; error?: string }> {
   const id = fileId.trim();
   if (!id) {
@@ -462,7 +578,8 @@ export async function getFileMetadata(
   }
   const baseUrl = resolveBaseUrl(options.baseUrl);
   const token = resolveToken(options.token);
-  const resp = await gatewayFetch(`${baseUrl}/v1/files/${encodeURIComponent(id)}`, {
+  const url = appendOwnerQuery(`${baseUrl}/v1/files/${encodeURIComponent(id)}`, options.ownerId);
+  const resp = await gatewayFetch(url, {
     method: 'GET',
     headers: authHeaders(token, { Accept: 'application/json' }),
   });
@@ -485,7 +602,7 @@ export async function getFileMetadata(
  */
 export async function fetchFileContent(
   fileId: string,
-  options: { baseUrl?: string; token?: string | null } = {}
+  options: FileQueryOptions = {}
 ): Promise<UnifiedFileContentResult> {
   const id = fileId.trim();
   if (!id) {
@@ -493,7 +610,8 @@ export async function fetchFileContent(
   }
   const baseUrl = resolveBaseUrl(options.baseUrl);
   const token = resolveToken(options.token);
-  const resp = await gatewayFetch(`${baseUrl}/v1/files/${encodeURIComponent(id)}/content`, {
+  const url = appendOwnerQuery(`${baseUrl}/v1/files/${encodeURIComponent(id)}/content`, options.ownerId);
+  const resp = await gatewayFetch(url, {
     method: 'GET',
     headers: authHeaders(token, { Accept: '*/*' }),
     responseBase64: true,
@@ -526,7 +644,7 @@ export async function fetchFileContent(
  */
 export async function createSignedFileUrl(
   fileId: string,
-  options: { ttlSeconds?: number; baseUrl?: string; token?: string | null } = {}
+  options: FileQueryOptions & { ttlSeconds?: number } = {}
 ): Promise<UnifiedFileSignedUrlResult> {
   const id = fileId.trim();
   if (!id) {
@@ -538,7 +656,8 @@ export async function createSignedFileUrl(
   if (typeof options.ttlSeconds === 'number' && options.ttlSeconds > 0) {
     body.ttl_seconds = Math.round(options.ttlSeconds);
   }
-  const resp = await gatewayFetch(`${baseUrl}/v1/files/${encodeURIComponent(id)}/signed-url`, {
+  const url = appendOwnerQuery(`${baseUrl}/v1/files/${encodeURIComponent(id)}/signed-url`, options.ownerId);
+  const resp = await gatewayFetch(url, {
     method: 'POST',
     headers: authHeaders(token, {
       'Content-Type': 'application/json',
@@ -553,12 +672,12 @@ export async function createSignedFileUrl(
   if (!resp.ok) {
     return { ok: false, status: resp.status, error: extractGatewayError(payload, resp.status) };
   }
-  const url =
+  const signedUrl =
     asNonEmptyString(payload.url) ??
     asNonEmptyString(payload.signed_url) ??
     asNonEmptyString(asRecord(payload.data).url) ??
     asNonEmptyString(asRecord(payload.data).signed_url);
-  if (!url) {
+  if (!signedUrl) {
     return { ok: false, status: resp.status, error: 'Gateway signed-url response missing url' };
   }
   const rawExp = payload.expires_at ?? asRecord(payload.data).expires_at;
@@ -567,7 +686,7 @@ export async function createSignedFileUrl(
   return {
     ok: true,
     status: resp.status,
-    url,
+    url: signedUrl,
     expires_at: expiresAt,
   };
 }
@@ -577,7 +696,7 @@ export async function createSignedFileUrl(
  */
 export async function deleteFile(
   fileId: string,
-  options: { baseUrl?: string; token?: string | null } = {}
+  options: FileQueryOptions = {}
 ): Promise<UnifiedFileDeleteResult> {
   const id = fileId.trim();
   if (!id) {
@@ -585,7 +704,8 @@ export async function deleteFile(
   }
   const baseUrl = resolveBaseUrl(options.baseUrl);
   const token = resolveToken(options.token);
-  const resp = await gatewayFetch(`${baseUrl}/v1/files/${encodeURIComponent(id)}`, {
+  const url = appendOwnerQuery(`${baseUrl}/v1/files/${encodeURIComponent(id)}`, options.ownerId);
+  const resp = await gatewayFetch(url, {
     method: 'DELETE',
     headers: authHeaders(token, { Accept: 'application/json' }),
   });
@@ -597,6 +717,169 @@ export async function deleteFile(
     return { ok: false, status: resp.status, file_id: id, error: extractGatewayError(payload, resp.status) };
   }
   return { ok: true, status: resp.status, file_id: id };
+}
+
+/**
+ * GET /v1/projects/{project_id}/sources — lists project file sources (including built-in "imperal").
+ */
+export async function listProjectSources(
+  projectId: string,
+  options: FileQueryOptions = {}
+): Promise<{ ok: boolean; status: number; sources: ProjectSourceInfo[]; unsupported?: boolean; error?: string }> {
+  const pid = projectId.trim();
+  if (!pid) {
+    return { ok: false, status: 400, sources: [], error: 'Missing project_id' };
+  }
+  const baseUrl = resolveBaseUrl(options.baseUrl);
+  const token = resolveToken(options.token);
+  const url = appendOwnerQuery(`${baseUrl}/v1/projects/${encodeURIComponent(pid)}/sources`, options.ownerId);
+  const resp = await gatewayFetch(url, {
+    method: 'GET',
+    headers: authHeaders(token, { Accept: 'application/json' }),
+  });
+  if (isUnsupportedRouteStatus(resp.status)) {
+    return { ok: false, status: resp.status, sources: [], unsupported: true, error: `HTTP ${resp.status}` };
+  }
+  const payload = asRecord(await resp.json().catch(() => ({})));
+  if (!resp.ok) {
+    return { ok: false, status: resp.status, sources: [], error: extractGatewayError(payload, resp.status) };
+  }
+  const rawList = Array.isArray(payload.sources)
+    ? payload.sources
+    : Array.isArray(payload.items)
+      ? payload.items
+      : [];
+  const sources: ProjectSourceInfo[] = [];
+  for (const raw of rawList) {
+    const obj = asRecord(raw);
+    const id = asNonEmptyString(obj.id) ?? asNonEmptyString(obj.source_id);
+    if (!id) continue;
+    sources.push({
+      id,
+      name: asNonEmptyString(obj.name) ?? asNonEmptyString(obj.label) ?? id,
+      kind: asNonEmptyString(obj.kind) ?? asNonEmptyString(obj.type) ?? 'imperal',
+      status: asNonEmptyString(obj.status),
+      readonly: Boolean(obj.readonly),
+      owner_id: asNonEmptyString(obj.owner_id) ?? options.ownerId ?? null,
+      access: normalizeResourceAccess(obj.access),
+    });
+  }
+  return { ok: true, status: resp.status, sources };
+}
+
+/**
+ * GET /v1/projects/{project_id}/sources/{source_id}/files — lists files inside a project source (including built-in "imperal").
+ */
+export async function listProjectSourceFiles(
+  projectId: string,
+  sourceId = 'imperal',
+  path = '',
+  options: FileQueryOptions = {}
+): Promise<{ ok: boolean; status: number; entries: ProjectSourceFileEntry[]; unsupported?: boolean; error?: string }> {
+  const pid = projectId.trim();
+  const sid = sourceId.trim() || 'imperal';
+  if (!pid) {
+    return { ok: false, status: 400, entries: [], error: 'Missing project_id' };
+  }
+  const baseUrl = resolveBaseUrl(options.baseUrl);
+  const token = resolveToken(options.token);
+  const params = new URLSearchParams();
+  if (path.trim()) params.set('path', path.trim());
+  if (options.ownerId && options.ownerId.trim()) params.set('owner_id', options.ownerId.trim());
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const resp = await gatewayFetch(
+    `${baseUrl}/v1/projects/${encodeURIComponent(pid)}/sources/${encodeURIComponent(sid)}/files${qs}`,
+    {
+      method: 'GET',
+      headers: authHeaders(token, { Accept: 'application/json' }),
+    }
+  );
+  if (isUnsupportedRouteStatus(resp.status)) {
+    return { ok: false, status: resp.status, entries: [], unsupported: true, error: `HTTP ${resp.status}` };
+  }
+  const payload = asRecord(await resp.json().catch(() => ({})));
+  if (!resp.ok) {
+    return { ok: false, status: resp.status, entries: [], error: extractGatewayError(payload, resp.status) };
+  }
+  const rawList = Array.isArray(payload.entries)
+    ? payload.entries
+    : Array.isArray(payload.files)
+      ? payload.files
+      : Array.isArray(payload.items)
+        ? payload.items
+        : [];
+  const entries: ProjectSourceFileEntry[] = [];
+  for (const raw of rawList) {
+    const obj = asRecord(raw);
+    const entryPath = asNonEmptyString(obj.path) ?? asNonEmptyString(obj.name) ?? asNonEmptyString(obj.filename);
+    if (!entryPath) continue;
+    const name =
+      asNonEmptyString(obj.name) ??
+      asNonEmptyString(obj.filename) ??
+      entryPath.split('/').filter(Boolean).pop() ??
+      entryPath;
+    const kindRaw = (asNonEmptyString(obj.kind) ?? asNonEmptyString(obj.type) ?? 'file').toLowerCase();
+    const access = normalizeResourceAccess(obj.access);
+    entries.push({
+      path: entryPath,
+      name,
+      kind: kindRaw === 'dir' || kindRaw === 'directory' || kindRaw === 'folder' ? 'dir' : 'file',
+      size_bytes: asFiniteNumber(obj.size_bytes) ?? asFiniteNumber(obj.size),
+      mime_type: asNonEmptyString(obj.mime_type) ?? asNonEmptyString(obj.content_type),
+      updated_at: asNonEmptyString(obj.updated_at) ?? asNonEmptyString(obj.modified_at) ?? null,
+      file_id: asNonEmptyString(obj.file_id) ?? asNonEmptyString(obj.id) ?? null,
+      owner_id: asNonEmptyString(obj.owner_id) ?? access?.owner_id ?? options.ownerId ?? null,
+      owner_label: asNonEmptyString(obj.owner_label) ?? access?.owner_label ?? null,
+      access,
+    });
+  }
+  return { ok: true, status: resp.status, entries };
+}
+
+/**
+ * GET /v1/projects/{project_id}/sources/{source_id}/content — downloads a file from a project source with owner_id.
+ */
+export async function fetchProjectSourceFileContent(
+  projectId: string,
+  sourceId: string,
+  filePath: string,
+  options: FileQueryOptions = {}
+): Promise<UnifiedFileContentResult> {
+  const pid = projectId.trim();
+  const sid = sourceId.trim() || 'imperal';
+  const cleanPath = filePath.trim();
+  if (!pid || !cleanPath) {
+    return { ok: false, status: 400, error: 'Missing project_id or path' };
+  }
+  const baseUrl = resolveBaseUrl(options.baseUrl);
+  const token = resolveToken(options.token);
+  const params = new URLSearchParams({ path: cleanPath });
+  if (options.ownerId && options.ownerId.trim()) {
+    params.set('owner_id', options.ownerId.trim());
+  }
+  const resp = await gatewayFetch(
+    `${baseUrl}/v1/projects/${encodeURIComponent(pid)}/sources/${encodeURIComponent(sid)}/content?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: authHeaders(token, { Accept: '*/*' }),
+      responseBase64: true,
+    }
+  );
+  if (isUnsupportedRouteStatus(resp.status)) {
+    return { ok: false, status: resp.status, unsupported: true, error: `HTTP ${resp.status}` };
+  }
+  if (!resp.ok) {
+    const payload = asRecord(await resp.json().catch(() => ({})));
+    return { ok: false, status: resp.status, error: extractGatewayError(payload, resp.status) };
+  }
+  const contentType = resp.headers.get('content-type') || 'application/octet-stream';
+  const filename =
+    extractFilenameFromHeader(resp.headers.get('content-disposition')) ??
+    cleanPath.split('/').filter(Boolean).pop();
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const blob = new Blob([bytes], { type: contentType });
+  return { ok: true, status: resp.status, blob, bytes, contentType, filename };
 }
 
 /**

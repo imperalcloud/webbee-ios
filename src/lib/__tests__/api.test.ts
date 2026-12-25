@@ -267,15 +267,19 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
     const cats = await api.getMarketplaceCategories('en', true);
     expect(cats).toEqual([{ category: 'productivity', name: 'Productivity', count: 14 }]);
 
-    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+    const reviewsFetchMock = vi.fn().mockResolvedValueOnce({
       ok: true,
       json: async () => ({
         reviews: [{ id: 'rev_1', rating: 5, body: 'Great app', verified_install: true }],
       }),
     } as Response);
+    globalThis.fetch = reviewsFetchMock;
     const reviews = await api.getMarketplaceAppReviews('notes', 10);
     expect(reviews).toHaveLength(1);
     expect(reviews[0].rating).toBe(5);
+    expect(String(reviewsFetchMock.mock.calls[0]?.[0])).toContain(
+      '/v1/marketplace/apps/notes/reviews?per_page=10'
+    );
 
     globalThis.fetch = vi.fn().mockResolvedValueOnce({
       ok: true,

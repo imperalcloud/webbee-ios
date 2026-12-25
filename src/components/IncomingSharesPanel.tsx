@@ -1,18 +1,23 @@
 import React, { useState } from 'react';
-import { Bot, Check, Folder, MessageSquare, Share2, User, X } from 'lucide-react';
+import { Bot, Check, FileText, Folder, MessageSquare, Share2, User, X } from 'lucide-react';
 import { Button } from '@imperal/ui-kit/controls';
 import type { CloudShareRecord } from '@imperal/ui-kit/work';
 import { tx, txOr } from '../lib/i18n';
 
+export type IncomingShareEntry = Omit<CloudShareRecord, 'resource_type'> & {
+  resource_type: CloudShareRecord['resource_type'] | 'file';
+  owner_label?: string | null;
+};
+
 export interface IncomingSharesPanelProps {
-  shares: CloudShareRecord[];
+  shares: IncomingShareEntry[];
   busyShareId?: string | null;
   compact?: boolean;
   onAccept: (shareId: string) => Promise<{ ok: boolean; error?: string | null }>;
   onDecline: (shareId: string) => Promise<{ ok: boolean; error?: string | null }>;
 }
 
-function resourceIcon(type: CloudShareRecord['resource_type']): React.ReactNode {
+function resourceIcon(type: IncomingShareEntry['resource_type']): React.ReactNode {
   switch (type) {
     case 'project':
       return <Folder className="h-3.5 w-3.5 shrink-0" />;
@@ -20,12 +25,14 @@ function resourceIcon(type: CloudShareRecord['resource_type']): React.ReactNode 
       return <Bot className="h-3.5 w-3.5 shrink-0" />;
     case 'account':
       return <User className="h-3.5 w-3.5 shrink-0" />;
+    case 'file':
+      return <FileText className="h-3.5 w-3.5 shrink-0" />;
     default:
       return <MessageSquare className="h-3.5 w-3.5 shrink-0" />;
   }
 }
 
-function resourceKindLabel(type: CloudShareRecord['resource_type']): string {
+function resourceKindLabel(type: IncomingShareEntry['resource_type']): string {
   switch (type) {
     case 'project':
       return tx('shareModal.project');
@@ -33,6 +40,8 @@ function resourceKindLabel(type: CloudShareRecord['resource_type']): string {
       return tx('shareModal.agent');
     case 'account':
       return tx('shareModal.account');
+    case 'file':
+      return txOr('shareModal.file', 'File');
     default:
       return tx('shareModal.chat_history');
   }
@@ -81,7 +90,11 @@ export const IncomingSharesPanel: React.FC<IncomingSharesPanelProps> = ({
       <div className="flex flex-col gap-1.5">
         {shares.map((share) => {
           const busy = busyShareId === share.id;
-          const from = share.granted_by_label || share.granted_by || tx('securityShares.someone');
+          const from =
+            share.owner_label ||
+            share.granted_by_label ||
+            share.granted_by ||
+            tx('securityShares.someone');
           const rightLabel = txOr(`access.right.${share.right}`, share.right);
           const err = errorById[share.id];
           return (

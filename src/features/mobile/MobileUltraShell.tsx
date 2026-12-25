@@ -24,8 +24,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { NotificationBell } from '@imperal/ui-kit/shell';
-import { isLiveConfirmation, isPersonChat, UnifiedSecurityCenter } from '@imperal/ui-kit/work';
-import { resolveDesktopAgentName } from '../verification/verificationApi';
+import { isLiveConfirmation, UnifiedSecurityCenter } from '@imperal/ui-kit/work';
+import { isRealLiveAgent, resolveDesktopAgentName } from '../verification/verificationApi';
 import { Button, Checkbox, CountBadge, IconButton, ListRow, Switch } from '@imperal/ui-kit/controls';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { textGroup, tx } from '../../lib/i18n';
@@ -1357,9 +1357,7 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
           {/* Live Agents & Cloud Sessions */}
           <div className="space-y-2" data-testid="mobile-activity-agents">
             {(() => {
-              const agents = vc.agents.filter(
-                (a) => !isPersonChat(a) || Boolean(a.tandem) || Boolean(a.access)
-              );
+              const agents = vc.agents.filter((a) => isRealLiveAgent(a));
               return (
                 <>
                   <div className="flex items-center justify-between px-1">
@@ -1379,12 +1377,16 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
                     <div className="space-y-1.5">
                       {agents.map((ag) => {
                         const name = resolveDesktopAgentName(ag);
-                        const isLocal = Boolean(
-                          ag.is_local_device ||
-                            ag.locality === 'local' ||
-                            ag.category === 'desktop' ||
-                            ag.category === 'terminal'
-                        );
+                        const isCloudExplicit =
+                          ag.locality === 'cloud' || ag.is_local_device === false;
+                        const isLocal =
+                          !isCloudExplicit &&
+                          Boolean(
+                            ag.is_local_device ||
+                              ag.locality === 'local' ||
+                              ag.category === 'desktop' ||
+                              ag.category === 'terminal'
+                          );
                         const isMcp = ag.category === 'mcp' || (ag.surface || '').toLowerCase().includes('mcp');
                         const statePillClass =
                           ag.state === 'fail'

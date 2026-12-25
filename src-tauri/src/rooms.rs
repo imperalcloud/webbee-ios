@@ -42,13 +42,21 @@ pub struct ConversationSummary {
     #[serde(default)]
     pub owner_id: Option<String>,
     #[serde(default)]
+    pub owner_label: Option<String>,
+    #[serde(default)]
     pub my_role: Option<String>,
+    #[serde(default)]
+    pub my_right: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
     #[serde(default)]
     pub via: Option<String>,
     #[serde(default)]
     pub share_id: Option<String>,
     #[serde(default)]
     pub shared: Option<bool>,
+    #[serde(default)]
+    pub access: Option<Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -66,11 +74,25 @@ pub struct ChatProject {
     #[serde(default)]
     pub owner_id: Option<String>,
     #[serde(default)]
+    pub owner_label: Option<String>,
+    #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
+    pub my_role: Option<String>,
+    #[serde(default)]
+    pub my_right: Option<String>,
+    #[serde(default)]
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub via: Option<String>,
+    #[serde(default)]
+    pub share_id: Option<String>,
     #[serde(default)]
     pub shared: bool,
     #[serde(default)]
     pub member_count: Option<u64>,
+    #[serde(default)]
+    pub access: Option<Value>,
     #[serde(default)]
     pub created_at: Option<String>,
     #[serde(default)]
@@ -174,14 +196,54 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
     let pinned = v.get("pinned").and_then(|x| x.as_bool());
     let archived = v.get("archived").and_then(|x| x.as_bool());
     let project_id = first_non_empty_str(v, &["project_id"]);
-    let owner_id = first_non_empty_str(v, &["owner_id"]);
-    let my_role = first_non_empty_str(v, &["my_role", "right", "role"]);
-    let via = first_non_empty_str(v, &["via"]);
-    let share_id = first_non_empty_str(v, &["share_id"]);
+    let access = v.get("access").filter(|x| x.is_object()).cloned();
+    let owner_id = first_non_empty_str(v, &["owner_id"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["owner_id"]))
+    });
+    let owner_label = first_non_empty_str(v, &["owner_label", "owner_email"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["owner_label"]))
+    });
+    let my_role = first_non_empty_str(v, &["my_role", "role"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["role", "right"]))
+    });
+    let my_right = first_non_empty_str(v, &["my_right", "right"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["right"]))
+    });
+    let direction = first_non_empty_str(v, &["direction"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["kind"])).map(|k| {
+            if k == "shared_in" {
+                "incoming".to_string()
+            } else if k == "shared_out" {
+                "outgoing".to_string()
+            } else {
+                k
+            }
+        })
+    });
+    let via = first_non_empty_str(v, &["via"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["via"]))
+    });
+    let share_id = first_non_empty_str(v, &["share_id"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["share_id"]))
+    });
+    let access_kind = access
+        .as_ref()
+        .and_then(|a| first_non_empty_str(a, &["kind"]))
+        .map(|s| s.to_ascii_lowercase());
     let shared = v
         .get("shared")
         .and_then(|x| x.as_bool())
-        .or_else(|| if owner_id.is_some() || share_id.is_some() { Some(true) } else { None });
+        .or_else(|| match access_kind.as_deref() {
+            Some("shared_in") | Some("shared_out") => Some(true),
+            Some("own") => Some(false),
+            _ => {
+                if share_id.is_some() || owner_id.is_some() {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        });
 
     Some(ConversationSummary {
         id,
@@ -199,10 +261,14 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
         archived,
         project_id,
         owner_id,
+        owner_label,
         my_role,
+        my_right,
+        direction,
         via,
         share_id,
         shared,
+        access,
     })
 }
 
@@ -213,9 +279,35 @@ fn parse_chat_project(v: &Value) -> Option<ChatProject> {
     let icon = first_non_empty_str(v, &["icon"]);
     let color = first_non_empty_str(v, &["color"]);
     let archived = v.get("archived").and_then(|x| x.as_bool()).unwrap_or(false);
-    let owner_id = first_non_empty_str(v, &["owner_id"]);
-    let role = first_non_empty_str(v, &["role"]);
-    let shared = v.get("shared").and_then(|x| x.as_bool()).unwrap_or(false);
+    let access = v.get("access").filter(|x| x.is_object()).cloned();
+    let owner_id = first_non_empty_str(v, &["owner_id"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["owner_id"]))
+    });
+    let owner_label = first_non_empty_str(v, &["owner_label", "owner_email"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["owner_label"]))
+    });
+    let role = first_non_empty_str(v, &["role", "my_role"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["role", "right"]))
+    });
+    let my_role = first_non_empty_str(v, &["my_role", "role"]).or_else(|| role.clone());
+    let my_right = first_non_empty_str(v, &["my_right", "right"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["right"]))
+    });
+    let direction = first_non_empty_str(v, &["direction"]);
+    let via = first_non_empty_str(v, &["via"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["via"]))
+    });
+    let share_id = first_non_empty_str(v, &["share_id"]).or_else(|| {
+        access.as_ref().and_then(|a| first_non_empty_str(a, &["share_id"]))
+    });
+    let access_kind = access
+        .as_ref()
+        .and_then(|a| first_non_empty_str(a, &["kind"]))
+        .map(|s| s.to_ascii_lowercase());
+    let shared = v
+        .get("shared")
+        .and_then(|x| x.as_bool())
+        .unwrap_or_else(|| matches!(access_kind.as_deref(), Some("shared_in") | Some("shared_out")));
     let member_count = v.get("member_count").and_then(|x| x.as_u64());
     let created_at = first_non_empty_str(v, &["created_at"]);
     let updated_at = first_non_empty_str(v, &["updated_at"]);
@@ -227,9 +319,16 @@ fn parse_chat_project(v: &Value) -> Option<ChatProject> {
         color,
         archived,
         owner_id,
+        owner_label,
         role,
+        my_role,
+        my_right,
+        direction,
+        via,
+        share_id,
         shared,
         member_count,
+        access,
         created_at,
         updated_at,
     })
@@ -266,7 +365,16 @@ pub fn group_conversations_into_rooms(conversations: Vec<ConversationSummary>) -
                 .trim()
                 .to_ascii_lowercase();
 
-            if conv_kind == "automation"
+            if conv.id.starts_with("mcp-")
+                || conv_kind == "mcp"
+                || matches!(surf.as_str(), "mcp" | "agent" | "external-agent")
+            {
+                (
+                    "room_agents".to_string(),
+                    "Agents".to_string(),
+                    "agents".to_string(),
+                )
+            } else if conv_kind == "automation"
                 || matches!(surf.as_str(), "background" | "automation" | "cron" | "scheduler")
             {
                 (
@@ -296,9 +404,14 @@ pub fn group_conversations_into_rooms(conversations: Vec<ConversationSummary>) -
                         "Telegram".to_string(),
                         "telegram".to_string(),
                     ),
-                    "ios-phone" | "ios-pad" | "ios" | "watch" | "android" | "mobile" | "watchos" => (
-                        "room_mobile".to_string(),
-                        "Mobile".to_string(),
+                    "ios" | "ios-phone" | "ios-pad" | "ios-watch" | "watch" | "watchos" | "apple-watch" => (
+                        "channel:ios".to_string(),
+                        "iOS".to_string(),
+                        "ios".to_string(),
+                    ),
+                    "android" | "android-phone" | "mobile" => (
+                        "channel:mobile".to_string(),
+                        "Android".to_string(),
                         "mobile".to_string(),
                     ),
                     _ => (
@@ -671,6 +784,17 @@ pub fn build_desktop_chat_send_payload(
     body
 }
 
+pub(crate) fn attach_chat_send_owner_id(body: &mut Value, owner_id: Option<&str>) {
+    if let Some(oid) = owner_id
+        .map(str::trim)
+        .filter(|s| is_valid_conversation_id(s))
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("owner_id".to_string(), Value::String(oid.to_string()));
+        }
+    }
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn chat_send_message(
     text: String,
@@ -678,6 +802,7 @@ pub async fn chat_send_message(
     ext_id: Option<String>,
     attachments: Option<Value>,
     voice_mode: Option<String>,
+    owner_id: Option<String>,
     gateway_url: Option<String>,
 ) -> Result<ChatSendResponse, String> {
     if let Some(arr) = attachments.as_ref().and_then(|v| v.as_array()) {
@@ -691,6 +816,7 @@ pub async fn chat_send_message(
         ext_id.as_deref(),
         attachments,
     );
+    attach_chat_send_owner_id(&mut active_body, owner_id.as_deref());
     if let Some(vm) = voice_mode
         .as_deref()
         .map(str::trim)
@@ -1723,11 +1849,15 @@ pub async fn voice_get_reply_pref(gateway_url: Option<String>) -> Result<Value, 
 }
 
 pub(crate) fn build_voice_reply_pref_body(reply_mode: &str) -> Value {
-    // Live gateway `_ReplyPrefReq` accepts `{ mode: "on" | "off" }`.
-    let gateway_mode = if reply_mode.trim().eq_ignore_ascii_case("off") {
-        "off"
-    } else {
-        "on"
+    // Live gateway `_ReplyPrefReq` accepts strictly `{ mode }` where mode is
+    // `on | off | always | when_spoken` (never `voice` or `reply_mode`).
+    let normalized = reply_mode.trim().to_ascii_lowercase();
+    let gateway_mode = match normalized.as_str() {
+        "off" => "off",
+        "on" => "on",
+        "always" => "always",
+        "when_spoken" => "when_spoken",
+        _ => "on",
     };
     json!({ "mode": gateway_mode })
 }
@@ -2897,10 +3027,14 @@ mod tests {
                 archived: None,
                 project_id: None,
                 owner_id: None,
+                owner_label: None,
                 my_role: None,
+                my_right: None,
+                direction: None,
                 via: None,
                 share_id: None,
                 shared: None,
+                access: None,
             },
             ConversationSummary {
                 id: "c2".into(),
@@ -2918,10 +3052,14 @@ mod tests {
                 archived: None,
                 project_id: None,
                 owner_id: None,
+                owner_label: None,
                 my_role: None,
+                my_right: None,
+                direction: None,
                 via: None,
                 share_id: None,
                 shared: None,
+                access: None,
             },
             ConversationSummary {
                 id: "c3".into(),
@@ -2939,10 +3077,14 @@ mod tests {
                 archived: None,
                 project_id: None,
                 owner_id: None,
+                owner_label: None,
                 my_role: None,
+                my_right: None,
+                direction: None,
                 via: None,
                 share_id: None,
                 shared: None,
+                access: None,
             },
             ConversationSummary {
                 id: "c4".into(),
@@ -2960,10 +3102,14 @@ mod tests {
                 archived: None,
                 project_id: None,
                 owner_id: None,
+                owner_label: None,
                 my_role: None,
+                my_right: None,
+                direction: None,
                 via: None,
                 share_id: None,
                 shared: None,
+                access: None,
             },
             ConversationSummary {
                 id: "c5".into(),
@@ -2981,18 +3127,74 @@ mod tests {
                 archived: None,
                 project_id: None,
                 owner_id: None,
+                owner_label: None,
                 my_role: None,
+                my_right: None,
+                direction: None,
                 via: None,
                 share_id: None,
                 shared: None,
+                access: None,
+            },
+            ConversationSummary {
+                id: "c6".into(),
+                title: "Android Chat".into(),
+                room_id: None,
+                room_name: None,
+                surface: Some("android-phone".into()),
+                kind: Some("chat".into()),
+                updated_at: None,
+                created_at: None,
+                message_count: Some(2),
+                unread: Some(false),
+                preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
+                owner_id: None,
+                owner_label: None,
+                my_role: None,
+                my_right: None,
+                direction: None,
+                via: None,
+                share_id: None,
+                shared: None,
+                access: None,
+            },
+            ConversationSummary {
+                id: "mcp-user-a1b2".into(),
+                title: "MCP Worker".into(),
+                room_id: None,
+                room_name: None,
+                surface: Some("mcp".into()),
+                kind: Some("mcp".into()),
+                updated_at: None,
+                created_at: None,
+                message_count: Some(5),
+                unread: Some(false),
+                preview: None,
+                pinned: None,
+                archived: None,
+                project_id: None,
+                owner_id: None,
+                owner_label: None,
+                my_role: None,
+                my_right: None,
+                direction: None,
+                via: None,
+                share_id: None,
+                shared: None,
+                access: None,
             },
         ];
         let rooms = group_conversations_into_rooms(convs);
-        assert_eq!(rooms.len(), 5);
+        assert_eq!(rooms.len(), 7);
         assert!(rooms.iter().any(|r| r.name == "Engineering" && r.kind == "room" && r.conversation_count == 1));
         assert!(rooms.iter().any(|r| r.name == "Terminal" && r.kind == "terminal" && r.conversation_count == 1));
         assert!(rooms.iter().any(|r| r.name == "Desktop" && r.kind == "desktop" && r.conversation_count == 1));
-        assert!(rooms.iter().any(|r| r.name == "Mobile" && r.kind == "mobile" && r.conversation_count == 1));
+        assert!(rooms.iter().any(|r| r.id == "channel:ios" && r.name == "iOS" && r.kind == "ios" && r.conversation_count == 1));
+        assert!(rooms.iter().any(|r| r.id == "channel:mobile" && r.name == "Android" && r.kind == "mobile" && r.conversation_count == 1));
+        assert!(rooms.iter().any(|r| r.id == "room_agents" && r.name == "Agents" && r.kind == "agents" && r.conversation_count == 1));
         assert!(rooms.iter().any(|r| r.name == "Automations" && r.kind == "automation" && r.conversation_count == 1));
 
         // Verify parse_conversation falls back from JSON null `surface` to `primary_surface`
@@ -3125,6 +3327,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("POST /v1/chat/send failed");
@@ -3216,6 +3419,7 @@ mod tests {
         let live_send_res = chat_send_message(
             "Проверь коротко: где я сейчас с тобой разговариваю и какие ещё поверхности у нас общие?".to_string(),
             Some(live_conv.id.clone()),
+            None,
             None,
             None,
             None,
@@ -3359,6 +3563,7 @@ mod tests {
         let missing_res = chat_send_message(
             "test missing conv".to_string(),
             Some("conv_does_not_exist_99999999".to_string()),
+            None,
             None,
             None,
             None,
@@ -3650,6 +3855,7 @@ mod tests {
             Some(attachments),
             None,
             None,
+            None,
         )
         .await
         .expect("POST /v1/chat/send with attachments failed");
@@ -3709,13 +3915,14 @@ mod tests {
 
     #[test]
     fn voice_reply_pref_body_uses_canonical_gateway_mode_contract() {
-        let on_body = build_voice_reply_pref_body("always");
-        assert_eq!(on_body["mode"], json!("on"));
-        assert!(on_body.get("reply_mode").is_none(), "legacy reply_mode key must not be sent");
-        assert!(on_body.get("voice").is_none(), "PUT /v1/voice/reply-pref only accepts {{ mode }}");
+        let always_body = build_voice_reply_pref_body("always");
+        assert_eq!(always_body["mode"], json!("always"));
+        assert!(always_body.get("reply_mode").is_none(), "legacy reply_mode key must not be sent");
+        assert!(always_body.get("voice").is_none(), "PUT /v1/voice/reply-pref only accepts {{ mode }}");
 
         let when_spoken_body = build_voice_reply_pref_body("when_spoken");
-        assert_eq!(when_spoken_body["mode"], json!("on"));
+        assert_eq!(when_spoken_body["mode"], json!("when_spoken"));
+        assert!(when_spoken_body.get("voice").is_none());
 
         let off_body = build_voice_reply_pref_body("  OFF ");
         assert_eq!(off_body["mode"], json!("off"));
@@ -3723,5 +3930,8 @@ mod tests {
 
         let on_explicit = build_voice_reply_pref_body("on");
         assert_eq!(on_explicit["mode"], json!("on"));
+
+        let fallback_body = build_voice_reply_pref_body("unknown");
+        assert_eq!(fallback_body["mode"], json!("on"));
     }
 }

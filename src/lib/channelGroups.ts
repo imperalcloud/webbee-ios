@@ -75,6 +75,22 @@ export function classifyConversationChannel(conv: Partial<ConversationSummary> &
   const surface = (strVal(conv.surface) || strVal(conv.primary_surface) || strVal(conv.source)).toLowerCase();
   const kind = (strVal(conv.kind) || strVal(conv.type)).toLowerCase();
 
+  // An agent's own thread (an MCP session's conversation is "mcp-<user>-<tail>"):
+  // its own canonical group matching Desktop 1:1, never mixed into General or Terminal.
+  if (
+    strVal(conv.id).startsWith('mcp-') ||
+    ['mcp', 'agent', 'external-agent'].includes(surface) ||
+    kind === 'mcp'
+  ) {
+    return {
+      id: 'room_agents',
+      nameEn: 'Agents',
+      nameRu: 'Агенты',
+      kind: 'agents',
+      order: CHANNEL_ORDER.agents,
+    };
+  }
+
   if (kind === 'automation' || ['background', 'automation', 'cron', 'scheduler'].includes(surface)) {
     return {
       id: 'room_automations',
@@ -130,7 +146,9 @@ export function classifyConversationChannel(conv: Partial<ConversationSummary> &
     surface === 'ios-phone' ||
     surface === 'ios-pad' ||
     surface === 'ios-watch' ||
-    surface === 'watchos'
+    surface === 'watch' ||
+    surface === 'watchos' ||
+    surface === 'apple-watch'
   ) {
     return {
       id: 'channel:ios',
@@ -245,23 +263,35 @@ export function formatSurfaceBadge(surface: string | null | undefined, isRu = fa
   if (s === 'ios' || s === 'ios-phone' || s === 'ios-pad' || s === 'iphone' || s === 'ipad') {
     return 'iOS';
   }
-  if (s === 'ios-watch' || s === 'watchos' || s === 'apple-watch') {
+  if (s === 'watch' || s === 'ios-watch' || s === 'watchos' || s === 'apple-watch') {
     return 'Apple Watch';
   }
   if (s === 'android' || s === 'android-phone') {
     return 'Android';
   }
-  if (s === 'web-panel' || s === 'panel' || s === 'web') {
+  if (s === 'mobile') {
+    return isRu ? 'Мобильное' : 'Mobile';
+  }
+  if (s === 'web-panel' || s === 'web_panel' || s === 'panel' || s === 'web') {
     return isRu ? 'Панель' : 'Panel';
   }
-  if (s === 'desktop' || s === 'macos' || s === 'windows' || s === 'linux') {
+  if (s === 'desktop' || s === 'webbee-desktop' || s === 'webbee_desktop' || s === 'macos' || s === 'windows' || s === 'linux') {
     return isRu ? 'Десктоп' : 'Desktop';
   }
   if (s === 'telegram' || s === 'tg' || s === 'telegram-bot') {
     return 'Telegram';
   }
-  if (s === 'terminal' || s === 'cli' || s === 'webbee-code' || s === 'mcp') {
+  if (s === 'mcp') {
+    return 'MCP';
+  }
+  if (s === 'agent' || s === 'external-agent') {
+    return isRu ? 'Агент' : 'Agent';
+  }
+  if (s === 'terminal' || s === 'cli' || s === 'code' || s === 'webbee-code' || s === 'webbee_code') {
     return isRu ? 'Терминал' : 'Terminal';
+  }
+  if (s === 'automation' || s === 'background' || s === 'cron' || s === 'scheduler') {
+    return isRu ? 'Автоматизация' : 'Automation';
   }
   return surface ? surface.trim() : '';
 }

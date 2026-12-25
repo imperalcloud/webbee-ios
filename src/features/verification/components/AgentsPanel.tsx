@@ -2,7 +2,8 @@ import React, { useMemo } from 'react';
 import { DeclarativeRenderer, ImperalUIProvider, type UINode } from '@imperal/ui-kit';
 import { Bot, Layers } from 'lucide-react';
 import { UiBadge, UiEmpty, formatUnixRelative, type ResolvedLocale } from '../../../lib/ui-helpers';
-import { resolveDesktopAgentName } from '../verificationApi';
+import { formatSurfaceBadge } from '../../../lib/channelGroups';
+import { isRealLiveAgent, resolveDesktopAgentName, type LiveAgentSession } from '../verificationApi';
 import type { VerificationCopy } from '@imperal/ui-kit/work';
 import type { OrchestraAgentSession, OrchestraRoomSummary } from '@imperal/ui-kit/work';
 
@@ -38,19 +39,24 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
   copy,
   compact = false,
 }) => {
+  const visibleAgents = useMemo(
+    () => agents.filter((a) => isRealLiveAgent(a as LiveAgentSession)),
+    [agents]
+  );
+
   const sortedAgents = useMemo(
     () =>
-      [...agents].sort((a, b) => {
+      [...visibleAgents].sort((a, b) => {
         const diff = STATE_ORDER[a.state] - STATE_ORDER[b.state];
         if (diff !== 0) return diff;
         return resolveDesktopAgentName(a).localeCompare(resolveDesktopAgentName(b));
       }),
-    [agents]
+    [visibleAgents]
   );
 
   const attentionCount = useMemo(
-    () => agents.filter((a) => a.state === 'wait' || a.state === 'fail').length,
-    [agents]
+    () => visibleAgents.filter((a) => a.state === 'wait' || a.state === 'fail').length,
+    [visibleAgents]
   );
 
   return (
@@ -157,7 +163,9 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
                               {agent.roomName}
                             </span>
                           )}
-                          {agent.surface && <span>{agent.surface}</span>}
+                          {agent.surface && (
+                            <span>{formatSurfaceBadge(agent.surface, locale === 'ru')}</span>
+                          )}
                           {agent.project && (
                             <span className="font-mono text-subtle">
                               {agent.project}

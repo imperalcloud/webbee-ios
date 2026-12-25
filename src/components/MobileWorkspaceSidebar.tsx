@@ -2,7 +2,9 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   Cloud,
   Cpu,
+  FileText,
   FolderInput,
+  Inbox,
   Laptop,
   MessageSquare,
   Monitor,
@@ -28,6 +30,13 @@ import {
 import { Button } from '@imperal/ui-kit/controls';
 import { PortalPopover } from './PortalPopover';
 import { tx } from '../lib/i18n';
+import {
+  formatAccessRoleLabel,
+  hasCapability,
+  isSharedInResource,
+  resolveResourceAccess,
+} from '../lib/access';
+import { formatSurfaceBadge } from '../lib/channelGroups';
 import type { ChatProject, ConversationSummary } from '../types';
 import {
   resolveDesktopAgentName,
@@ -65,6 +74,9 @@ export interface MobileWorkspaceSidebarProps {
   onShareConversation?: (conv: ConversationSummary) => void;
   onShareProject?: (project: ChatProject) => void;
   onShareAgent?: (agent: LiveAgentSession) => void;
+  onOpenProjectFiles?: (project: ChatProject) => void;
+  onOpenSharedWithMe?: () => void;
+  sharedWithMeCount?: number;
   onOpenSecurityCenter?: () => void;
 }
 
@@ -123,6 +135,9 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   onShareConversation,
   onShareProject,
   onShareAgent,
+  onOpenProjectFiles,
+  onOpenSharedWithMe,
+  sharedWithMeCount = 0,
   onOpenSecurityCenter,
 }) => {
   const [sectionsOpen, setSectionsOpen] = useState<Record<'chats' | 'agents' | 'projects', boolean>>({
@@ -345,49 +360,90 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     }
   };
 
+  const renderSharedMeta = (
+    ownerLabel: string,
+    right: string,
+    surface?: string | null,
+    testId?: string
+  ) => {
+    const roleLabel = formatAccessRoleLabel(right, isRu);
+    const surfLabel = surface ? formatSurfaceBadge(surface, isRu) : '';
+    return (
+      <div
+        data-testid={testId}
+        className="pl-7 pr-2 pb-1 -mt-0.5 flex flex-wrap items-center gap-1 leading-tight text-muted imp-sidebar-shared-row"
+      >
+        <span className="px-1 py-0.5 text-primary font-medium imp-sidebar-shared-badge">
+          {isRu ? 'Общий' : 'Shared'}
+        </span>
+        {ownerLabel && <span className="truncate imp-sidebar-shared-owner">{ownerLabel}</span>}
+        <span className="px-1 py-0.5 imp-sidebar-shared-tag">{roleLabel}</span>
+        {surfLabel && (
+          <span className="px-1 py-0.5 opacity-80 imp-sidebar-shared-tag">
+            {surfLabel}
+          </span>
+        )}
+      </div>
+    );
+  };
+
   const renderChatRow = (conv: ConversationSummary) => {
     const title = (conv.title || '').trim() || (isRu ? 'Новый чат' : 'New chat');
+    const access = resolveResourceAccess(conv);
+    const sharedIn = access.kind === 'shared_in';
+    const canRename = hasCapability(conv, 'rename');
+    const ownerLabel = access.owner_label || conv.owner_label || conv.owner_id || '';
+    const tooltipParts = [
+      tx('workspace.sidebar.type_chat'),
+      sharedIn ? `${isRu ? 'Общий' : 'Shared'} · ${ownerLabel || 'owner'} · ${formatAccessRoleLabel(access.right, isRu)}` : '',
+    ].filter(Boolean);
     return (
-      <WorkspaceItemRow
-        key={conv.id}
-        id={conv.id}
-        kind="chat"
-        name={title}
-        active={selectedConversationId === conv.id}
-        status="idle"
-        onSelect={() => {
-          onSelectConversation(conv);
-          onClose();
-        }}
-        onOpenSettings={(e) => {
-          e.stopPropagation();
-          settingsAnchorRef.current = e.currentTarget;
-          setConfirmDeleteId(null);
-          setMovingChatId(null);
-          setSettingsMenu({ kind: 'chat', conv });
-        }}
-        editing={editingChatId === conv.id}
-        onStartRename={() => setEditingChatId(conv.id)}
-        onCommitRename={(nextName) => {
-          setEditingChatId(null);
-          if (nextName.trim()) void onRenameConversation(conv.id, nextName.trim());
-        }}
-        onCancelRename={() => setEditingChatId(null)}
-        typeTooltip={tx('workspace.sidebar.type_chat')}
-        settingsLabel={tx('workspace.sidebar.settings')}
-        renameLabel={tx('workspace.sidebar.rename')}
-        data-testid={`conv-row-${conv.id}`}
-      />
+      <div key={conv.id} data-shared-kind={access.kind}>
+        <WorkspaceItemRow
+          id={conv.id}
+          kind="chat"
+          name={title}
+          active={selectedConversationId === conv.id}
+          status="idle"
+          onSelect={() => {
+            onSelectConversation(conv);
+            onClose();
+          }}
+          onOpenSettings={(e) => {
+            e.stopPropagation();
+            settingsAnchorRef.current = e.currentTarget;
+            setConfirmDeleteId(null);
+            setMovingChatId(null);
+            setSettingsMenu({ kind: 'chat', conv });
+          }}
+          editing={canRename && editingChatId === conv.id}
+          onStartRename={canRename ? () => setEditingChatId(conv.id) : undefined}
+          onCommitRename={(nextName) => {
+            setEditingChatId(null);
+            if (canRename && nextName.trim()) void onRenameConversation(conv.id, nextName.trim());
+          }}
+          onCancelRename={() => setEditingChatId(null)}
+          typeTooltip={tooltipParts.join(' · ')}
+          settingsLabel={tx('workspace.sidebar.settings')}
+          renameLabel={tx('workspace.sidebar.rename')}
+          data-testid={`conv-row-${conv.id}`}
+        />
+        {sharedIn &&
+          renderSharedMeta(ownerLabel, access.right, conv.surface, `conv-shared-meta-${conv.id}`)}
+      </div>
     );
   };
 
   const renderAgentRow = (agent: LiveAgentSession) => {
     const displayName = agentDisplayName(agent);
+    const access = resolveResourceAccess(agent);
+    const sharedIn = access.kind === 'shared_in';
+    const ownerLabel = access.owner_label || agent.owner_label || agent.owner_id || '';
     const isMcp =
       agent.category === 'mcp' ||
       agent.surface === 'mcp' ||
       agent.id.startsWith('mcp-');
-    const isLocal = Boolean(agent.is_local_device && agent.locality === 'local');
+    const isLocal = !sharedIn && Boolean(agent.is_local_device && agent.locality === 'local');
     const agentIcon = isMcp ? (
       <Cpu size={14} />
     ) : isLocal ? (
@@ -395,11 +451,13 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     ) : (
       <Cloud size={14} />
     );
-    const envLabel = isMcp
-      ? 'MCP'
-      : isLocal
-        ? tx('workspace.sidebar.env_local')
-        : tx('workspace.sidebar.env_cloud');
+    const envLabel = sharedIn
+      ? `${isRu ? 'Общий' : 'Shared'} · ${ownerLabel || 'owner'} · ${formatAccessRoleLabel(access.right, isRu)}`
+      : isMcp
+        ? 'MCP'
+        : isLocal
+          ? tx('workspace.sidebar.env_local')
+          : tx('workspace.sidebar.env_cloud');
     const stateLabel =
       agent.state === 'work'
         ? isRu
@@ -426,30 +484,173 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
       .filter(Boolean)
       .join(' · ');
     return (
-      <WorkspaceItemRow
-        key={agent.id}
-        id={agent.id}
-        kind="agent"
-        icon={agentIcon}
-        name={displayName}
-        active={selectedAgentId === agent.id || focusAgentId === agent.id}
-        status={agentStatus(agent)}
-        working={agent.state === 'work'}
-        onSelect={() => handleSelectAgent(agent)}
-        onOpenSettings={(e) => {
-          e.stopPropagation();
-          settingsAnchorRef.current = e.currentTarget;
-          setConfirmDeleteId(null);
-          setMovingChatId(null);
-          setSettingsMenu({ kind: 'agent', agent });
-        }}
-        typeTooltip={detailTooltip || tx('workspace.sidebar.type_agent')}
-        settingsLabel={tx('workspace.sidebar.settings')}
-        workingLabel={tx('workspace.sidebar.status_working')}
-        unseenTooltip={agent.need || tx('workspace.sidebar.status_unseen')}
-        errorTooltip={agent.summary || tx('workspace.sidebar.status_error')}
-        data-testid={`sidebar-agent-row-${agent.id}`}
-      />
+      <div key={agent.id} data-shared-kind={access.kind}>
+        <WorkspaceItemRow
+          id={agent.id}
+          kind="agent"
+          icon={agentIcon}
+          name={displayName}
+          active={selectedAgentId === agent.id || focusAgentId === agent.id}
+          status={agentStatus(agent)}
+          working={agent.state === 'work'}
+          onSelect={() => handleSelectAgent(agent)}
+          onOpenSettings={(e) => {
+            e.stopPropagation();
+            settingsAnchorRef.current = e.currentTarget;
+            setConfirmDeleteId(null);
+            setMovingChatId(null);
+            setSettingsMenu({ kind: 'agent', agent });
+          }}
+          typeTooltip={detailTooltip || tx('workspace.sidebar.type_agent')}
+          settingsLabel={tx('workspace.sidebar.settings')}
+          workingLabel={tx('workspace.sidebar.status_working')}
+          unseenTooltip={agent.need || tx('workspace.sidebar.status_unseen')}
+          errorTooltip={agent.summary || tx('workspace.sidebar.status_error')}
+          data-testid={`sidebar-agent-row-${agent.id}`}
+        />
+        {sharedIn &&
+          renderSharedMeta(ownerLabel, access.right, agent.surface, `agent-shared-meta-${agent.id}`)}
+      </div>
+    );
+  };
+
+  const ownUnassignedConvs = useMemo(
+    () => unassignedConversations.filter((c) => !isSharedInResource(c)),
+    [unassignedConversations]
+  );
+  const sharedUnassignedConvs = useMemo(
+    () => unassignedConversations.filter((c) => isSharedInResource(c)),
+    [unassignedConversations]
+  );
+  const ownUnassignedAgents = useMemo(
+    () => unassignedAgents.filter((ag) => !isSharedInResource(ag)),
+    [unassignedAgents]
+  );
+  const sharedUnassignedAgents = useMemo(
+    () => unassignedAgents.filter((ag) => isSharedInResource(ag)),
+    [unassignedAgents]
+  );
+  const ownProjects = useMemo(
+    () => projects.filter((p) => !isSharedInResource(p)),
+    [projects]
+  );
+  const sharedProjects = useMemo(
+    () => projects.filter((p) => isSharedInResource(p)),
+    [projects]
+  );
+  const writableProjects = useMemo(
+    () => projects.filter((p) => hasCapability(p, 'write')),
+    [projects]
+  );
+
+  const renderProjectRow = (proj: ChatProject) => {
+    const projConvs = conversationsByProject.get(proj.id) || [];
+    const projAgents = agentsByProject.get(proj.id) || [];
+    const projAccess = resolveResourceAccess(proj);
+    const isSharedIn = projAccess.kind === 'shared_in';
+    const ownerLabel = projAccess.owner_label || proj.owner_label || proj.owner_id || '';
+    const canAddChat = hasCapability(proj, 'write');
+    const canRenameProj = hasCapability(proj, 'rename');
+    const hasLocalAgent =
+      !isSharedIn && projAgents.some((a) => Boolean(a.is_local_device && a.locality === 'local'));
+    const hasUrgentAgent = projAgents.some((a) => a.state === 'work' || a.state === 'wait');
+    const isExpanded = expandedProjects[proj.id] ?? hasUrgentAgent;
+    const envTooltip = isSharedIn
+      ? `${isRu ? 'Общий проект' : 'Shared project'} · ${ownerLabel || 'owner'} · ${formatAccessRoleLabel(projAccess.right, isRu)}`
+      : hasLocalAgent
+        ? tx('workspace.sidebar.env_local')
+        : tx('workspace.sidebar.env_cloud');
+    return (
+      <div key={proj.id} data-shared-kind={projAccess.kind}>
+        <WorkspaceProjectRow
+          id={proj.id}
+          name={proj.name}
+          open={isExpanded}
+          onToggle={() =>
+            setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
+          }
+          environment={hasLocalAgent ? 'local' : 'cloud'}
+          environmentTooltip={envTooltip}
+          accessCount={
+            projectShareCounts?.[proj.id] ||
+            (proj.shared || isSharedIn ? proj.member_count || 1 : undefined)
+          }
+          accessTooltip={
+            isSharedIn
+              ? `${ownerLabel || tx('workspace.sidebar.access_shared')} · ${formatAccessRoleLabel(projAccess.right, isRu)}`
+              : tx('workspace.sidebar.access_shared')
+          }
+          onOpenAccess={
+            onShareProject
+              ? (e) => {
+                  e.stopPropagation();
+                  onClose();
+                  onShareProject(proj);
+                }
+              : undefined
+          }
+          onAdd={
+            canAddChat
+              ? () => {
+                  setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
+                  onNewChat(proj.id);
+                  onClose();
+                }
+              : undefined
+          }
+          onOpenSettings={(e) => {
+            e.stopPropagation();
+            settingsAnchorRef.current = e.currentTarget;
+            setConfirmDeleteId(null);
+            setMovingChatId(null);
+            setMovingAgentId(null);
+            setSettingsMenu({ kind: 'project', project: proj });
+          }}
+          editing={canRenameProj && editingProjectId === proj.id}
+          onStartRename={canRenameProj ? () => setEditingProjectId(proj.id) : undefined}
+          onCommitRename={(nextName) => {
+            setEditingProjectId(null);
+            if (canRenameProj && nextName.trim()) onRenameProject(proj.id, nextName.trim());
+          }}
+          onCancelRename={() => setEditingProjectId(null)}
+          settingsLabel={tx('workspace.sidebar.settings')}
+          addLabel={tx('workspace.sidebar.add_to_project')}
+          renameLabel={tx('workspace.sidebar.rename')}
+          data-testid={`project-tree-${proj.id}`}
+        >
+          {isSharedIn &&
+            renderSharedMeta(ownerLabel, projAccess.right, null, `project-shared-meta-${proj.id}`)}
+          {onOpenProjectFiles && hasCapability(proj, 'read') && (
+            <button
+              type="button"
+              data-testid={`project-files-btn-${proj.id}`}
+              className="imp-ws-mobile-menu-item text-xs text-muted hover:text-body"
+              onClick={() => {
+                onClose();
+                onOpenProjectFiles(proj);
+              }}
+            >
+              <FileText className="h-3.5 w-3.5 shrink-0" />
+              <span>{isRu ? 'Файлы проекта' : 'Project files'}</span>
+            </button>
+          )}
+          {projAgents.length > 0 && (
+            <>
+              <WorkspaceSubgroupHeader label={tx('workspace.sidebar.subgroup.agent')} />
+              {projAgents.map((ag) => renderAgentRow(ag))}
+            </>
+          )}
+          {projConvs.length > 0 && (
+            <>
+              <WorkspaceSubgroupHeader label={tx('workspace.sidebar.subgroup.chat')} />
+              {projConvs.map((conv) => renderChatRow(conv))}
+            </>
+          )}
+          {projAgents.length === 0 && projConvs.length === 0 && (
+            <div className="imp-ws-empty">{tx('workspace.sidebar.empty_section')}</div>
+          )}
+        </WorkspaceProjectRow>
+      </div>
     );
   };
 
@@ -484,6 +685,32 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           </div>
 
           <WorkspaceSidebarScroll data-testid="ws-sidebar-scroll">
+            {onOpenSharedWithMe && (
+              <div className="px-2 pt-1 pb-2">
+                <button
+                  type="button"
+                  data-testid="sidebar-shared-with-me-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenSharedWithMe();
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium text-body transition-colors imp-sidebar-inbox-btn"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Inbox className="h-3.5 w-3.5 text-primary shrink-0" />
+                    <span className="truncate">
+                      {isRu ? 'Расшарено мне' : 'Shared with me'}
+                    </span>
+                  </span>
+                  {sharedWithMeCount > 0 && (
+                    <span className="px-1.5 py-0.5 text-primary font-mono font-semibold shrink-0 imp-sidebar-inbox-count">
+                      {sharedWithMeCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+            )}
+
             {/* 1. Chats */}
             <WorkspaceSidebarSection
               id="chats"
@@ -498,7 +725,15 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               emptyLabel={tx('workspace.sidebar.empty_section')}
               data-testid="chat-history-section"
             >
-              {unassignedConversations.map((conv) => renderChatRow(conv))}
+              {ownUnassignedConvs.map((conv) => renderChatRow(conv))}
+              {sharedUnassignedConvs.length > 0 && (
+                <>
+                  <WorkspaceSubgroupHeader
+                    label={isRu ? 'Расшарены мне' : 'Shared with me'}
+                  />
+                  {sharedUnassignedConvs.map((conv) => renderChatRow(conv))}
+                </>
+              )}
             </WorkspaceSidebarSection>
 
             {/* 2. Agents */}
@@ -511,7 +746,15 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               emptyLabel={tx('workspace.sidebar.empty_section')}
               data-testid="sidebar-live-agents-section"
             >
-              {unassignedAgents.map((ag) => renderAgentRow(ag))}
+              {ownUnassignedAgents.map((ag) => renderAgentRow(ag))}
+              {sharedUnassignedAgents.length > 0 && (
+                <>
+                  <WorkspaceSubgroupHeader
+                    label={isRu ? 'Общие агенты' : 'Shared agents'}
+                  />
+                  {sharedUnassignedAgents.map((ag) => renderAgentRow(ag))}
+                </>
+              )}
             </WorkspaceSidebarSection>
 
             {/* 3. Projects */}
@@ -526,79 +769,15 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               emptyLabel={tx('workspace.sidebar.empty_projects')}
               data-testid="chat-projects-bar"
             >
-              {projects.map((proj) => {
-                const projConvs = conversationsByProject.get(proj.id) || [];
-                const projAgents = agentsByProject.get(proj.id) || [];
-                const hasUrgentAgent = projAgents.some((a) => a.state === 'work' || a.state === 'wait');
-                const isExpanded = expandedProjects[proj.id] ?? hasUrgentAgent;
-                return (
-                  <WorkspaceProjectRow
-                    key={proj.id}
-                    id={proj.id}
-                    name={proj.name}
-                    open={isExpanded}
-                    onToggle={() =>
-                      setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
-                    }
-                    environment="cloud"
-                    environmentTooltip={tx('workspace.sidebar.env_cloud')}
-                    accessCount={
-                      projectShareCounts?.[proj.id] ||
-                      (proj.shared ? proj.member_count || 1 : undefined)
-                    }
-                    accessTooltip={tx('workspace.sidebar.access_shared')}
-                    onOpenAccess={
-                      onShareProject
-                        ? (e) => {
-                            e.stopPropagation();
-                            onClose();
-                            onShareProject(proj);
-                          }
-                        : undefined
-                    }
-                    onAdd={() => {
-                      setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }));
-                      onNewChat(proj.id);
-                      onClose();
-                    }}
-                    onOpenSettings={(e) => {
-                      e.stopPropagation();
-                      settingsAnchorRef.current = e.currentTarget;
-                      setConfirmDeleteId(null);
-                      setMovingChatId(null);
-                      setMovingAgentId(null);
-                      setSettingsMenu({ kind: 'project', project: proj });
-                    }}
-                    editing={editingProjectId === proj.id}
-                    onStartRename={() => setEditingProjectId(proj.id)}
-                    onCommitRename={(nextName) => {
-                      setEditingProjectId(null);
-                      if (nextName.trim()) onRenameProject(proj.id, nextName.trim());
-                    }}
-                    onCancelRename={() => setEditingProjectId(null)}
-                    settingsLabel={tx('workspace.sidebar.settings')}
-                    addLabel={tx('workspace.sidebar.add_to_project')}
-                    renameLabel={tx('workspace.sidebar.rename')}
-                    data-testid={`project-tree-${proj.id}`}
-                  >
-                    {projAgents.length > 0 && (
-                      <>
-                        <WorkspaceSubgroupHeader label={tx('workspace.sidebar.subgroup.agent')} />
-                        {projAgents.map((ag) => renderAgentRow(ag))}
-                      </>
-                    )}
-                    {projConvs.length > 0 && (
-                      <>
-                        <WorkspaceSubgroupHeader label={tx('workspace.sidebar.subgroup.chat')} />
-                        {projConvs.map((conv) => renderChatRow(conv))}
-                      </>
-                    )}
-                    {projAgents.length === 0 && projConvs.length === 0 && (
-                      <div className="imp-ws-empty">{tx('workspace.sidebar.empty_section')}</div>
-                    )}
-                  </WorkspaceProjectRow>
-                );
-              })}
+              {ownProjects.map((proj) => renderProjectRow(proj))}
+              {sharedProjects.length > 0 && (
+                <>
+                  <WorkspaceSubgroupHeader
+                    label={isRu ? 'Общие проекты' : 'Shared projects'}
+                  />
+                  {sharedProjects.map((proj) => renderProjectRow(proj))}
+                </>
+              )}
             </WorkspaceSidebarSection>
           </WorkspaceSidebarScroll>
         </div>
@@ -654,357 +833,442 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
         label={tx('workspace.sidebar.settings')}
         testId="ws-sidebar-row-menu"
       >
-        {settingsMenu?.kind === 'chat' && (
-          <div className="flex flex-col gap-0.5 p-1">
-            {confirmDeleteId === settingsMenu.conv.id ? (
-              <div className="flex flex-col gap-2 p-1.5">
-                <span className="text-xs font-medium text-danger">
-                  {isRu ? 'Удалить этот чат?' : 'Delete this chat?'}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    onClick={() => {
-                      const cid = settingsMenu.conv.id;
-                      closeMenu();
-                      void onDeleteConversation(cid);
-                    }}
-                  >
-                    {isRu ? 'Удалить' : 'Delete'}
-                  </Button>
-                  <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteId(null)}>
-                    {isRu ? 'Отмена' : 'Cancel'}
-                  </Button>
+        {settingsMenu?.kind === 'chat' && (() => {
+          const conv = settingsMenu.conv;
+          const convAccess = resolveResourceAccess(conv);
+          const convSharedIn = convAccess.kind === 'shared_in';
+          const canRenameConv = hasCapability(conv, 'rename');
+          const canMoveConv = !convSharedIn && hasCapability(conv, 'write') && writableProjects.length > 0;
+          const canShareConv = Boolean(onShareConversation) && hasCapability(conv, 'manage_shares');
+          const canDeleteConv = hasCapability(conv, 'delete');
+          return (
+            <div className="flex flex-col gap-0.5 p-1">
+              {convSharedIn && (
+                <div className="px-2 py-1 text-2xs text-muted mb-0.5 imp-sidebar-menu-meta">
+                  {convAccess.owner_label || conv.owner_label || conv.owner_id} ·{' '}
+                  {formatAccessRoleLabel(convAccess.right, isRu)}
                 </div>
-              </div>
-            ) : movingChatId === settingsMenu.conv.id ? (
-              <div className="flex flex-col gap-0.5">
-                <div className="px-2 py-1 text-2xs font-semibold uppercase text-muted">
-                  {isRu ? 'Перенести в проект' : 'Move to project'}
-                </div>
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item"
-                  onClick={() => {
-                    onAssignConversationProject(settingsMenu.conv.id, null);
-                    closeMenu();
-                  }}
-                >
-                  <span>{isRu ? 'Без проекта' : 'No project'}</span>
-                </button>
-                {projects.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => {
-                      onAssignConversationProject(settingsMenu.conv.id, p.id);
-                      setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
-                      closeMenu();
-                    }}
-                  >
-                    <span className="truncate">{p.name}</span>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item"
-                  onClick={() => {
-                    setEditingChatId(settingsMenu.conv.id);
-                    closeMenu();
-                  }}
-                >
-                  <Pencil className="h-3.5 w-3.5 shrink-0" />
-                  <span>{tx('workspace.sidebar.rename')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item"
-                  onClick={() => {
-                    onTogglePinConversation(settingsMenu.conv.id);
-                    closeMenu();
-                  }}
-                >
-                  <Pin className="h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    {Boolean(settingsMenu.conv.pinned) || pinnedIds.includes(settingsMenu.conv.id)
-                      ? isRu
-                        ? 'Открепить'
-                        : 'Unpin'
-                      : isRu
-                        ? 'Закрепить'
-                        : 'Pin'}
+              )}
+              {confirmDeleteId === conv.id && canDeleteConv ? (
+                <div className="flex flex-col gap-2 p-1.5">
+                  <span className="text-xs font-medium text-danger">
+                    {isRu ? 'Удалить этот чат?' : 'Delete this chat?'}
                   </span>
-                </button>
-                {projects.length > 0 && (
-                  <button
-                    type="button"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => setMovingChatId(settingsMenu.conv.id)}
-                  >
-                    <FolderInput className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'В проект…' : 'Move to project…'}</span>
-                  </button>
-                )}
-                {onShareConversation && (
-                  <button
-                    type="button"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => {
-                      const conv = settingsMenu.conv;
-                      closeMenu();
-                      onClose();
-                      onShareConversation(conv);
-                    }}
-                  >
-                    <Share2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item text-danger"
-                  onClick={() => setConfirmDeleteId(settingsMenu.conv.id)}
-                >
-                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>{isRu ? 'Удалить' : 'Delete'}</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
-
-        {settingsMenu?.kind === 'project' && (
-          <div className="flex flex-col gap-0.5 p-1">
-            {confirmDeleteId === settingsMenu.project.id ? (
-              <div className="flex flex-col gap-2 p-1.5">
-                <span className="text-xs font-medium text-danger">
-                  {isRu ? 'Удалить проект?' : 'Delete project?'}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="danger"
-                    onClick={() => {
-                      const pid = settingsMenu.project.id;
-                      closeMenu();
-                      onDeleteProject(pid);
-                    }}
-                  >
-                    {isRu ? 'Удалить' : 'Delete'}
-                  </Button>
-                  <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteId(null)}>
-                    {isRu ? 'Отмена' : 'Cancel'}
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item"
-                  onClick={() => {
-                    const pid = settingsMenu.project.id;
-                    closeMenu();
-                    setExpandedProjects((prev) => ({ ...prev, [pid]: true }));
-                    onNewChat(pid);
-                    onClose();
-                  }}
-                >
-                  <Plus className="h-3.5 w-3.5 shrink-0" />
-                  <span>{tx('workspace.sidebar.add_chat')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item"
-                  onClick={() => {
-                    setEditingProjectId(settingsMenu.project.id);
-                    closeMenu();
-                  }}
-                >
-                  <Pencil className="h-3.5 w-3.5 shrink-0" />
-                  <span>{tx('workspace.sidebar.rename')}</span>
-                </button>
-                {onShareProject && (
-                  <button
-                    type="button"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => {
-                      const proj = settingsMenu.project;
-                      closeMenu();
-                      onClose();
-                      onShareProject(proj);
-                    }}
-                  >
-                    <Share2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item text-danger"
-                  onClick={() => setConfirmDeleteId(settingsMenu.project.id)}
-                >
-                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                  <span>{isRu ? 'Удалить' : 'Delete'}</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
-
-        {settingsMenu?.kind === 'agent' && (
-          <div className="flex flex-col gap-1 p-1.5">
-            {movingAgentId === settingsMenu.agent.id && onAssignAgentProject ? (
-              <div className="flex flex-col gap-0.5">
-                <div className="px-2 py-1 text-2xs font-semibold uppercase text-muted">
-                  {isRu ? 'Назначить агента в проект' : 'Assign agent to project'}
-                </div>
-                <button
-                  type="button"
-                  className="imp-ws-mobile-menu-item"
-                  onClick={() => {
-                    const ag = settingsMenu.agent;
-                    closeMenu();
-                    void onAssignAgentProject(ag, null);
-                  }}
-                >
-                  <span>{isRu ? 'Без проекта (в Agents)' : 'Unassigned (in Agents)'}</span>
-                </button>
-                {projects.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => {
-                      const ag = settingsMenu.agent;
-                      setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
-                      closeMenu();
-                      void onAssignAgentProject(ag, p.id);
-                    }}
-                  >
-                    <span className="truncate">{p.name}</span>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <>
-                <div className="px-1 text-xs font-semibold text-body truncate">
-                  {agentDisplayName(settingsMenu.agent)}
-                </div>
-                {settingsMenu.agent.device && (
-                  <div className="px-1 flex items-center gap-1 text-2xs text-muted">
-                    <Laptop className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{settingsMenu.agent.device}</span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      onClick={() => {
+                        const cid = conv.id;
+                        closeMenu();
+                        void onDeleteConversation(cid);
+                      }}
+                    >
+                      {isRu ? 'Удалить' : 'Delete'}
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteId(null)}>
+                      {isRu ? 'Отмена' : 'Cancel'}
+                    </Button>
                   </div>
-                )}
-                {(settingsMenu.agent.summary || settingsMenu.agent.task || settingsMenu.agent.need) && (
-                  <div className="px-1 text-2xs text-muted">
-                    {settingsMenu.agent.need || settingsMenu.agent.summary || settingsMenu.agent.task}
+                </div>
+              ) : movingChatId === conv.id && canMoveConv ? (
+                <div className="flex flex-col gap-0.5">
+                  <div className="px-2 py-1 text-2xs font-semibold uppercase text-muted">
+                    {isRu ? 'Перенести в проект' : 'Move to project'}
                   </div>
-                )}
-                {onSelectAgent && (
                   <button
                     type="button"
                     className="imp-ws-mobile-menu-item"
                     onClick={() => {
-                      const ag = settingsMenu.agent;
+                      onAssignConversationProject(conv.id, null);
                       closeMenu();
-                      onClose();
-                      onSelectAgent(ag);
                     }}
                   >
-                    <Laptop className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Управлять агентом' : 'Inspect & steer'}</span>
+                    <span>{isRu ? 'Без проекта' : 'No project'}</span>
                   </button>
-                )}
-                {settingsMenu.agent.conversation_id && onOpenAgentConversation && (
+                  {writableProjects.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        onAssignConversationProject(conv.id, p.id);
+                        setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
+                        closeMenu();
+                      }}
+                    >
+                      <span className="truncate">{p.name}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  {canRenameConv && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-chat-rename"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        setEditingChatId(conv.id);
+                        closeMenu();
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5 shrink-0" />
+                      <span>{tx('workspace.sidebar.rename')}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="imp-ws-mobile-menu-item"
                     onClick={() => {
-                      const cid = settingsMenu.agent.conversation_id!;
+                      onTogglePinConversation(conv.id);
                       closeMenu();
-                      onOpenAgentConversation(cid);
-                      onClose();
                     }}
                   >
-                    <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Открыть историю' : 'Open history'}</span>
-                  </button>
-                )}
-                {onAssignAgentProject && projects.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="ws-sidebar-agent-move-project"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => setMovingAgentId(settingsMenu.agent.id)}
-                  >
-                    <FolderInput className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Проект агента…' : 'Assign to project…'}</span>
-                  </button>
-                )}
-                {onShareAgent && (
-                  <button
-                    type="button"
-                    data-testid="ws-sidebar-agent-share"
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => {
-                      const ag = settingsMenu.agent;
-                      closeMenu();
-                      onClose();
-                      onShareAgent(ag);
-                    }}
-                  >
-                    <Share2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
-                  </button>
-                )}
-                {settingsMenu.agent.can_poke && onPokeAgent && (
-                  <button
-                    type="button"
-                    disabled={pokingAgentId === settingsMenu.agent.id}
-                    className="imp-ws-mobile-menu-item"
-                    onClick={() => {
-                      const aid = settingsMenu.agent.id;
-                      closeMenu();
-                      onPokeAgent(aid);
-                    }}
-                  >
-                    <Zap className="h-3.5 w-3.5 shrink-0" />
+                    <Pin className="h-3.5 w-3.5 shrink-0" />
                     <span>
-                      {pokingAgentId === settingsMenu.agent.id
+                      {Boolean(conv.pinned) || pinnedIds.includes(conv.id)
                         ? isRu
-                          ? 'Бужу…'
-                          : 'Waking…'
+                          ? 'Открепить'
+                          : 'Unpin'
                         : isRu
-                          ? 'Разбудить'
-                          : 'Poke'}
+                          ? 'Закрепить'
+                          : 'Pin'}
                     </span>
                   </button>
-                )}
-                {settingsMenu.agent.state === 'wait' && onOpenSecurityCenter && (
+                  {canMoveConv && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-chat-move"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => setMovingChatId(conv.id)}
+                    >
+                      <FolderInput className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'В проект…' : 'Move to project…'}</span>
+                    </button>
+                  )}
+                  {canShareConv && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-chat-share"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        closeMenu();
+                        onClose();
+                        onShareConversation?.(conv);
+                      }}
+                    >
+                      <Share2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
+                    </button>
+                  )}
+                  {canDeleteConv && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-chat-delete"
+                      className="imp-ws-mobile-menu-item text-danger"
+                      onClick={() => setConfirmDeleteId(conv.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Удалить' : 'Delete'}</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
+
+        {settingsMenu?.kind === 'project' && (() => {
+          const proj = settingsMenu.project;
+          const projAccess = resolveResourceAccess(proj);
+          const projSharedIn = projAccess.kind === 'shared_in';
+          const canAddProjChat = hasCapability(proj, 'write');
+          const canRenameProj = hasCapability(proj, 'rename');
+          const canShareProj = Boolean(onShareProject) && hasCapability(proj, 'manage_shares');
+          const canDeleteProj = hasCapability(proj, 'delete');
+          return (
+            <div className="flex flex-col gap-0.5 p-1">
+              {projSharedIn && (
+                <div className="px-2 py-1 text-2xs text-muted mb-0.5 imp-sidebar-menu-meta">
+                  {projAccess.owner_label || proj.owner_label || proj.owner_id} ·{' '}
+                  {formatAccessRoleLabel(projAccess.right, isRu)}
+                </div>
+              )}
+              {confirmDeleteId === proj.id && canDeleteProj ? (
+                <div className="flex flex-col gap-2 p-1.5">
+                  <span className="text-xs font-medium text-danger">
+                    {isRu ? 'Удалить проект?' : 'Delete project?'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="danger"
+                      onClick={() => {
+                        const pid = proj.id;
+                        closeMenu();
+                        onDeleteProject(pid);
+                      }}
+                    >
+                      {isRu ? 'Удалить' : 'Delete'}
+                    </Button>
+                    <Button size="xs" variant="ghost" onClick={() => setConfirmDeleteId(null)}>
+                      {isRu ? 'Отмена' : 'Cancel'}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {canAddProjChat && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-project-add-chat"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        const pid = proj.id;
+                        closeMenu();
+                        setExpandedProjects((prev) => ({ ...prev, [pid]: true }));
+                        onNewChat(pid);
+                        onClose();
+                      }}
+                    >
+                      <Plus className="h-3.5 w-3.5 shrink-0" />
+                      <span>{tx('workspace.sidebar.add_chat')}</span>
+                    </button>
+                  )}
+                  {onOpenProjectFiles && hasCapability(proj, 'read') && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-project-files"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        closeMenu();
+                        onClose();
+                        onOpenProjectFiles(proj);
+                      }}
+                    >
+                      <FileText className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Файлы проекта' : 'Project files'}</span>
+                    </button>
+                  )}
+                  {canRenameProj && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-project-rename"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        setEditingProjectId(proj.id);
+                        closeMenu();
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5 shrink-0" />
+                      <span>{tx('workspace.sidebar.rename')}</span>
+                    </button>
+                  )}
+                  {canShareProj && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-project-share"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        closeMenu();
+                        onClose();
+                        onShareProject?.(proj);
+                      }}
+                    >
+                      <Share2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
+                    </button>
+                  )}
+                  {canDeleteProj && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-project-delete"
+                      className="imp-ws-mobile-menu-item text-danger"
+                      onClick={() => setConfirmDeleteId(proj.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Удалить' : 'Delete'}</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
+
+        {settingsMenu?.kind === 'agent' && (() => {
+          const ag = settingsMenu.agent;
+          const agAccess = resolveResourceAccess(ag);
+          const agSharedIn = agAccess.kind === 'shared_in';
+          const canMoveAgent =
+            Boolean(onAssignAgentProject) &&
+            !agSharedIn &&
+            hasCapability(ag, 'write') &&
+            writableProjects.length > 0;
+          const canShareAgent = Boolean(onShareAgent) && hasCapability(ag, 'manage_shares');
+          const canPokeAgent =
+            Boolean(onPokeAgent) && hasCapability(ag, 'poke') && ag.can_poke !== false;
+          return (
+            <div className="flex flex-col gap-1 p-1.5">
+              {movingAgentId === ag.id && canMoveAgent && onAssignAgentProject ? (
+                <div className="flex flex-col gap-0.5">
+                  <div className="px-2 py-1 text-2xs font-semibold uppercase text-muted">
+                    {isRu ? 'Назначить агента в проект' : 'Assign agent to project'}
+                  </div>
                   <button
                     type="button"
                     className="imp-ws-mobile-menu-item"
                     onClick={() => {
                       closeMenu();
-                      onClose();
-                      onOpenSecurityCenter();
+                      void onAssignAgentProject(ag, null);
                     }}
                   >
-                    <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                    <span>{isRu ? 'Проверить' : 'Review'}</span>
+                    <span>{isRu ? 'Без проекта (в Agents)' : 'Unassigned (in Agents)'}</span>
                   </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
+                  {writableProjects.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        setExpandedProjects((prev) => ({ ...prev, [p.id]: true }));
+                        closeMenu();
+                        void onAssignAgentProject(ag, p.id);
+                      }}
+                    >
+                      <span className="truncate">{p.name}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div className="px-1 text-xs font-semibold text-body truncate">
+                    {agentDisplayName(ag)}
+                  </div>
+                  {agSharedIn && (
+                    <div className="px-1 text-2xs text-primary">
+                      {isRu ? 'Общий' : 'Shared'} · {agAccess.owner_label || ag.owner_label || ag.owner_id} ·{' '}
+                      {formatAccessRoleLabel(agAccess.right, isRu)}
+                    </div>
+                  )}
+                  {ag.device && (
+                    <div className="px-1 flex items-center gap-1 text-2xs text-muted">
+                      <Laptop className="h-3 w-3 shrink-0" />
+                      <span className="truncate">{ag.device}</span>
+                    </div>
+                  )}
+                  {(ag.summary || ag.task || ag.need) && (
+                    <div className="px-1 text-2xs text-muted">
+                      {ag.need || ag.summary || ag.task}
+                    </div>
+                  )}
+                  {onSelectAgent && (
+                    <button
+                      type="button"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        closeMenu();
+                        onClose();
+                        onSelectAgent(ag);
+                      }}
+                    >
+                      <Laptop className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {canPokeAgent
+                          ? isRu
+                            ? 'Управлять агентом'
+                            : 'Inspect & steer'
+                          : isRu
+                            ? 'Открыть агента'
+                            : 'Inspect agent'}
+                      </span>
+                    </button>
+                  )}
+                  {ag.conversation_id && onOpenAgentConversation && (
+                    <button
+                      type="button"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        const cid = ag.conversation_id!;
+                        closeMenu();
+                        onOpenAgentConversation(cid);
+                        onClose();
+                      }}
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Открыть историю' : 'Open history'}</span>
+                    </button>
+                  )}
+                  {canMoveAgent && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-agent-move-project"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => setMovingAgentId(ag.id)}
+                    >
+                      <FolderInput className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Проект агента…' : 'Assign to project…'}</span>
+                    </button>
+                  )}
+                  {canShareAgent && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-agent-share"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        closeMenu();
+                        onClose();
+                        onShareAgent?.(ag);
+                      }}
+                    >
+                      <Share2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Доступ и шаринг' : 'Sharing & access'}</span>
+                    </button>
+                  )}
+                  {canPokeAgent && (
+                    <button
+                      type="button"
+                      data-testid="ws-sidebar-agent-poke"
+                      disabled={pokingAgentId === ag.id}
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        const aid = ag.id;
+                        closeMenu();
+                        onPokeAgent?.(aid);
+                      }}
+                    >
+                      <Zap className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {pokingAgentId === ag.id
+                          ? isRu
+                            ? 'Бужу…'
+                            : 'Waking…'
+                          : isRu
+                            ? 'Разбудить'
+                            : 'Poke'}
+                      </span>
+                    </button>
+                  )}
+                  {ag.state === 'wait' && onOpenSecurityCenter && (
+                    <button
+                      type="button"
+                      className="imp-ws-mobile-menu-item"
+                      onClick={() => {
+                        closeMenu();
+                        onClose();
+                        onOpenSecurityCenter();
+                      }}
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isRu ? 'Проверить' : 'Review'}</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
       </PortalPopover>
     </>
   );

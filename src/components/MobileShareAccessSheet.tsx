@@ -22,17 +22,32 @@ import {
   resolveDesktopAgentName,
   type LiveAgentSession,
 } from '../features/verification/verificationApi';
+import {
+  formatAccessRoleLabel,
+  hasCapability,
+  isSharedInResource,
+  resolveResourceAccess,
+} from '../lib/access';
+import { formatSurfaceBadge } from '../lib/channelGroups';
 import type {
   CentralShareGrant,
   CentralShareGranteeKind,
   CentralShareResourceType,
   CentralShareRight,
+  ProjectMember,
+  ResourceAccess,
 } from '../types';
 
 export interface MobileShareAccessTarget {
   resourceType: CentralShareResourceType;
   resourceId: string;
   title: string;
+  access?: ResourceAccess | null;
+  ownerId?: string | null;
+  ownerLabel?: string | null;
+  myRole?: string | null;
+  myRight?: string | null;
+  shared?: boolean;
 }
 
 export interface MobileShareAccessSheetProps {
@@ -62,8 +77,14 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
   onExportTranscript,
 }) => {
   const [shares, setShares] = useState<CentralShareGrant[]>([]);
+  const [projectMembers, setProjectMembers] = useState<ProjectMember[]>([]);
+  const [projectAccess, setProjectAccess] = useState<ResourceAccess | null>(null);
+  const [myProjectRole, setMyProjectRole] = useState<string | null>(null);
+  const [ownerLabelFromServer, setOwnerLabelFromServer] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [resendingId, setResendingId] = useState<string | null>(null);
+  const [resentId, setResentId] = useState<string | null>(null);
   const [linkingId, setLinkingId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [granteeKind, setGranteeKind] = useState<CentralShareGranteeKind>('user');
@@ -110,17 +131,67 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
           status: 'pending',
         },
       ]);
+      if (target.resourceType === 'project') {
+        setMyProjectRole('owner');
+        setProjectMembers([
+          {
+            share_id: null,
+            kind: 'user',
+            label: isRu ? 'Вы (Владелец)' : 'You (Owner)',
+            role: 'owner',
+            status: 'active',
+            is_you: true,
+          },
+          {
+            share_id: 'shr_preview_1',
+            kind: 'user',
+            label: 'Alex (Lead)',
+            role: 'work',
+            status: 'active',
+            is_you: false,
+          },
+          {
+            share_id: 'shr_preview_2',
+            kind: 'user',
+            label: 'guest@imperal.io',
+            role: 'view',
+            status: 'pending',
+            is_you: false,
+          },
+        ]);
+      } else {
+        setProjectMembers([]);
+        setMyProjectRole(null);
+      }
       setError(null);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const res = await api.listCentralShares({
-        resource_type: target.resourceType,
-        resource_id: target.resourceId,
-        direction: 'all',
-      });
+      const [res, membersRes] = await Promise.all([
+        api.listCentralShares({
+          resource_type: target.resourceType,
+          resource_id: target.resourceId,
+          direction: 'all',
+        }),
+        target.resourceType === 'project'
+          ? api.getProjectMembers(target.resourceId)
+          : Promise.resolve(null),
+      ]);
+      if (membersRes && membersRes.ok) {
+        setProjectMembers(
+          membersRes.members.filter((m) => m.status !== 'revoked' && m.status !== 'expired')
+        );
+        setMyProjectRole(membersRes.my_role ?? null);
+        setProjectAccess(membersRes.access ?? null);
+        setOwnerLabelFromServer(membersRes.owner_label ?? null);
+      } else {
+        setProjectMembers([]);
+        setMyProjectRole(null);
+        setProjectAccess(null);
+        setOwnerLabelFromServer(null);
+      }
       if (res.ok) {
         setShares(
           res.shares.filter(
@@ -131,7 +202,7 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
               s.resource_id === target.resourceId
           )
         );
-      } else {
+      } else if (!membersRes?.ok) {
         setShares([]);
         setError(res.error || (isRu ? 'Не удалось загрузить доступы' : 'Failed to load shares'));
       }
@@ -155,6 +226,11 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
       setError(null);
       setGranteeInput('');
       setGranteeKind('user');
+      setProjectMembers([]);
+      setMyProjectRole(null);
+      setProjectAccess(null);
+      setOwnerLabelFromServer(null);
+      setResentId(null);
     }
   }, [open, target?.resourceId, loadShares]);
 
@@ -252,6 +328,9 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
             item.id === shareId ? { ...item, right: nextRight, role: nextRight } : item
           )
         );
+        setProjectMembers((prev) =>
+          prev.map((m) => (m.share_id === shareId ? { ...m, role: nextRight } : m))
+        );
         onChanged?.();
       } else {
         setError(res.error || (isRu ? 'Не удалось изменить права' : 'Failed to update access'));
@@ -299,6 +378,7 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
       const res = await api.revokeCentralShare(shareId);
       if (res.ok) {
         setShares((prev) => prev.filter((item) => item.id !== shareId));
+        setProjectMembers((prev) => prev.filter((m) => m.share_id !== shareId));
         onChanged?.();
       } else {
         setError(res.error || (isRu ? 'Не удалось отозвать доступ' : 'Failed to revoke access'));
@@ -308,7 +388,57 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
     }
   };
 
+  const handleResend = async (shareId: string) => {
+    if (isPreviewRuntime()) {
+      setResentId(shareId);
+      window.setTimeout(() => setResentId((cur) => (cur === shareId ? null : cur)), 1800);
+      return;
+    }
+    setResendingId(shareId);
+    setError(null);
+    try {
+      const res = await api.resendCentralShare(shareId);
+      if (res.ok) {
+        setResentId(shareId);
+        window.setTimeout(() => setResentId((cur) => (cur === shareId ? null : cur)), 1800);
+      } else {
+        setError(res.error || (isRu ? 'Не удалось отправить повторно' : 'Failed to resend invite'));
+      }
+    } finally {
+      setResendingId(null);
+    }
+  };
+
   const selectableAgents = liveAgents.filter((ag) => ag.id !== target?.resourceId);
+  const useCanonicalProjectMembers =
+    target?.resourceType === 'project' && projectMembers.length > 0;
+  const incomingGrantForTarget = shares.find((s) => s.direction === 'incoming');
+  const effectiveAccess: ResourceAccess = resolveResourceAccess({
+    access:
+      projectAccess ??
+      target?.access ??
+      incomingGrantForTarget?.access ??
+      null,
+    owner_id: target?.ownerId ?? incomingGrantForTarget?.owner_id ?? null,
+    owner_label:
+      ownerLabelFromServer ??
+      target?.ownerLabel ??
+      incomingGrantForTarget?.owner_label ??
+      incomingGrantForTarget?.granted_by_label ??
+      null,
+    my_role: myProjectRole ?? target?.myRole ?? incomingGrantForTarget?.role ?? null,
+    my_right: target?.myRight ?? incomingGrantForTarget?.right ?? null,
+    shared: target?.shared ?? Boolean(incomingGrantForTarget),
+    direction: incomingGrantForTarget ? 'incoming' : undefined,
+    share_id: incomingGrantForTarget?.id ?? null,
+  });
+  const canManageAccess = hasCapability(effectiveAccess, 'manage_shares');
+  const isSharedTarget = isSharedInResource(effectiveAccess);
+  const effectiveOwnerLabel =
+    effectiveAccess.owner_label || ownerLabelFromServer || target?.ownerLabel || '';
+  const effectiveRoleLabel = formatAccessRoleLabel(effectiveAccess.role, isRu);
+  const shareById = new Map(shares.map((s) => [s.id, s]));
+  const totalVisibleMembers = useCanonicalProjectMembers ? projectMembers.length : shares.length;
 
   return (
     <MobileSheet
@@ -328,6 +458,27 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
       }
     >
       <div className="space-y-4 p-3">
+        {!canManageAccess && (
+          <div
+            data-testid="mobile-share-readonly-banner"
+            className="imp-share-empty px-3 py-2.5 text-xs text-muted flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>
+              {isSharedTarget && effectiveOwnerLabel
+                ? isRu
+                  ? `Общий доступ · Владелец: ${effectiveOwnerLabel}`
+                  : `Shared resource · Owner: ${effectiveOwnerLabel}`
+                : isRu
+                  ? 'Управление доступом недоступно для вашей роли'
+                  : 'Access management is disabled for your role'}
+            </span>
+            <span className="imp-mobile-status-pill imp-mobile-status-pill--muted">
+              {effectiveRoleLabel}
+            </span>
+          </div>
+        )}
+
+        {canManageAccess && (
         <form onSubmit={(e) => void handleInvite(e)} className="imp-share-card p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-body">
@@ -434,6 +585,7 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
             </Button>
           </div>
         </form>
+        )}
 
         {error && (
           <div className="imp-share-error px-3 py-2 text-xs text-danger">{error}</div>
@@ -445,24 +597,183 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
               <Users className="h-3.5 w-3.5" />
               <span>{isRu ? 'Кто имеет доступ' : 'Who has access'}</span>
             </span>
-            <span className="text-2xs text-muted">{shares.length}</span>
+            <span className="text-2xs text-muted">{totalVisibleMembers}</span>
           </div>
 
-          {loading && shares.length === 0 ? (
+          {loading && totalVisibleMembers === 0 ? (
             <div className="flex items-center justify-center py-6 text-xs text-muted gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>{isRu ? 'Загружаю доступы…' : 'Loading access…'}</span>
             </div>
-          ) : shares.length === 0 ? (
+          ) : totalVisibleMembers === 0 ? (
             <div className="imp-share-empty px-3 py-4 text-center text-xs text-muted">
               {isRu ? 'Пока ни с кем не расшарено' : 'Not shared with anyone yet'}
+            </div>
+          ) : useCanonicalProjectMembers ? (
+            <div className="space-y-2">
+              {projectMembers.map((member, idx) => {
+                const grant = member.share_id ? shareById.get(member.share_id) : undefined;
+                const canEditMember =
+                  canManageAccess &&
+                  Boolean(member.share_id) &&
+                  member.role !== 'owner' &&
+                  !member.is_you &&
+                  (!grant || grant.direction !== 'incoming');
+                const shareId = member.share_id || '';
+                const isBusy = Boolean(shareId) && busyId === shareId;
+                const isResending = Boolean(shareId) && resendingId === shareId;
+                const isLinking = Boolean(shareId) && linkingId === shareId;
+                const isPending = member.status === 'pending';
+                const currentRole = member.role || 'view';
+                const memberSurfaces = Array.isArray(member.surfaces)
+                  ? member.surfaces
+                      .map((s) => formatSurfaceBadge(s, isRu))
+                      .filter((s, i, arr) => Boolean(s) && arr.indexOf(s) === i)
+                  : [];
+                const roleLabel = formatAccessRoleLabel(currentRole, isRu);
+                return (
+                  <div
+                    key={member.share_id || member.user_id || `${member.kind}_${member.label}_${idx}`}
+                    data-testid={`mobile-project-member-row-${member.share_id || idx}`}
+                    className="imp-share-row px-3 py-2.5 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {typeof member.online === 'boolean' && (
+                          <span
+                            aria-label={member.online ? (isRu ? 'В сети' : 'Online') : (isRu ? 'Не в сети' : 'Offline')}
+                            className={`h-2 w-2 shrink-0 ${
+                              member.online ? 'imp-presence-dot--online' : 'imp-presence-dot--offline'
+                            }`}
+                          />
+                        )}
+                        {member.kind === 'agent' ? (
+                          <Bot className="h-3.5 w-3.5 shrink-0 text-primary" />
+                        ) : (
+                          <User className="h-3.5 w-3.5 shrink-0 text-muted" />
+                        )}
+                        <span className="truncate text-sm font-medium text-body">{member.label}</span>
+                        {member.is_you && (
+                          <span className="shrink-0 text-2xs text-muted">
+                            {isRu ? '(вы)' : '(you)'}
+                          </span>
+                        )}
+                        {isPending && (
+                          <span className="inline-flex items-center gap-0.5 shrink-0 text-2xs font-medium text-warning">
+                            <Clock className="h-3 w-3" />
+                            <span>{isRu ? 'Ожидает' : 'Pending'}</span>
+                          </span>
+                        )}
+                      </div>
+                      {memberSurfaces.length > 0 && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {memberSurfaces.map((surfLabel) => (
+                            <span
+                              key={surfLabel}
+                              className="imp-mobile-status-pill imp-mobile-status-pill--muted imp-cowork-meta"
+                            >
+                              {surfLabel}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {canEditMember ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                          {availableRights.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleRightChange(shareId, opt.value)}
+                              className={`imp-share-role-pill px-1.5 py-0.5 text-2xs font-medium transition-colors ${
+                                currentRole === opt.value
+                                  ? 'imp-share-role-pill--active text-primary'
+                                  : 'text-muted hover:text-body'
+                              }`}
+                            >
+                              {isRu ? opt.labelRu : opt.labelEn}
+                            </button>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-2xs text-muted">{roleLabel}</div>
+                      )}
+                    </div>
+
+                    {canEditMember && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        {isPending && (
+                          <IconButton
+                            size="sm"
+                            disabled={isResending}
+                            label={isRu ? 'Отправить приглашение повторно' : 'Resend invite'}
+                            onClick={() => void handleResend(shareId)}
+                            icon={
+                              isResending ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : resentId === shareId ? (
+                                <Check className="h-3.5 w-3.5 text-success" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )
+                            }
+                          />
+                        )}
+                        {member.kind === 'user' && grant && (
+                          <IconButton
+                            size="sm"
+                            disabled={isLinking}
+                            label={isRu ? 'Ссылка на приглашение' : 'Share link'}
+                            onClick={() => void handleCopyShareLink(grant)}
+                            icon={
+                              isLinking ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : copiedId === grant.id ? (
+                                <Check className="h-3.5 w-3.5 text-success" />
+                              ) : grant.share_url ? (
+                                <Copy className="h-3.5 w-3.5" />
+                              ) : (
+                                <Link2 className="h-3.5 w-3.5" />
+                              )
+                            }
+                          />
+                        )}
+                        <IconButton
+                          size="sm"
+                          disabled={isBusy}
+                          label={
+                            isPending
+                              ? isRu
+                                ? 'Отменить приглашение'
+                                : 'Cancel invitation'
+                              : isRu
+                                ? 'Отозвать доступ'
+                                : 'Revoke access'
+                          }
+                          onClick={() => void handleRevoke(shareId)}
+                          className="text-danger"
+                          icon={
+                            isBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-3.5 w-3.5" />
+                            )
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <div className="space-y-2">
               {shares.map((grant) => {
                 const isIncoming = grant.direction === 'incoming';
+                const canEditGrant = canManageAccess && !isIncoming;
                 const label = isIncoming
-                  ? grant.granted_by_label ||
+                  ? grant.owner_label ||
+                    grant.granted_by_label ||
                     grant.granted_by ||
                     grant.grantee_label ||
                     grant.id
@@ -472,9 +783,11 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
                     grant.grantee_id ||
                     grant.id;
                 const isBusy = busyId === grant.id;
+                const isResending = resendingId === grant.id;
                 const isLinking = linkingId === grant.id;
                 const isPending = grant.status === 'pending';
                 const currentRight = grant.right || 'view';
+                const grantRoleLabel = formatAccessRoleLabel(grant.role || currentRight, isRu);
                 return (
                   <div
                     key={grant.id}
@@ -501,7 +814,7 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
                           </span>
                         )}
                       </div>
-                      {!isIncoming && (
+                      {canEditGrant ? (
                         <div className="mt-1.5 flex flex-wrap items-center gap-1">
                           {availableRights.map((opt) => (
                             <button
@@ -519,30 +832,49 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
                             </button>
                           ))}
                         </div>
+                      ) : (
+                        <div className="mt-1 text-2xs text-muted">{grantRoleLabel}</div>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      {!isIncoming && grant.grantee_kind === 'user' && (
-                        <IconButton
-                          size="sm"
-                          disabled={isLinking}
-                          label={isRu ? 'Ссылка на приглашение' : 'Share link'}
-                          onClick={() => void handleCopyShareLink(grant)}
-                          icon={
-                            isLinking ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : copiedId === grant.id ? (
-                              <Check className="h-3.5 w-3.5 text-success" />
-                            ) : grant.share_url ? (
-                              <Copy className="h-3.5 w-3.5" />
-                            ) : (
-                              <Link2 className="h-3.5 w-3.5" />
-                            )
-                          }
-                        />
-                      )}
-                      {!isIncoming && (
+                    {canEditGrant && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        {isPending && (
+                          <IconButton
+                            size="sm"
+                            disabled={isResending}
+                            label={isRu ? 'Отправить приглашение повторно' : 'Resend invite'}
+                            onClick={() => void handleResend(grant.id)}
+                            icon={
+                              isResending ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : resentId === grant.id ? (
+                                <Check className="h-3.5 w-3.5 text-success" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )
+                            }
+                          />
+                        )}
+                        {grant.grantee_kind === 'user' && (
+                          <IconButton
+                            size="sm"
+                            disabled={isLinking}
+                            label={isRu ? 'Ссылка на приглашение' : 'Share link'}
+                            onClick={() => void handleCopyShareLink(grant)}
+                            icon={
+                              isLinking ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : copiedId === grant.id ? (
+                                <Check className="h-3.5 w-3.5 text-success" />
+                              ) : grant.share_url ? (
+                                <Copy className="h-3.5 w-3.5" />
+                              ) : (
+                                <Link2 className="h-3.5 w-3.5" />
+                              )
+                            }
+                          />
+                        )}
                         <IconButton
                           size="sm"
                           disabled={isBusy}
@@ -565,8 +897,8 @@ export const MobileShareAccessSheet: React.FC<MobileShareAccessSheetProps> = ({
                             )
                           }
                         />
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}

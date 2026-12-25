@@ -20,6 +20,7 @@ import { applyBrowserAuthHeader, gatewayFetch } from '../../lib/bridge';
  *   - GET  /v1/agents/live-sessions       (merged active Temporal + open tab sessions; graceful 404 fallback pre-deploy)
  */
 
+import { isPersonChat } from '@imperal/ui-kit/work';
 import type {
   ActiveSession,
   CloudShareRecord,
@@ -45,6 +46,8 @@ import { normalizeDeviceUserCode } from '@imperal/ui-kit/work';
 export { DEFAULT_PANEL_URL, normalizeDeviceUserCode, normalizeDeviceCode, formatDeviceCodeInput } from '@imperal/ui-kit/work';
 
 import { DEFAULT_GATEWAY_URL } from '../../lib/imperalConfig';
+import { normalizeResourceAccess } from '../../lib/access';
+import type { ResourceAccess, ResourceCapability } from '../../types';
 
 export const DEFAULT_VERIFICATION_GATEWAY_URL = DEFAULT_GATEWAY_URL;
 
@@ -110,6 +113,10 @@ function normalizeShareResourceType(raw: unknown): ShareResourceType | null {
     case 'workspace':
     case 'agency':
       return 'account';
+    case 'file':
+    case 'attachment':
+    case 'document':
+      return 'file' as ShareResourceType;
     default:
       return null;
   }
@@ -369,14 +376,16 @@ export function normalizeActiveSession(raw: unknown): SessionWithDeviceKey | nul
       asString(obj.name) ??
       asString(obj.label) ??
       asString(obj.client_name),
-    surface: asString(obj.surface) ?? asString(obj.client_type),
-    platform: asString(obj.platform) ?? asString(obj.os),
+    surface: asString(obj.surface) ?? asString(obj.client_kind) ?? asString(obj.client_type),
+    platform: asString(obj.platform) ?? asString(obj.os_name) ?? asString(obj.os),
     ip_address: asString(obj.ip_address) ?? asString(obj.ip),
     user_agent: asString(obj.user_agent),
     created_at:
       typeof obj.created_at === 'number' || typeof obj.created_at === 'string'
         ? obj.created_at
-        : undefined,
+        : typeof obj.started_at === 'number' || typeof obj.started_at === 'string'
+          ? obj.started_at
+          : undefined,
     last_seen_at:
       typeof obj.last_seen_at === 'number' || typeof obj.last_seen_at === 'string'
         ? obj.last_seen_at
@@ -509,6 +518,16 @@ export interface LiveAgentSession extends OrchestraAgentSession {
   is_local_device?: boolean;
   owner_label?: string;
   access?: string;
+  /** Canonical Coworking & Sharing v2 structured server access object. */
+  resource_access?: ResourceAccess | null;
+  access_kind?: string;
+  access_right?: string;
+  access_role?: string;
+  access_via?: string;
+  access_capabilities?: ResourceCapability[];
+  share_id?: string;
+  shared?: boolean;
+  session_kind?: string;
   limits?: string;
   status?: string;
   activity_state?: string;
@@ -538,6 +557,112 @@ export interface AgentPokeResponse {
   session_id: string;
   status?: string;
   attach_hint?: string;
+}
+
+const EXPLICIT_AGENT_ID_RE = /^(coding|marathon|mcp|agent|orchestra|subagent)[-_]/i;
+const REGULAR_CHAT_ID_RE = /^(conv|chat)[-_]/i;
+const EXPLICIT_AGENT_KINDS = new Set([
+  'mcp',
+  'terminal',
+  'cli',
+  'agent',
+  'marathon',
+  'coding',
+  'orchestra',
+  'external-agent',
+  'subagent',
+]);
+const EXPLICIT_AGENT_SURFACES = new Set([
+  'terminal',
+  'cli',
+  'mcp',
+  'webbee-code',
+  'webbee_code',
+  'agent',
+  'external-agent',
+]);
+
+/**
+ * True iff a live-sessions row represents a session genuinely shared from another user
+ * (never true for the current user's own `access: { kind: "own", right: "owner" }` sessions).
+ */
+export function isSharedLiveAgent(
+  session: Partial<LiveAgentSession> | null | undefined
+): boolean {
+  if (!session) return false;
+  const kind = (
+    session.resource_access?.kind ||
+    session.access_kind ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (kind === 'shared_in' || kind === 'shared') return true;
+  if (kind === 'own' || kind === 'shared_out') return false;
+  if (session.shared === true || session.category === 'shared') return true;
+  if ((session.share_id || '').trim().length > 0) return true;
+  const right = (
+    session.resource_access?.right ||
+    session.access_right ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  if (right && right !== 'owner') {
+    return Boolean((session.owner_id || session.owner_label || '').trim());
+  }
+  return false;
+}
+
+/**
+ * True when a live-sessions row is a regular 1-on-1 personal Webbee chat
+ * (created from iOS, Desktop, Web Panel, Telegram, Android — accessible identically on all surfaces)
+ * rather than a standalone coding/terminal/MCP/marathon/tandem/shared agent.
+ *
+ * Parity with `webbee-code-desktop` v0.2.33 (`isPersonalWebbeeChat`):
+ * - Honors structured `access.kind` / `access.right` so `{ kind: 'own', right: 'owner' }`
+ *   NEVER turns a regular chat into a Cloud Agent.
+ * - Regular `conv_*` chats stay regular chats across all surfaces (including project chats).
+ * - Real agents (`coding-*`, `marathon-*`, `mcp-*`, `agent-*`, tandem, shared agents) stay agents.
+ */
+export function isPersonalWebbeeChat(
+  session: Partial<LiveAgentSession> | null | undefined
+): boolean {
+  if (!session) return false;
+  if (Boolean((session.tandem || '').trim())) return false;
+
+  const id = (session.id || '').trim();
+  const kind = (session.session_kind || session.mode || '').trim().toLowerCase();
+  const surface = (session.surface || '').trim().toLowerCase();
+
+  if (EXPLICIT_AGENT_ID_RE.test(id)) return false;
+  if (EXPLICIT_AGENT_KINDS.has(kind)) return false;
+  if (EXPLICIT_AGENT_SURFACES.has(surface)) return false;
+  if (session.category === 'mcp' || session.category === 'terminal') return false;
+
+  // Canonical regular chat conversation ID (`conv_*` / `chat_*`) or explicit chat kind
+  // is ALWAYS a regular chat across every surface (never a Cloud Agent).
+  if (REGULAR_CHAT_ID_RE.test(id) || kind === 'chat' || kind === 'conversation') {
+    return true;
+  }
+
+  if (isSharedLiveAgent(session)) return false;
+
+  // Desktop coding agents keep category='desktop' -> stay agents.
+  if (session.category === 'desktop') return false;
+
+  return isPersonChat(session as Parameters<typeof isPersonChat>[0]);
+}
+
+/**
+ * Canonical SSoT predicate for whether a `GET /v1/agents/live-sessions` row is a real agent
+ * (eligible for the Agents list, Remote Agent Bar, instruction/steer mode, and Live Activity).
+ */
+export function isRealLiveAgent(
+  session: Partial<LiveAgentSession> | null | undefined
+): boolean {
+  if (!session) return false;
+  return !isPersonalWebbeeChat(session);
 }
 
 function normalizeAgentCategory(
@@ -671,14 +796,55 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const projectId =
       asString(obj.project_id) ??
       (projectObj ? asString(projectObj.id) ?? asString(projectObj.project_id) : undefined);
+    const accessObj =
+      obj.access && typeof obj.access === 'object' && !Array.isArray(obj.access)
+        ? (obj.access as Record<string, unknown>)
+        : null;
+    const rawAccessKind = asString(accessObj?.kind) ?? asString(obj.access_kind);
+    const rawAccessRight =
+      asString(accessObj?.right) ?? asString(accessObj?.role) ?? asString(obj.access_right);
+    const shareId = asString(obj.share_id) ?? asString(accessObj?.share_id);
     const ownerId =
       asString(obj.owner_id) ??
       asString(obj.owner_user_id) ??
+      asString(accessObj?.owner_id) ??
       asString(obj.shared_by);
     const ownerLabel =
       asString(obj.owner_label) ??
       asString(obj.owner_email) ??
+      asString(accessObj?.owner_label) ??
       asString(obj.shared_by_label);
+    const resourceAccess = normalizeResourceAccess(accessObj, {
+      owner_id: ownerId ?? null,
+      owner_label: ownerLabel ?? null,
+      my_right: rawAccessRight ?? null,
+      my_role: asString(accessObj?.role) ?? asString(obj.my_role) ?? rawAccessRight ?? null,
+      share_id: shareId ?? null,
+      via: asString(accessObj?.via) ?? asString(obj.via) ?? null,
+      shared:
+        typeof obj.shared === 'boolean'
+          ? obj.shared
+          : rawAccessKind?.toLowerCase() === 'shared_in' ||
+            rawAccessKind?.toLowerCase() === 'shared' ||
+            Boolean(shareId),
+      direction:
+        rawAccessKind?.toLowerCase() === 'shared_out'
+          ? 'outgoing'
+          : rawAccessKind?.toLowerCase() === 'shared_in' || rawAccessKind?.toLowerCase() === 'shared'
+            ? 'incoming'
+            : null,
+    });
+    const accessKind = resourceAccess?.kind ?? rawAccessKind;
+    const accessRight = resourceAccess?.right ?? rawAccessRight;
+    const accessRole = resourceAccess?.role ?? asString(accessObj?.role);
+    const accessVia = resourceAccess?.via ?? asString(accessObj?.via);
+    const accessCapabilities = resourceAccess?.capabilities;
+    const sharedFlag =
+      typeof obj.shared === 'boolean'
+        ? obj.shared
+        : accessKind === 'shared_in' ||
+          rawAccessKind?.toLowerCase() === 'shared' ||
+          Boolean(shareId);
     const pendingConsent =
       obj.pending_consent &&
       typeof obj.pending_consent === 'object' &&
@@ -820,6 +986,15 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       locality: asString(obj.locality),
       is_local_device: typeof obj.is_local_device === 'boolean' ? obj.is_local_device : undefined,
       access: summarizeMetaField(obj.access),
+      resource_access: resourceAccess,
+      access_kind: accessKind,
+      access_right: accessRight,
+      access_role: accessRole,
+      access_via: accessVia,
+      access_capabilities: accessCapabilities,
+      share_id: shareId,
+      shared: sharedFlag,
+      session_kind: kind,
       limits: summarizeMetaField(obj.limits),
       status: statusStr,
       activity_state: activityStateStr,
@@ -903,8 +1078,19 @@ export function mergeAgentSessions(
       location_label: live.location_label ?? existing.location_label,
       locality: live.locality ?? existing.locality,
       is_local_device: live.is_local_device ?? existing.is_local_device,
+      project_id: live.project_id ?? existing.project_id,
+      owner_id: live.owner_id ?? existing.owner_id,
       owner_label: live.owner_label ?? existing.owner_label,
       access: live.access ?? existing.access,
+      resource_access: live.resource_access ?? existing.resource_access,
+      access_kind: live.access_kind ?? existing.access_kind,
+      access_right: live.access_right ?? existing.access_right,
+      access_role: live.access_role ?? existing.access_role,
+      access_via: live.access_via ?? existing.access_via,
+      access_capabilities: live.access_capabilities ?? existing.access_capabilities,
+      share_id: live.share_id ?? existing.share_id,
+      shared: live.shared ?? existing.shared,
+      session_kind: live.session_kind ?? existing.session_kind,
       limits: live.limits ?? existing.limits,
       status: live.status ?? existing.status,
       activity_state: live.activity_state ?? existing.activity_state,
@@ -915,8 +1101,6 @@ export function mergeAgentSessions(
       can_reply: live.can_reply ?? existing.can_reply,
       conversation_id: live.conversation_id ?? existing.conversation_id,
       summary: live.summary ?? existing.summary,
-      project_id: live.project_id ?? existing.project_id,
-      owner_id: live.owner_id ?? existing.owner_id,
       step: live.step ?? existing.step,
       question: live.question ?? existing.question,
       options: live.options ?? existing.options,
@@ -1059,14 +1243,13 @@ export class VerificationApiClient {
           : 'reject';
 
     const payload: Record<string, unknown> = {
-      confirmation_id: id,
       decision: canonicalDecision,
     };
     if (options?.actionId?.trim()) {
       payload.action_id = options.actionId.trim();
     }
     if (options?.answer?.trim()) {
-      payload.answer = options.answer.trim();
+      payload.text = options.answer.trim();
     }
     if (options?.deviceAssertion?.trim()) {
       payload.device_assertion = options.deviceAssertion.trim();
@@ -1417,10 +1600,15 @@ export class VerificationApiClient {
 
   /**
    * Canonical wake / poke / reply for a live agent session (live gateway `auth.imperal.io` / Desktop AgentReplyBox):
-   * `POST /v1/agents/{session_id}/poke` with `{ reason: "user_poke", iid, text? }`.
+   * `POST /v1/agents/{session_id}/poke` with `{ reason: "user_poke", iid, text?, owner_id? }`.
+   * Passes `owner_id` for cross-account shared agents so gateway verifies `run` capability.
    * Falls back to `POST /v1/agent/sessions/{session_id}/inject` (when text is given) on 404/405.
    */
-  async pokeAgentSession(sessionId: string, prompt?: string): Promise<AgentPokeResponse> {
+  async pokeAgentSession(
+    sessionId: string,
+    prompt?: string,
+    ownerId?: string | null
+  ): Promise<AgentPokeResponse> {
     const id = sessionId.trim();
     if (!id) {
       throw new VerificationApiError(422, 'Session id is required', 'invalid_session_id');
@@ -1430,12 +1618,16 @@ export class VerificationApiClient {
         ? crypto.randomUUID()
         : `p_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const trimmed = prompt?.trim() || '';
+    const cleanOwner = typeof ownerId === 'string' ? ownerId.trim() : '';
     const payload: Record<string, unknown> = {
       reason: 'user_poke',
       iid,
     };
     if (trimmed) {
       payload.text = trimmed;
+    }
+    if (cleanOwner && /^[A-Za-z0-9_-]{1,128}$/.test(cleanOwner)) {
+      payload.owner_id = cleanOwner;
     }
     let raw: unknown;
     try {
@@ -1447,7 +1639,13 @@ export class VerificationApiClient {
       if (trimmed && err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
         raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/inject`, {
           method: 'POST',
-          body: JSON.stringify({ text: trimmed, steer_iid: iid }),
+          body: JSON.stringify({
+            text: trimmed,
+            steer_iid: iid,
+            ...(cleanOwner && /^[A-Za-z0-9_-]{1,128}$/.test(cleanOwner)
+              ? { owner_id: cleanOwner }
+              : {}),
+          }),
         });
       } else {
         throw err;
@@ -1775,18 +1973,30 @@ export const buildPreviewVerificationSnapshot = createPreviewVerificationSnapsho
 export function withLiveState(agents: OrchestraAgentSession[], _nowSec = Date.now() / 1000): OrchestraAgentSession[] {
   // Never promote an idle session to 'work' solely because its heartbeat/updated_at is recent.
   // A session is 'work' ONLY when Webbee is genuinely working (busy / active turn), and 'wait'
-  // when waiting for user input or approval; idle sessions remain 'idle'.
+  // when waiting for user input or approval (canonical gateway activity_state === 'waiting');
+  // idle sessions remain 'idle'.
   return agents.map((a) => {
     const live = a as LiveAgentSession;
-    if (live.pending_consent || (typeof a.need === 'string' && a.need.trim().length > 0)) {
+    const act = String(live.activity_state || '').trim().toLowerCase();
+    if (act === 'fail' || act === 'failed' || act === 'error' || a.state === 'fail') {
+      return a.state === 'fail' ? a : { ...a, state: 'fail' };
+    }
+    if (
+      act === 'wait' ||
+      act === 'waiting' ||
+      act === 'blocked' ||
+      act === 'needs_user' ||
+      live.pending_consent ||
+      (typeof a.need === 'string' && a.need.trim().length > 0) ||
+      (typeof live.question === 'string' && live.question.trim().length > 0)
+    ) {
       return a.state === 'wait' ? a : { ...a, state: 'wait' };
     }
-    const act = String(live.activity_state || '').trim().toLowerCase();
-    if (live.busy === true || act === 'working' || act === 'busy' || act === 'active' || act === 'streaming') {
+    if (live.busy === true || act === 'working' || act === 'work' || act === 'busy' || act === 'active' || act === 'streaming') {
       return a.state === 'work' ? a : { ...a, state: 'work' };
     }
     if (live.busy === false || act === 'idle' || act === 'ready' || act === 'standby') {
-      return a.state === 'idle' || a.state === 'fail' ? a : { ...a, state: 'idle' };
+      return a.state === 'idle' ? a : { ...a, state: 'idle' };
     }
     return a;
   });

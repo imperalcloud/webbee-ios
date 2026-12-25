@@ -1,5 +1,6 @@
 import { applyBrowserAuthHeader, gatewayFetch, invokeCommand, isTauriEnvironment } from './bridge';
 import { getClientSurface } from '../features/mobile/platform';
+import { normalizeResourceAccess, resolveResourceAccess } from './access';
 import {
   buildDeviceIdentityHeaders,
   clientKindOf,
@@ -345,7 +346,6 @@ class ApiClient {
         email,
         password,
         ...(kind ? { client_kind: kind } : {}),
-        surface: getClientSurface(),
         device_type: identity.device_type,
         os_name: identity.os_name,
         os_version: identity.os_version,
@@ -488,7 +488,6 @@ class ApiClient {
         ...(kind ? { client_kind: kind } : {}),
         ...(cleanAccount ? { account: cleanAccount } : {}),
         surface: getClientSurface(),
-        client_name: identity.device_name,
         device_type: identity.device_type,
         os_name: identity.os_name,
         os_version: identity.os_version,
@@ -626,13 +625,14 @@ class ApiClient {
     plan: string,
     period: string = 'monthly'
   ): Promise<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }> {
-    const payload = { plan: plan.trim().toLowerCase(), period: period.trim().toLowerCase() || 'monthly' };
+    const cleanPlan = plan.trim().toLowerCase();
+    const cleanPeriod = period.trim().toLowerCase() || 'monthly';
     try {
       return await this.request<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }>(
         '/v1/billing/checkout',
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ plan: cleanPlan, period: cleanPeriod }),
         }
       );
     } catch (err) {
@@ -641,7 +641,7 @@ class ApiClient {
           '/v1/billing/subscribe',
           {
             method: 'POST',
-            body: JSON.stringify(payload),
+            body: JSON.stringify({ plan_id: cleanPlan, period: cleanPeriod }),
           }
         );
       }
@@ -672,6 +672,16 @@ class ApiClient {
         const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : '');
         const id = str(r.id) || str(r.conversation_id);
         if (!id) continue;
+        const access = normalizeResourceAccess(r.access, {
+          owner_id: str(r.owner_id) || null,
+          owner_label: str(r.owner_label) || str(r.owner_email) || null,
+          my_role: str(r.my_role) || str(r.role) || null,
+          my_right: str(r.my_right) || str(r.right) || null,
+          shared: true,
+          direction: str(r.direction) || 'incoming',
+          share_id: str(r.share_id) || null,
+          via: str(r.via) || 'direct',
+        });
         out.push({
           id,
           title: str(r.title) || str(r.name) || `Conversation ${id.slice(0, 8)}`,
@@ -684,11 +694,15 @@ class ApiClient {
           pinned: Boolean(r.pinned),
           archived: Boolean(r.archived),
           project_id: str(r.project_id) || null,
-          owner_id: str(r.owner_id) || null,
-          my_role: str(r.my_role) || str(r.right) || str(r.role) || null,
-          via: str(r.via) || null,
-          share_id: str(r.share_id) || null,
+          owner_id: str(r.owner_id) || access?.owner_id || null,
+          owner_label: str(r.owner_label) || str(r.owner_email) || access?.owner_label || null,
+          my_role: str(r.my_role) || str(r.role) || access?.role || null,
+          my_right: str(r.my_right) || str(r.right) || access?.right || null,
+          direction: str(r.direction) || 'incoming',
+          via: str(r.via) || access?.via || null,
+          share_id: str(r.share_id) || access?.share_id || null,
           shared: true,
+          access: access ?? null,
         });
       }
       return out;
@@ -774,6 +788,7 @@ class ApiClient {
     ext_id?: string;
     attachments?: unknown[];
     voice_mode?: 'off' | 'live';
+    owner_id?: string | null;
   }): Promise<{
     ok: boolean;
     message_id?: string;
@@ -798,6 +813,10 @@ class ApiClient {
     const eid = typeof params.ext_id === 'string' ? params.ext_id.trim() : '';
     if (eid && /^[A-Za-z0-9_.-]{1,128}$/.test(eid)) {
       body.ext_id = eid;
+    }
+    const oid = typeof params.owner_id === 'string' ? params.owner_id.trim() : '';
+    if (oid && /^[A-Za-z0-9_-]{1,128}$/.test(oid)) {
+      body.owner_id = oid;
     }
     if (Array.isArray(params.attachments) && params.attachments.length > 0) {
       const validAtt = params.attachments
@@ -829,6 +848,111 @@ class ApiClient {
         });
       }
       throw err;
+    }
+  }
+
+  /**
+   * POST /v1/conversations/{id}/control — canonical control act (steer | cancel | mode) with optional owner_id.
+   */
+  async controlConversation(
+    conversationId: string,
+    payload: import('../types').ConversationControlPayload
+  ): Promise<import('../types').ConversationControlResponse> {
+    const cid = conversationId.trim();
+    if (!cid) {
+      return { ok: false, status: 422, error: 'Missing conversation_id' };
+    }
+    const body: Record<string, unknown> = {
+      action: payload.action,
+      surface: payload.surface?.trim() || getClientSurface(),
+    };
+    if (typeof payload.text === 'string' && payload.text.trim()) {
+      body.text = payload.text.trim();
+    }
+    if (typeof payload.mode === 'string' && payload.mode.trim()) {
+      body.mode = payload.mode.trim();
+    }
+    if (typeof payload.turn_id === 'string' && payload.turn_id.trim()) {
+      body.turn_id = payload.turn_id.trim();
+    }
+    const oid = typeof payload.owner_id === 'string' ? payload.owner_id.trim() : '';
+    let qs = '';
+    if (oid && /^[A-Za-z0-9_-]{1,128}$/.test(oid)) {
+      body.owner_id = oid;
+      qs = `?owner_id=${encodeURIComponent(oid)}`;
+    }
+    try {
+      const res = await this.request<Record<string, unknown>>(
+        `/v1/conversations/${encodeURIComponent(cid)}/control${qs}`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }
+      );
+      return {
+        ok: res?.ok !== false,
+        status: 200,
+        action: typeof res?.action === 'string' ? res.action : payload.action,
+        conversation_id: typeof res?.conversation_id === 'string' ? res.conversation_id : cid,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return { ok: false, status: err.status, conversation_id: cid, error: err.detail };
+      }
+      return {
+        ok: false,
+        status: 0,
+        conversation_id: cid,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  /**
+   * POST /v1/conversations/{id}/steer — injects instruction into an active coding session with optional owner_id.
+   */
+  async steerConversation(
+    conversationId: string,
+    payload: import('../types').ConversationSteerPayload
+  ): Promise<import('../types').ConversationControlResponse> {
+    const cid = conversationId.trim();
+    const cleanText = String(payload.text ?? '').trim();
+    if (!cid || !cleanText) {
+      return { ok: false, status: 422, error: 'Missing conversation_id or text' };
+    }
+    const body: Record<string, unknown> = { text: cleanText };
+    const oid = typeof payload.owner_id === 'string' ? payload.owner_id.trim() : '';
+    let qs = '';
+    if (oid && /^[A-Za-z0-9_-]{1,128}$/.test(oid)) {
+      body.owner_id = oid;
+      qs = `?owner_id=${encodeURIComponent(oid)}`;
+    }
+    try {
+      const res = await this.request<Record<string, unknown>>(
+        `/v1/conversations/${encodeURIComponent(cid)}/steer${qs}`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }
+      );
+      return {
+        ok: res?.ok !== false,
+        status: 200,
+        action: 'steer',
+        conversation_id: typeof res?.conversation_id === 'string' ? res.conversation_id : cid,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return { ok: false, status: err.status, conversation_id: cid, error: err.detail };
+      }
+      return {
+        ok: false,
+        status: 0,
+        conversation_id: cid,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 
@@ -1395,9 +1519,10 @@ class ApiClient {
   }
 
   async getMarketplaceAppReviews(appId: string, limit = 20): Promise<MarketplaceReview[]> {
+    const perPage = Math.min(50, Math.max(1, Math.trunc(limit)));
     const data = await this.request<
       MarketplaceReview[] | { reviews?: MarketplaceReview[]; items?: MarketplaceReview[] }
-    >(`/v1/marketplace/apps/${encodeURIComponent(appId.trim())}/reviews?limit=${Math.min(50, Math.max(1, limit))}`);
+    >(`/v1/marketplace/apps/${encodeURIComponent(appId.trim())}/reviews?per_page=${perPage}`);
     if (Array.isArray(data)) return data;
     return data.reviews ?? data.items ?? [];
   }
@@ -1621,13 +1746,21 @@ class ApiClient {
     return this.request('/v1/voice/voices');
   }
 
-  async getVoiceReplyPref(): Promise<{ reply_mode: string; voice?: string }> {
+  async getVoiceReplyPref(): Promise<{ reply_mode: string; voice_reply_mode?: string; voice?: string }> {
     return this.request('/v1/voice/reply-pref');
   }
 
-  async setVoiceReplyPref(replyMode: string, _voice?: string): Promise<{ reply_mode: string; voice?: string }> {
-    // Live gateway `_ReplyPrefReq` requires `{ mode: "on" | "off" }` (any other key returns 422).
-    const gatewayMode = replyMode.trim().toLowerCase() === 'off' ? 'off' : 'on';
+  async setVoiceReplyPref(
+    replyMode: string,
+    _voice?: string
+  ): Promise<{ reply_mode: string; voice_reply_mode?: string; voice?: string }> {
+    // Live gateway `_ReplyPrefReq` accepts strictly `{ mode }` where mode is
+    // `on | off | always | when_spoken` (never `voice` or `reply_mode`).
+    const normalized = replyMode.trim().toLowerCase();
+    const gatewayMode =
+      normalized === 'off' || normalized === 'on' || normalized === 'always' || normalized === 'when_spoken'
+        ? normalized
+        : 'on';
     return this.request('/v1/voice/reply-pref', {
       method: 'PUT',
       body: JSON.stringify({ mode: gatewayMode }),
@@ -1637,7 +1770,7 @@ class ApiClient {
   async transcribeAudio(
     blob: Blob,
     filename = 'voice.webm'
-  ): Promise<{ text?: string; transcript?: string }> {
+  ): Promise<{ text: string; duration_s?: number | null; lang?: string | null; transcript?: string }> {
     const form = new FormData();
     form.append('audio', blob, filename);
     const headers: Record<string, string> = { Accept: 'application/json' };
@@ -1664,7 +1797,12 @@ class ApiClient {
       const txt = await response.text().catch(() => '');
       throw new ApiRequestError(response.status, txt || `HTTP ${response.status}`);
     }
-    return (await response.json()) as { text?: string; transcript?: string };
+    return (await response.json()) as {
+      text: string;
+      duration_s?: number | null;
+      lang?: string | null;
+      transcript?: string;
+    };
   }
 
   async speakText(params: {
@@ -1971,6 +2109,93 @@ class ApiClient {
         ok: false,
         status: 0,
         unsupported: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getProjectMembers(projectId: string): Promise<import('../types').ProjectMembersResponse> {
+    const cleanId = projectId.trim();
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/chat/projects/${encodeURIComponent(cleanId)}/members`,
+        { method: 'GET', silent: true }
+      );
+      const rawList = Array.isArray(body?.members) ? body.members : [];
+      const members: import('../types').ProjectMember[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+        const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+        const label = str(r.label) || str(r.email) || str(r.user_id) || str(r.share_id);
+        if (!label) continue;
+        const surfaces = Array.isArray(r.surfaces)
+          ? r.surfaces.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          : undefined;
+        members.push({
+          share_id: str(r.share_id) || null,
+          kind: str(r.kind) || 'user',
+          label,
+          role: str(r.role) || str(r.right) || 'view',
+          right: str(r.right) || str(r.role) || null,
+          status: str(r.status) || 'active',
+          is_you: Boolean(r.is_you),
+          user_id: str(r.user_id) || null,
+          online: typeof r.online === 'boolean' ? r.online : undefined,
+          surfaces,
+          surface: str(r.surface) || surfaces?.[0] || null,
+        });
+      }
+      const ownerId =
+        typeof body?.owner_id === 'string' && body.owner_id.trim() ? body.owner_id.trim() : null;
+      const ownerLabel =
+        typeof body?.owner_label === 'string' && body.owner_label.trim()
+          ? body.owner_label.trim()
+          : null;
+      const myRole =
+        typeof body?.my_role === 'string' && body.my_role.trim() ? body.my_role.trim() : null;
+      const myRight =
+        typeof body?.my_right === 'string' && body.my_right.trim() ? body.my_right.trim() : null;
+      const access = normalizeResourceAccess(body?.access, {
+        owner_id: ownerId,
+        owner_label: ownerLabel,
+        my_role: myRole,
+        my_right: myRight,
+        shared: members.length > 1 || (myRole !== null && myRole !== 'owner'),
+      });
+      return {
+        ok: true,
+        status: 200,
+        unsupported: false,
+        project_id:
+          typeof body?.project_id === 'string' && body.project_id.trim()
+            ? body.project_id.trim()
+            : cleanId,
+        owner_id: ownerId ?? access?.owner_id ?? null,
+        owner_label: ownerLabel ?? access?.owner_label ?? null,
+        my_role: myRole ?? access?.role ?? null,
+        my_right: myRight ?? access?.right ?? null,
+        access: access ?? null,
+        members,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          project_id: cleanId,
+          members: [],
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        project_id: cleanId,
+        members: [],
         error: err instanceof Error ? err.message : String(err),
       };
     }
@@ -2509,6 +2734,20 @@ class ApiClient {
     const granteeId = str(obj.grantee_id) ?? str(obj.subject_id) ?? inviteEmail ?? null;
     const resourceLabel = str(obj.resource_label) ?? str(obj.resource_title) ?? str(obj.title) ?? str(obj.label) ?? null;
     const status = str(obj.status) ?? (obj.revoked ? 'revoked' : 'active');
+    const ownerId = str(obj.owner_id) ?? str(obj.granted_by) ?? null;
+    const ownerLabel =
+      str(obj.owner_label) ?? str(obj.granted_by_label) ?? str(obj.owner_email) ?? null;
+    const direction = str(obj.direction) ?? 'outgoing';
+    const access = normalizeResourceAccess(obj.access, {
+      owner_id: ownerId,
+      owner_label: ownerLabel,
+      my_right: right,
+      my_role: right,
+      direction,
+      share_id: id,
+      shared: true,
+      via: str(obj.via) ?? 'direct',
+    });
     return {
       id,
       resource_type: str(obj.resource_type) ?? str(obj.kind) ?? 'conversation',
@@ -2527,11 +2766,13 @@ class ApiClient {
         inviteEmail ??
         granteeId ??
         null,
-      owner_id: str(obj.owner_id) ?? str(obj.granted_by) ?? null,
-      granted_by: str(obj.granted_by) ?? str(obj.owner_id) ?? null,
-      granted_by_label: str(obj.granted_by_label) ?? str(obj.owner_email) ?? str(obj.owner_label) ?? null,
-      direction: str(obj.direction) ?? 'outgoing',
+      owner_id: ownerId ?? access?.owner_id ?? null,
+      owner_label: ownerLabel ?? access?.owner_label ?? null,
+      granted_by: str(obj.granted_by) ?? ownerId ?? null,
+      granted_by_label: ownerLabel,
+      direction,
       status,
+      surface: str(obj.surface) ?? null,
       constraints:
         obj.constraints && typeof obj.constraints === 'object' && !Array.isArray(obj.constraints)
           ? (obj.constraints as Record<string, unknown>)
@@ -2544,6 +2785,7 @@ class ApiClient {
       created_at: str(obj.created_at) ?? null,
       updated_at: str(obj.updated_at) ?? null,
       revoked: Boolean(obj.revoked || status === 'revoked' || status === 'expired'),
+      access: access ?? null,
     };
   }
 
@@ -2744,6 +2986,268 @@ class ApiClient {
     }
   }
 
+  /**
+   * GET /v1/shared-with-me — unified fast incoming shared inbox across projects, conversations, agents, files, accounts.
+   * Gracefully falls back to GET /v1/shares?direction=incoming on 404/405/501 so older gateways continue working.
+   */
+  async listSharedWithMe(
+    resourceType?: string
+  ): Promise<import('../types').SharedWithMeResponse> {
+    const cleanType = typeof resourceType === 'string' ? resourceType.trim() : '';
+    const suffix = cleanType ? `?resource_type=${encodeURIComponent(cleanType)}` : '';
+    const mapShareToItem = (
+      raw: Record<string, unknown>
+    ): import('../types').SharedWithMeItem | null => {
+      const str = (v: unknown): string | undefined =>
+        typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      const shareId = str(raw.share_id) ?? str(raw.id);
+      const resourceId = str(raw.resource_id) ?? str(raw.target_id);
+      const rType = str(raw.resource_type) ?? str(raw.kind);
+      if (!shareId || !resourceId || !rType) return null;
+      const right = this.normalizeShareRight(raw.right ?? raw.my_right ?? raw.role);
+      const ownerId = str(raw.owner_id) ?? str(raw.granted_by) ?? '';
+      const ownerLabel =
+        str(raw.owner_label) ?? str(raw.granted_by_label) ?? str(raw.owner_email) ?? ownerId;
+      const access = resolveResourceAccess({
+        access: raw.access as import('../types').ResourceAccess | null | undefined,
+        owner_id: ownerId,
+        owner_label: ownerLabel,
+        my_right: right,
+        my_role: str(raw.role) ?? str(raw.my_role) ?? right,
+        direction: 'incoming',
+        share_id: shareId,
+        via: str(raw.via) ?? 'direct',
+        shared: true,
+      });
+      return {
+        share_id: shareId,
+        resource_type: rType,
+        resource_id: resourceId,
+        resource_title:
+          str(raw.resource_title) ??
+          str(raw.resource_label) ??
+          str(raw.title) ??
+          str(raw.name) ??
+          resourceId,
+        owner_id: access.owner_id || ownerId,
+        owner_label: access.owner_label || ownerLabel,
+        right,
+        role: access.role,
+        status: str(raw.status) ?? (raw.revoked ? 'revoked' : 'active'),
+        surface: str(raw.surface) ?? null,
+        via: access.via,
+        created_at: str(raw.created_at) ?? null,
+        updated_at: str(raw.updated_at) ?? null,
+        access,
+      };
+    };
+
+    try {
+      const body = await this.request<Record<string, unknown> | unknown[]>(
+        `/v1/shared-with-me${suffix}`,
+        { method: 'GET', silent: true }
+      );
+      const rawList = Array.isArray(body)
+        ? body
+        : Array.isArray(body?.items)
+          ? body.items
+          : Array.isArray(body?.shares)
+            ? body.shares
+            : Array.isArray(body?.data)
+              ? body.data
+              : [];
+      const items = rawList
+        .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+        .map(mapShareToItem)
+        .filter((x): x is import('../types').SharedWithMeItem => x !== null);
+      const counts =
+        !Array.isArray(body) && body?.counts && typeof body.counts === 'object'
+          ? (body.counts as import('../types').SharedWithMeResponse['counts'])
+          : undefined;
+      return { ok: true, status: 200, unsupported: false, items, counts, error: null };
+    } catch (err) {
+      if (err instanceof ApiRequestError && (err.status === 404 || err.status === 405 || err.status === 501)) {
+        const fallback = await this.listCentralShares({
+          direction: 'incoming',
+          ...(cleanType ? { resource_type: cleanType } : {}),
+        });
+        if (fallback.ok) {
+          const items = fallback.shares
+            .filter((s) => !s.revoked && s.status !== 'revoked' && s.status !== 'expired')
+            .map((s) =>
+              mapShareToItem({
+                share_id: s.id,
+                resource_type: s.resource_type,
+                resource_id: s.resource_id,
+                resource_title: s.resource_title ?? s.resource_label,
+                owner_id: s.owner_id ?? s.granted_by,
+                owner_label: s.owner_label ?? s.granted_by_label,
+                right: s.right,
+                role: s.role,
+                status: s.status,
+                surface: s.surface,
+                created_at: s.created_at,
+                updated_at: s.updated_at,
+                access: s.access,
+              })
+            )
+            .filter((x): x is import('../types').SharedWithMeItem => x !== null);
+          return { ok: true, status: 200, unsupported: false, items, error: null };
+        }
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: true,
+          items: [],
+          error: err.detail,
+        };
+      }
+      if (err instanceof ApiRequestError) {
+        return { ok: false, status: err.status, unsupported: false, items: [], error: err.detail };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        items: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async acceptCentralShare(shareId: string): Promise<import('../types').CentralShareMutationResult> {
+    return this.answerCentralShare(shareId, 'accept');
+  }
+
+  async declineCentralShare(shareId: string): Promise<import('../types').CentralShareMutationResult> {
+    return this.answerCentralShare(shareId, 'decline');
+  }
+
+  private async answerCentralShare(
+    shareId: string,
+    action: 'accept' | 'decline'
+  ): Promise<import('../types').CentralShareMutationResult> {
+    const cleanId = shareId.trim();
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/shares/${encodeURIComponent(cleanId)}/${action}`,
+        { method: 'POST' }
+      );
+      const rawShare =
+        body && typeof body.share === 'object' && body.share !== null ? body.share : body;
+      return {
+        ok: true,
+        status: 200,
+        unsupported: false,
+        share: this.normalizeCentralShare(rawShare),
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          unsupported: err.status === 404 || err.status === 405 || err.status === 501,
+          share: null,
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        unsupported: false,
+        share: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async resendCentralShare(shareId: string): Promise<import('../types').ShareResendResponse> {
+    const cleanId = shareId.trim();
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/shares/${encodeURIComponent(cleanId)}/resend`,
+        { method: 'POST' }
+      );
+      return {
+        ok: body?.ok !== false,
+        status: 200,
+        share_id: cleanId,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return { ok: false, status: err.status, share_id: cleanId, error: err.detail };
+      }
+      return {
+        ok: false,
+        status: 0,
+        share_id: cleanId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async openCentralShare(
+    shareId: string,
+    ownerId?: string | null
+  ): Promise<import('../types').ShareOpenResponse> {
+    const cleanId = shareId.trim();
+    const cleanOwner = typeof ownerId === 'string' ? ownerId.trim() : '';
+    const qs = cleanOwner ? `?owner=${encodeURIComponent(cleanOwner)}` : '';
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/shares/${encodeURIComponent(cleanId)}/open${qs}`,
+        { method: 'GET' }
+      );
+      const rawShare =
+        body && typeof body.share === 'object' && body.share !== null ? body.share : body;
+      const share = this.normalizeCentralShare(rawShare);
+      const access = normalizeResourceAccess(body?.access ?? share?.access, {
+        owner_id: share?.owner_id,
+        owner_label: share?.owner_label,
+        my_right: share?.right,
+        share_id: cleanId,
+        direction: 'incoming',
+        shared: true,
+      });
+      return {
+        ok: true,
+        status: 200,
+        share,
+        resource_type:
+          (typeof body?.resource_type === 'string' && body.resource_type.trim()) ||
+          share?.resource_type ||
+          null,
+        resource_id:
+          (typeof body?.resource_id === 'string' && body.resource_id.trim()) ||
+          share?.resource_id ||
+          null,
+        owner_id:
+          (typeof body?.owner_id === 'string' && body.owner_id.trim()) ||
+          access?.owner_id ||
+          share?.owner_id ||
+          null,
+        owner_label:
+          (typeof body?.owner_label === 'string' && body.owner_label.trim()) ||
+          access?.owner_label ||
+          share?.owner_label ||
+          null,
+        access: access ?? null,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return { ok: false, status: err.status, error: err.detail };
+      }
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
   async revokeCentralShare(shareId: string): Promise<import('../types').CentralShareRevokeResult> {
     const cleanId = shareId.trim();
     try {
@@ -2772,6 +3276,110 @@ class ApiClient {
         status: 0,
         unsupported: false,
         share_id: cleanId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async sendPresenceHeartbeat(
+    payload: import('../types').PresenceHeartbeatPayload
+  ): Promise<{ ok: boolean; status: number; error?: string | null }> {
+    const resourceType = payload.resource_type.trim();
+    const resourceId = payload.resource_id.trim();
+    if (!resourceType || !resourceId) {
+      return { ok: false, status: 400, error: 'Missing resource_type or resource_id' };
+    }
+    const body: Record<string, string> = {
+      resource_type: resourceType,
+      resource_id: resourceId,
+      surface: (payload.surface || getClientSurface()).trim(),
+    };
+    if (payload.owner_id?.trim()) body.owner_id = payload.owner_id.trim();
+    if (payload.session_id?.trim()) body.session_id = payload.session_id.trim();
+    if (payload.device_id?.trim()) body.device_id = payload.device_id.trim();
+    if (payload.status?.trim()) body.status = payload.status.trim();
+    try {
+      await this.request('/v1/presence/heartbeat', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      return { ok: true, status: 200, error: null };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return { ok: false, status: err.status, error: err.detail };
+      }
+      return {
+        ok: false,
+        status: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async getResourcePresence(
+    resourceType: string,
+    resourceId: string,
+    ownerId?: string | null
+  ): Promise<import('../types').PresenceSnapshot> {
+    const cleanType = resourceType.trim();
+    const cleanId = resourceId.trim();
+    const cleanOwner = typeof ownerId === 'string' ? ownerId.trim() : '';
+    const qs = cleanOwner ? `?owner_id=${encodeURIComponent(cleanOwner)}` : '';
+    try {
+      const body = await this.request<Record<string, unknown>>(
+        `/v1/presence/${encodeURIComponent(cleanType)}/${encodeURIComponent(cleanId)}${qs}`,
+        { method: 'GET' }
+      );
+      const rawList = Array.isArray(body?.participants)
+        ? body.participants
+        : Array.isArray(body?.presence)
+          ? body.presence
+          : Array.isArray(body?.items)
+            ? body.items
+            : Array.isArray(body?.viewers)
+              ? body.viewers
+              : [];
+      const participants: import('../types').PresenceParticipant[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+        const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+        participants.push({
+          user_id: str(r.user_id) ?? str(r.uid) ?? str(r.actor_id),
+          session_id: str(r.session_id),
+          label: str(r.label) ?? str(r.display_name) ?? str(r.name) ?? str(r.email) ?? str(r.user_id),
+          kind: str(r.kind) ?? (str(r.session_id) && !str(r.user_id) ? 'agent' : 'user'),
+          surface: str(r.surface),
+          status: str(r.status) ?? 'active',
+          device_id: str(r.device_id),
+          last_seen: str(r.last_seen) ?? str(r.updated_at),
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        resource_type: cleanType,
+        resource_id: cleanId,
+        participants,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        return {
+          ok: false,
+          status: err.status,
+          resource_type: cleanType,
+          resource_id: cleanId,
+          participants: [],
+          error: err.detail,
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        resource_type: cleanType,
+        resource_id: cleanId,
+        participants: [],
         error: err instanceof Error ? err.message : String(err),
       };
     }

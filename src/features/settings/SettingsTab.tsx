@@ -46,6 +46,7 @@ import {
   useI18n,
 } from '../../lib/ui-helpers';
 import { ByollmTab } from '../byollm/ByollmTab';
+import { AccountSharingCard } from '../../components/AccountSharingCard';
 import {
   VOICE_SPEED_OPTIONS,
   VOICE_SPEED_STORAGE_KEY,
@@ -391,7 +392,7 @@ export function SettingsTab({
     try {
       const [vRes, prefRes] = await Promise.allSettled([
         invokeCommand<{ voices?: VoiceOption[] } | VoiceOption[]>('voice_list_voices'),
-        invokeCommand<VoiceReplyPref>('voice_get_reply_pref'),
+        invokeCommand<VoiceReplyPref & { voice_reply_mode?: string }>('voice_get_reply_pref'),
       ]);
       if (vRes.status === 'fulfilled' && vRes.value) {
         const arr = Array.isArray(vRes.value)
@@ -402,7 +403,9 @@ export function SettingsTab({
         setVoices(arr);
       }
       if (prefRes.status === 'fulfilled' && prefRes.value && typeof prefRes.value === 'object') {
-        const rawMode = String(prefRes.value.reply_mode || 'off').toLowerCase();
+        const rawMode = String(
+          prefRes.value.voice_reply_mode || prefRes.value.reply_mode || 'off'
+        ).toLowerCase();
         let resolvedMode: VoiceReplyPref['reply_mode'] = 'off';
         if (rawMode === 'when_spoken' || rawMode === 'always') {
           resolvedMode = rawMode;
@@ -714,6 +717,14 @@ export function SettingsTab({
                       : tx('settingsTab.webbee_desktop_shares_the_same')}
                   </p>
                 </div>
+
+                {(user?.imperal_id || user?.user_id) && (
+                  <AccountSharingCard
+                    userId={user?.imperal_id || user?.user_id || ''}
+                    userLabel={user?.nickname || user?.email || undefined}
+                    isRu={locale === 'ru'}
+                  />
+                )}
 
                 <div className="notice notice-danger p-5">
                   <div className="flex flex-wrap items-center justify-between gap-4">

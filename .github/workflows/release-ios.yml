@@ -64,6 +64,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
+          pnpm exec vitest run src/lib/__tests__/gatewayContract.test.ts
           pnpm test
 
       - name: Build frontend & Rust static library (aarch64-apple-ios)

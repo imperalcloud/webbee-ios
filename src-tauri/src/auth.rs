@@ -244,7 +244,7 @@ pub async fn auth_login_password(
     let mut payload = serde_json::json!({
         "email": clean_email,
         "password": password,
-        "surface": canonical_surface(),
+        "client_kind": canonical_surface(),
         "device_id": device_id,
         "device_type": device_type(),
         "os_name": os_name(),
@@ -516,6 +516,7 @@ pub async fn auth_start_device_flow(
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "client_kind": canonical_surface(),
+        "surface": canonical_surface(),
         "device_id": device_id,
         "device_type": device_type(),
         "os_name": os_name(),

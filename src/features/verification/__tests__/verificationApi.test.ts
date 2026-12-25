@@ -3,7 +3,12 @@ import {
   VerificationApiClient,
   VerificationApiError,
   buildPreviewVerificationSnapshot,
+  isPersonalWebbeeChat,
+  isRealLiveAgent,
+  isSharedLiveAgent,
+  normalizeActiveSession,
   normalizeDeviceUserCode,
+  normalizeLiveSessionsPayload,
   resolveDesktopAgentName,
   withLiveState,
 } from '../verificationApi';
@@ -158,13 +163,36 @@ describe('VerificationApiClient', () => {
     } catch (err) {
       expect(seenUrl).toBe('https://auth.imperal.io/v1/confirmations/cnf_42/decide');
       expect(seenBody).toEqual({
-        confirmation_id: 'cnf_42',
         decision: 'reject',
         action_id: 'act_9',
       });
       expect(err).toBeInstanceOf(VerificationApiError);
       expect((err as VerificationApiError).isAlreadyResolved).toBe(true);
     }
+  });
+
+  it('calls POST /v1/confirmations/{id}/decide with canonical text field for decision=answer (OpenAPI DecideRequest)', async () => {
+    let seenUrl = '';
+    let seenBody: Record<string, unknown> = {};
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenUrl = String(input);
+      seenBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(JSON.stringify({ ok: true, confirmation_id: 'cnf_99', status: 'answered' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const client = new VerificationApiClient('https://auth.imperal.io', 'jwt-token-123');
+    const res = await client.decideConfirmation('cnf_99', 'answer', { answer: 'Proceed with option 2' });
+    expect(seenUrl).toBe('https://auth.imperal.io/v1/confirmations/cnf_99/decide');
+    expect(seenBody).toEqual({
+      decision: 'answer',
+      text: 'Proceed with option 2',
+    });
+    expect(seenBody).not.toHaveProperty('answer');
+    expect(seenBody).not.toHaveProperty('confirmation_id');
+    expect(res.status).toBe('answered');
   });
 
   it('lists and revokes sessions via /v1/auth/sessions*', async () => {
@@ -609,6 +637,14 @@ describe('VerificationApiClient', () => {
           state: 'work',
           need: 'Confirm production deploy',
         },
+        {
+          id: 'waiting-canonical-idle-busy-false',
+          name: 'Canonical Waiting',
+          state: 'idle',
+          busy: false,
+          activity_state: 'waiting',
+          moved_at: nowSec - 4,
+        } as unknown as import('@imperal/ui-kit/work').OrchestraAgentSession,
       ],
       nowSec
     );
@@ -618,6 +654,7 @@ describe('VerificationApiClient', () => {
       ['stale-work-but-not-busy', 'idle'],
       ['really-working', 'work'],
       ['waiting-answer', 'wait'],
+      ['waiting-canonical-idle-busy-false', 'wait'],
     ]);
   });
 
@@ -637,5 +674,138 @@ describe('VerificationApiClient', () => {
         title: 'Gateway Deploy Agent',
       })
     ).toBe('Gateway Deploy Agent');
+  });
+
+  it('normalizes OpenAPI SessionInfo fields (surface, client_kind, os_name, started_at)', () => {
+    const iosSession = normalizeActiveSession({
+      session_id: 'sess_ios_1',
+      device_name: 'iPhone 17',
+      surface: 'ios',
+      client_kind: 'ios',
+      os_name: 'iOS',
+      started_at: '2026-12-25T07:00:00Z',
+      last_seen_at: '2026-12-25T07:45:00Z',
+      is_current: true,
+    });
+    expect(iosSession).toMatchObject({
+      session_id: 'sess_ios_1',
+      device_name: 'iPhone 17',
+      surface: 'ios',
+      platform: 'iOS',
+      created_at: '2026-12-25T07:00:00Z',
+      last_seen_at: '2026-12-25T07:45:00Z',
+      is_current: true,
+    });
+
+    const watchFallback = normalizeActiveSession({
+      session_id: 'sess_watch_1',
+      client_kind: 'watch',
+      os_name: 'watchOS',
+      started_at: 1798182000,
+    });
+    expect(watchFallback).toMatchObject({
+      session_id: 'sess_watch_1',
+      surface: 'watch',
+      platform: 'watchOS',
+      created_at: 1798182000,
+    });
+  });
+
+  it('keeps regular personal/project chats out of real agents even when gateway sends access={kind:"own",right:"owner"}', () => {
+    const normalized = normalizeLiveSessionsPayload({
+      sessions: [
+        {
+          session_id: 'conv_ios_new_1',
+          conversation_id: 'conv_ios_new_1',
+          title: 'New iPhone chat',
+          surface: 'ios',
+          kind: 'chat',
+          category: 'cloud',
+          access: { kind: 'own', right: 'owner' },
+          activity_state: 'idle',
+          busy: false,
+        },
+        {
+          session_id: 'conv_proj_chat_2',
+          conversation_id: 'conv_proj_chat_2',
+          title: 'Project chat from web',
+          surface: 'web-panel',
+          project_id: 'proj_core',
+          access: { kind: 'own', right: 'owner' },
+          activity_state: 'idle',
+          busy: false,
+        },
+        {
+          session_id: 'tg_999111',
+          title: 'Telegram chat',
+          surface: 'telegram',
+          access: { kind: 'own', right: 'owner' },
+          activity_state: 'idle',
+          busy: false,
+        },
+        {
+          session_id: 'marathon-imp_u_1-s999',
+          label: 'Webbee iOS Builder',
+          surface: 'terminal',
+          category: 'terminal',
+          access: { kind: 'own', right: 'owner' },
+          activity_state: 'working',
+          busy: true,
+        },
+        {
+          session_id: 'mcp-imp_u_1-xyz',
+          label: 'Cursor MCP Agent',
+          surface: 'mcp',
+          category: 'mcp',
+          access: { kind: 'own', right: 'owner' },
+          activity_state: 'idle',
+          busy: false,
+        },
+        {
+          session_id: 'coding-shared-agent-1',
+          label: 'Shared Reviewer',
+          surface: 'terminal',
+          category: 'shared',
+          shared: true,
+          share_id: 'shr_42',
+          owner_id: 'imp_u_other',
+          access: { kind: 'shared', right: 'work', owner_id: 'imp_u_other' },
+          activity_state: 'waiting',
+          busy: false,
+        },
+      ],
+    });
+
+    const byId = new Map(normalized.map((s) => [s.id, s]));
+
+    const iosChat = byId.get('conv_ios_new_1')!;
+    expect(iosChat.access_kind).toBe('own');
+    expect(iosChat.access_right).toBe('owner');
+    expect(isSharedLiveAgent(iosChat)).toBe(false);
+    expect(isPersonalWebbeeChat(iosChat)).toBe(true);
+    expect(isRealLiveAgent(iosChat)).toBe(false);
+
+    const projChat = byId.get('conv_proj_chat_2')!;
+    expect(isSharedLiveAgent(projChat)).toBe(false);
+    expect(isPersonalWebbeeChat(projChat)).toBe(true);
+    expect(isRealLiveAgent(projChat)).toBe(false);
+
+    const tgChat = byId.get('tg_999111')!;
+    expect(isPersonalWebbeeChat(tgChat)).toBe(true);
+    expect(isRealLiveAgent(tgChat)).toBe(false);
+
+    const marathonAgent = byId.get('marathon-imp_u_1-s999')!;
+    expect(isSharedLiveAgent(marathonAgent)).toBe(false);
+    expect(isPersonalWebbeeChat(marathonAgent)).toBe(false);
+    expect(isRealLiveAgent(marathonAgent)).toBe(true);
+
+    const mcpAgent = byId.get('mcp-imp_u_1-xyz')!;
+    expect(isPersonalWebbeeChat(mcpAgent)).toBe(false);
+    expect(isRealLiveAgent(mcpAgent)).toBe(true);
+
+    const sharedAgent = byId.get('coding-shared-agent-1')!;
+    expect(isSharedLiveAgent(sharedAgent)).toBe(true);
+    expect(isPersonalWebbeeChat(sharedAgent)).toBe(false);
+    expect(isRealLiveAgent(sharedAgent)).toBe(true);
   });
 });

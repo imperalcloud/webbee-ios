@@ -213,6 +213,33 @@ export type AgentEventPayload = AgentStreamEvent;
 
 // ─── Rooms & Conversations Contracts ───────────────────────────────────────
 
+export type ResourceAccessKind = 'own' | 'shared_in' | 'shared_out';
+export type ResourceAccessRight = 'owner' | 'manage' | 'decide' | 'work' | 'view';
+export type ResourceAccessRole = 'owner' | 'manager' | 'decider' | 'editor' | 'viewer';
+export type ResourceAccessVia = 'owner' | 'direct' | 'project' | 'conversation' | 'account';
+export type ResourceCapability =
+  | 'read'
+  | 'write'
+  | 'run'
+  | 'steer'
+  | 'poke'
+  | 'approve'
+  | 'manage_shares'
+  | 'rename'
+  | 'delete'
+  | 'invite_agent';
+
+export interface ResourceAccess {
+  kind: ResourceAccessKind;
+  owner_id: string;
+  owner_label: string;
+  right: ResourceAccessRight;
+  role: ResourceAccessRole;
+  share_id: string | null;
+  via: ResourceAccessVia;
+  capabilities: ResourceCapability[];
+}
+
 export interface ConversationInfo {
   id: string;
   title: string;
@@ -227,10 +254,15 @@ export interface ConversationInfo {
   archived?: boolean;
   project_id?: string | null;
   owner_id?: string | null;
+  owner_label?: string | null;
   my_role?: string | null;
+  my_right?: ResourceAccessRight | string | null;
+  direction?: ResourceAccessKind | string | null;
   via?: string | null;
   share_id?: string | null;
   shared?: boolean;
+  member_count?: number;
+  access?: ResourceAccess | null;
 }
 
 export interface ChatProject {
@@ -241,9 +273,16 @@ export interface ChatProject {
   color?: string | null;
   archived?: boolean;
   owner_id?: string | null;
+  owner_label?: string | null;
   role?: string | null;
+  my_role?: string | null;
+  my_right?: ResourceAccessRight | string | null;
+  direction?: ResourceAccessKind | string | null;
+  share_id?: string | null;
+  via?: string | null;
   shared?: boolean;
   member_count?: number;
+  access?: ResourceAccess | null;
   created_at?: string | null;
   updated_at?: string | null;
   /** Legacy numeric timestamp alias kept for UI sorting compatibility */
@@ -273,6 +312,58 @@ export interface ChatProjectDeleteApiResult {
   unsupported?: boolean;
   deleted_id?: string | null;
   unassigned_conversations?: number;
+  error?: string | null;
+}
+
+export interface ProjectMember {
+  share_id?: string | null;
+  kind: 'user' | 'agent' | string;
+  label: string;
+  role: 'owner' | 'manager' | 'decider' | 'editor' | 'viewer' | 'view' | 'work' | 'decide' | 'manage' | string;
+  right?: ResourceAccessRight | string | null;
+  status?: 'active' | 'pending' | 'revoked' | 'expired' | string;
+  is_you?: boolean;
+  user_id?: string | null;
+  online?: boolean;
+  surfaces?: string[];
+  surface?: string | null;
+  last_seen_at?: string | number | null;
+}
+
+export interface ProjectMembersResponse {
+  ok: boolean;
+  status: number;
+  unsupported?: boolean;
+  project_id: string;
+  owner_id?: string | null;
+  owner_label?: string | null;
+  my_role?: string | null;
+  my_right?: ResourceAccessRight | string | null;
+  access?: ResourceAccess | null;
+  members: ProjectMember[];
+  error?: string | null;
+}
+
+export interface ConversationControlPayload {
+  action: 'steer' | 'cancel' | 'mode';
+  text?: string | null;
+  mode?: string | null;
+  turn_id?: string | null;
+  surface?: string;
+  owner_id?: string | null;
+}
+
+export interface ConversationSteerPayload {
+  text: string;
+  owner_id?: string | null;
+}
+
+export interface ConversationControlResponse {
+  ok: boolean;
+  status?: number;
+  conversation_id?: string;
+  action?: string;
+  detail?: string | null;
   error?: string | null;
 }
 
@@ -693,7 +784,8 @@ export interface VoiceOption {
 }
 
 export interface VoiceReplyPref {
-  reply_mode: 'off' | 'always' | 'when_spoken' | string;
+  reply_mode: 'off' | 'on' | 'always' | 'when_spoken' | string;
+  voice_reply_mode?: 'off' | 'on' | 'always' | 'when_spoken' | string;
   voice?: string;
 }
 
@@ -772,6 +864,12 @@ export interface FileRef {
   size_bytes: number;
   sha256?: string | null;
   status: string;
+  project_id?: string | null;
+  conversation_id?: string | null;
+  owner_id?: string | null;
+  owner_label?: string | null;
+  created_at?: string | null;
+  access?: ResourceAccess | null;
   /** Legacy compatibility aliases used by existing attachment chips & chat payloads */
   name?: string;
   size?: number;
@@ -1030,16 +1128,70 @@ export interface CentralShareGrant {
   grantee_email?: string | null;
   grantee_label?: string | null;
   owner_id?: string | null;
+  owner_label?: string | null;
   granted_by?: string | null;
   granted_by_label?: string | null;
   direction?: 'outgoing' | 'incoming' | string;
   status?: 'active' | 'pending' | 'revoked' | 'expired' | string;
+  surface?: string | null;
   constraints?: Record<string, unknown> | null;
   share_url?: string | null;
   expires_at?: string | number | null;
   created_at?: string | null;
   updated_at?: string | null;
   revoked?: boolean;
+  access?: ResourceAccess | null;
+}
+
+export interface SharedWithMeItem {
+  share_id: string;
+  resource_type: CentralShareResourceType;
+  resource_id: string;
+  resource_title: string;
+  owner_id: string;
+  owner_label: string;
+  right: CentralShareRight;
+  role: ResourceAccessRole | string;
+  status: 'active' | 'pending' | 'revoked' | 'expired' | string;
+  surface?: string | null;
+  via?: ResourceAccessVia | string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  access: ResourceAccess;
+}
+
+export interface SharedWithMeResponse {
+  ok: boolean;
+  status: number;
+  unsupported?: boolean;
+  items: SharedWithMeItem[];
+  counts?: {
+    total?: number;
+    pending?: number;
+    active?: number;
+    by_type?: Record<string, number>;
+  };
+  error?: string | null;
+}
+
+export interface ShareOpenResponse {
+  ok: boolean;
+  status: number;
+  share?: CentralShareGrant | null;
+  resource_type?: CentralShareResourceType | null;
+  resource_id?: string | null;
+  owner_id?: string | null;
+  owner_label?: string | null;
+  access?: ResourceAccess | null;
+  error?: string | null;
+}
+
+export interface ShareResendResponse {
+  ok: boolean;
+  status: number;
+  share_id: string;
+  share?: CentralShareGrant | null;
+  error?: string | null;
 }
 
 export interface CentralShareCreatePayload {
@@ -1082,5 +1234,35 @@ export interface CentralShareRevokeResult {
   status: number;
   unsupported: boolean;
   share_id: string;
+  error?: string | null;
+}
+
+export interface PresenceParticipant {
+  user_id?: string;
+  session_id?: string;
+  label?: string;
+  kind?: 'user' | 'agent' | string;
+  surface?: string;
+  status?: 'active' | 'idle' | 'typing' | 'working' | string;
+  device_id?: string;
+  last_seen?: string;
+}
+
+export interface PresenceHeartbeatPayload {
+  resource_type: 'conversation' | 'project' | 'agent' | 'file' | string;
+  resource_id: string;
+  owner_id?: string | null;
+  session_id?: string | null;
+  device_id?: string | null;
+  surface?: string | null;
+  status?: 'active' | 'idle' | 'typing' | string;
+}
+
+export interface PresenceSnapshot {
+  ok: boolean;
+  status: number;
+  resource_type: string;
+  resource_id: string;
+  participants: PresenceParticipant[];
   error?: string | null;
 }

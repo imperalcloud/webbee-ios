@@ -14,6 +14,7 @@
 // - While gateway returns 404/405/501 (`unsupported: true`), works smoothly on cache without errors.
 
 import { api } from '../../lib/api';
+import { normalizeResourceAccess } from '../../lib/access';
 import { invokeCommand, isTauriEnvironment } from '../../lib/bridge';
 import type {
   ChatProject as CanonicalChatProject,
@@ -90,6 +91,25 @@ export function normalizeChatProject(raw: Record<string, unknown>, fallbackIdx =
   const createdAtIso = typeof raw.created_at === 'string' ? raw.created_at : null;
   const updatedAtIso = typeof raw.updated_at === 'string' ? raw.updated_at : createdAtIso;
   const legacyCreatedAt = typeof raw.createdAt === 'number' ? raw.createdAt : undefined;
+  const str = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
+  const access = normalizeResourceAccess(raw.access, {
+    owner_id: str(raw.owner_id),
+    owner_label: str(raw.owner_label),
+    my_role: str(raw.my_role) ?? str(raw.role),
+    my_right: str(raw.my_right) ?? str(raw.right),
+    role: str(raw.role),
+    shared: typeof raw.shared === 'boolean' ? raw.shared : undefined,
+    direction: str(raw.direction),
+    share_id: str(raw.share_id),
+    via: str(raw.via),
+  });
+  const shared =
+    typeof raw.shared === 'boolean'
+      ? raw.shared
+      : access
+        ? access.kind !== 'own'
+        : false;
   return {
     id,
     name,
@@ -100,10 +120,23 @@ export function normalizeChatProject(raw: Record<string, unknown>, fallbackIdx =
         ? raw.color.trim()
         : DEFAULT_COLORS[fallbackIdx % DEFAULT_COLORS.length],
     archived: Boolean(raw.archived),
-    owner_id: typeof raw.owner_id === 'string' ? raw.owner_id : null,
-    role: typeof raw.role === 'string' && raw.role.trim() ? raw.role.trim() : 'owner',
-    shared: Boolean(raw.shared),
+    owner_id: str(raw.owner_id) ?? access?.owner_id ?? null,
+    owner_label: str(raw.owner_label) ?? access?.owner_label ?? null,
+    role: str(raw.role) ?? str(raw.my_role) ?? access?.role ?? 'owner',
+    my_role: str(raw.my_role) ?? str(raw.role) ?? access?.role ?? null,
+    my_right: str(raw.my_right) ?? str(raw.right) ?? access?.right ?? null,
+    direction:
+      str(raw.direction) ??
+      (access?.kind === 'shared_in'
+        ? 'incoming'
+        : access?.kind === 'shared_out'
+          ? 'outgoing'
+          : null),
+    via: str(raw.via) ?? access?.via ?? null,
+    share_id: str(raw.share_id) ?? access?.share_id ?? null,
+    shared,
     member_count: typeof raw.member_count === 'number' && raw.member_count > 0 ? raw.member_count : 1,
+    access: access ?? null,
     created_at: createdAtIso,
     updated_at: updatedAtIso,
     createdAt: parseCreatedAtMs(createdAtIso, legacyCreatedAt),

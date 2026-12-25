@@ -20,7 +20,15 @@ import {
   type ConfirmationGate,
   type GateDecision,
 } from '@imperal/ui-kit/work';
+import {
+  formatAccessRoleLabel,
+  hasCapability,
+  isSharedInResource,
+  resolveCrossAccountOwnerId,
+  resolveResourceAccess,
+} from '../lib/access';
 import { canReleaseOnThisDevice } from '../lib/deviceRelease';
+import { formatSurfaceBadge } from '../lib/channelGroups';
 import {
   resolveDesktopAgentName,
   type LiveAgentSession,
@@ -32,7 +40,7 @@ export interface MobileRemoteAgentBarProps {
   pendingGate?: ConfirmationGate | null;
   poking?: boolean;
   decidingGate?: boolean;
-  onWake?: (sessionId: string) => Promise<void> | void;
+  onWake?: (sessionId: string, ownerId?: string | null) => Promise<void> | void;
   onRefresh?: () => void;
   onShareAgent?: (agent: LiveAgentSession) => void;
   onClose?: () => void;
@@ -61,11 +69,15 @@ function getAgentKindMeta(
   agent: LiveAgentSession,
   isRu: boolean
 ): { kind: 'cloud' | 'local' | 'mcp'; label: string } {
-  if (agent.category === 'mcp' || (agent.surface || '').toLowerCase().includes('mcp')) {
+  const surf = (agent.surface || '').toLowerCase();
+  if (agent.category === 'mcp' || surf.includes('mcp') || agent.id.startsWith('mcp-')) {
     return { kind: 'mcp', label: isRu ? 'MCP-агент' : 'MCP Agent' };
   }
+  if (agent.locality === 'cloud' || agent.is_local_device === false) {
+    return { kind: 'cloud', label: isRu ? 'Облачный агент' : 'Cloud Agent' };
+  }
   if (
-    agent.is_local_device ||
+    agent.is_local_device === true ||
     agent.locality === 'local' ||
     agent.category === 'desktop' ||
     agent.category === 'terminal'
@@ -75,18 +87,19 @@ function getAgentKindMeta(
   return { kind: 'cloud', label: isRu ? 'Облачный агент' : 'Cloud Agent' };
 }
 
-function getAgentMachineLabel(agent: LiveAgentSession): string {
+function getAgentMachineLabel(agent: LiveAgentSession, isRu: boolean): string {
   const segments: string[] = [];
   if (agent.location_label) {
     segments.push(agent.location_label);
   } else if (agent.device) {
     segments.push(agent.device);
   }
+  const surfaceBadge = formatSurfaceBadge(agent.surface, isRu);
   if (
-    agent.surface &&
-    !segments.some((s) => s.toLowerCase().includes(agent.surface!.toLowerCase()))
+    surfaceBadge &&
+    !segments.some((s) => s.toLowerCase().includes(surfaceBadge.toLowerCase()))
   ) {
-    segments.push(agent.surface);
+    segments.push(surfaceBadge);
   }
   if (agent.project) {
     const folder = agent.project.split(/[\\/]/).filter(Boolean).pop() || agent.project;
@@ -112,8 +125,16 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
 }) => {
   const title = resolveDesktopAgentName(agent);
   const kindMeta = getAgentKindMeta(agent, isRu);
-  const machineLabel = getAgentMachineLabel(agent);
+  const machineLabel = getAgentMachineLabel(agent, isRu);
   const statusText = getAgentStateLabel(agent.state, isRu);
+  const agentAccess = resolveResourceAccess(agent);
+  const isSharedAgent = isSharedInResource(agentAccess);
+  const sharedOwnerId = resolveCrossAccountOwnerId(agentAccess);
+  const sharedOwnerLabel = agentAccess.owner_label || agent.owner_label || '';
+  const sharedRoleLabel = formatAccessRoleLabel(agentAccess.role, isRu);
+  const canPokeAgent = hasCapability(agentAccess, 'poke') && agent.can_poke !== false;
+  const canShareAgent = hasCapability(agentAccess, 'manage_shares');
+  const canApproveGate = hasCapability(agentAccess, 'approve');
   const gateChoices = pendingGate ? gateOptions(pendingGate).slice(0, 6) : [];
   const agentChoices = Array.isArray(agent.options) ? agent.options.slice(0, 6) : [];
   const choices = gateChoices.length > 0 ? gateChoices : agentChoices;
@@ -195,6 +216,20 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
             >
               {statusText}
             </span>
+            {isSharedAgent && (
+              <span
+                data-testid="remote-agent-shared-pill"
+                className="imp-mobile-status-pill imp-mobile-status-pill--muted shrink-0"
+              >
+                {[
+                  isRu ? 'Общий' : 'Shared',
+                  sharedOwnerLabel || null,
+                  sharedRoleLabel,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            )}
           </div>
           {machineLabel && (
             <div className="mt-0.5 flex items-center gap-1 text-2xs text-muted min-w-0">
@@ -209,13 +244,13 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
 
         <div className="flex items-center gap-0.5 shrink-0">
-          {onWake && agent.can_poke !== false && (
+          {onWake && canPokeAgent && (
             <IconButton
               size="sm"
               label={isRu ? 'Разбудить агента' : 'Wake agent'}
               data-testid="remote-agent-wake-btn"
               disabled={poking}
-              onClick={() => void onWake(agent.id)}
+              onClick={() => void onWake(agent.id, sharedOwnerId)}
               icon={
                 poking ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -233,7 +268,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
               icon={<RefreshCw className="h-3.5 w-3.5" />}
             />
           )}
-          {onShareAgent && (
+          {onShareAgent && canShareAgent && (
             <IconButton
               size="sm"
               label={isRu ? 'Доступ и шаринг' : 'Sharing & access'}
@@ -287,7 +322,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
           className="imp-remote-agent-gate mt-2 p-2 space-y-1.5"
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            {pendingGate && onDecideGate && choices.length > 0 ? (
+            {pendingGate && onDecideGate && canApproveGate && choices.length > 0 ? (
               choices.map((choice) => (
                 <Button
                   key={choice}
@@ -299,7 +334,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
                   {choice}
                 </Button>
               ))
-            ) : pendingGate && onDecideGate ? (
+            ) : pendingGate && onDecideGate && canApproveGate ? (
               <>
                 <Button
                   size="xs"

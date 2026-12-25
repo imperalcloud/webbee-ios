@@ -5,7 +5,8 @@
 //! - `sign_in_request` / `sign_in_request_closed` (`hub_sign_in_request`): instant cross-device sign-in alerts
 //! - `device_key_pending` / `device_key_pending_closed` (`hub_device_key`): pending device-key approvals
 //! - `notifications` (`added` / `seen` -> `hub_notifications`): canonical one-bell sync across all surfaces
-//! - `agents` (`poke` / `agents.poke` -> `hub_agents_poke`): instant live-agents sidebar refresh
+//! - `agents` (`poke` / `agents.poke` / `agent_poke` -> `hub_agents_poke`): instant live-agents sidebar refresh
+//! - `collab` (`share.created|accepted|declined|updated|revoked` -> `hub_collab_share`, `presence.updated` -> `hub_presence_updated`): real-time coworking & presence updates
 //! - `coding_remote` (`mirror_frame` -> `hub_coding_remote_mirror`): live coding session stream on iOS
 //! After every reconnect, emits `hub_events_reconnect` so the UI refreshes any missed frames.
 
@@ -121,12 +122,51 @@ pub(crate) fn notifications_of(frame: &Value) -> Option<(&str, &Value)> {
     Some((action, frame.get("data").unwrap_or(&Value::Null)))
 }
 
-/// Live-agents poke/wake SSE event (`agents.poke`, or scope `agents` with action `poke` / `wake` / `updated`).
+/// Live-agents poke/wake SSE event (`agents.poke`, `agent_poke`, or scope `agents` with action `poke` / `wake` / `updated` / `status`).
 pub(crate) fn agents_poke_of(frame: &Value) -> Option<(&str, &Value)> {
     let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
     let action = frame.get("action").and_then(Value::as_str)?;
     if action == "agents.poke"
-        || (scope == "agents" && matches!(action, "poke" | "wake" | "updated" | "status"))
+        || action == "agent_poke"
+        || (scope == "agents" && matches!(action, "poke" | "wake" | "updated" | "status" | "agent_poke"))
+    {
+        return Some((action, frame.get("data").unwrap_or(&Value::Null)));
+    }
+    None
+}
+
+/// Real-time Coworking & Sharing v2 event (`scope == "collab"` or canonical `share.*` action):
+/// `share.created`, `share.accepted`, `share.declined`, `share.updated`, `share.revoked`.
+pub(crate) fn collab_share_of(frame: &Value) -> Option<(&str, &Value)> {
+    let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
+    let action = frame.get("action").and_then(Value::as_str)?;
+    let is_share_action = matches!(
+        action,
+        "share.created"
+            | "share.accepted"
+            | "share.declined"
+            | "share.updated"
+            | "share.revoked"
+    );
+    if is_share_action
+        || (scope == "collab"
+            && matches!(
+                action,
+                "created" | "accepted" | "declined" | "updated" | "revoked"
+            ))
+    {
+        return Some((action, frame.get("data").unwrap_or(&Value::Null)));
+    }
+    None
+}
+
+/// Real-time presence update (`scope == "collab"` / `"presence"` with `action == "presence.updated"` or `scope == "presence"` with `action == "updated"`).
+pub(crate) fn presence_updated_of(frame: &Value) -> Option<(&str, &Value)> {
+    let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
+    let action = frame.get("action").and_then(Value::as_str)?;
+    if action == "presence.updated"
+        || (scope == "presence" && matches!(action, "updated" | "presence"))
+        || (scope == "collab" && action == "presence")
     {
         return Some((action, frame.get("data").unwrap_or(&Value::Null)));
     }
@@ -481,6 +521,16 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
                                 "hub_agents_poke",
                                 serde_json::json!({ "action": action, "data": data }),
                             );
+                        } else if let Some((action, data)) = collab_share_of(&frame) {
+                            let _ = app.emit(
+                                "hub_collab_share",
+                                serde_json::json!({ "action": action, "data": data }),
+                            );
+                        } else if let Some((action, data)) = presence_updated_of(&frame) {
+                            let _ = app.emit(
+                                "hub_presence_updated",
+                                serde_json::json!({ "action": action, "data": data }),
+                            );
                         } else if let Some((session_id, data)) = coding_remote_mirror_of(&frame) {
                             let _ = app.emit(
                                 "hub_coding_remote_mirror",
@@ -655,8 +705,8 @@ pub extern "C" fn webbee_rust_register_apns_token(
 mod tests {
     use super::{
         agents_poke_of, build_push_delete_url, build_push_register_body, coding_remote_mirror_of,
-        device_key_pending_of, notifications_of, sign_in_request_of, usage_charged_of,
-        PushDeviceRegistration,
+        collab_share_of, device_key_pending_of, notifications_of, presence_updated_of,
+        sign_in_request_of, usage_charged_of, PushDeviceRegistration,
     };
     use serde_json::json;
 
@@ -705,9 +755,44 @@ mod tests {
     fn passes_agents_poke_events() {
         let direct = json!({"action": "agents.poke", "data": {"session_id": "s1"}});
         assert_eq!(agents_poke_of(&direct).map(|(a, _)| a), Some("agents.poke"));
+        let agent_poke = json!({"action": "agent_poke", "data": {"session_id": "s3"}});
+        assert_eq!(agents_poke_of(&agent_poke).map(|(a, _)| a), Some("agent_poke"));
         let scoped = json!({"scope": "agents", "action": "poke", "data": {"session_id": "s2"}});
         assert_eq!(agents_poke_of(&scoped).map(|(a, _)| a), Some("poke"));
         assert!(agents_poke_of(&json!({"scope": "hub", "action": "poke"})).is_none());
+    }
+
+    #[test]
+    fn passes_collab_share_and_presence_events() {
+        for act in [
+            "share.created",
+            "share.accepted",
+            "share.declined",
+            "share.updated",
+            "share.revoked",
+        ] {
+            let frame = json!({
+                "scope": "collab",
+                "action": act,
+                "data": { "share_id": "shr_1", "resource_type": "project", "resource_id": "proj_1" }
+            });
+            assert_eq!(collab_share_of(&frame).map(|(a, _)| a), Some(act));
+        }
+        assert!(collab_share_of(&json!({"scope": "hub", "action": "bell", "data": {}})).is_none());
+
+        let pres = json!({
+            "scope": "collab",
+            "action": "presence.updated",
+            "data": { "user_id": "imp_u_1", "online": true, "surfaces": ["ios", "desktop"] }
+        });
+        assert_eq!(presence_updated_of(&pres).map(|(a, _)| a), Some("presence.updated"));
+        let pres_short = json!({
+            "scope": "presence",
+            "action": "updated",
+            "data": { "user_id": "imp_u_1", "online": false }
+        });
+        assert_eq!(presence_updated_of(&pres_short).map(|(a, _)| a), Some("updated"));
+        assert!(presence_updated_of(&json!({"scope": "hub", "action": "updated", "data": {}})).is_none());
     }
 
     #[test]

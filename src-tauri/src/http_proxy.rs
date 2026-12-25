@@ -89,11 +89,22 @@ fn build_proxy_request(
 ) -> reqwest::RequestBuilder {
     let mut builder = client.request(method.clone(), url.clone());
     for (k, v) in headers {
-        // Strip host, content-length, and ANY caller-supplied Authorization header:
-        // `crate::gateway` is the sole holder and injector of Bearer tokens.
+        // Strip host, content-length, any caller-supplied Authorization header,
+        // and canonical Imperal identity/surface headers:
+        // `crate::gateway::apply_canonical_headers` is the sole authoritative
+        // emitter of surface/device headers and Bearer tokens (prevents duplicates
+        // or stale WebView surface tags leaking to the gateway).
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("x-imperal-surface")
+            || k.eq_ignore_ascii_case("x-client-surface")
+            || k.eq_ignore_ascii_case("x-imperal-device-id")
+            || k.eq_ignore_ascii_case("x-imperal-device-type")
+            || k.eq_ignore_ascii_case("x-imperal-os-name")
+            || k.eq_ignore_ascii_case("x-imperal-device-name")
+            || k.eq_ignore_ascii_case("x-imperal-app-version")
+            || k.eq_ignore_ascii_case("x-imperal-auth-protocol")
         {
             continue;
         }
@@ -230,5 +241,51 @@ mod tests {
         let encoded = b64_encode(&sample);
         let decoded = b64_decode(&encoded).expect("valid base64");
         assert_eq!(decoded, sample);
+    }
+
+    #[test]
+    fn proxy_strips_webview_surface_headers_so_rust_canonical_headers_are_unique() {
+        let client = Client::new();
+        let url = Url::parse("https://auth.imperal.io/v1/conversations").unwrap();
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_string(), "Bearer leaked".to_string());
+        headers.insert("X-Imperal-Surface".to_string(), "web-panel".to_string());
+        headers.insert("X-Client-Surface".to_string(), "web-panel".to_string());
+        headers.insert("X-Imperal-Device-Type".to_string(), "web".to_string());
+        headers.insert("Accept".to_string(), "application/json".to_string());
+
+        let built = apply_canonical_headers(
+            build_proxy_request(&client, &Method::GET, &url, &headers, None),
+            None,
+        )
+        .build()
+        .expect("build proxy request");
+
+        assert!(built.headers().get("authorization").is_none());
+        let surfaces: Vec<&str> = built
+            .headers()
+            .get_all("x-imperal-surface")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(surfaces, vec![crate::config::canonical_surface()]);
+        let client_surfaces: Vec<&str> = built
+            .headers()
+            .get_all("x-client-surface")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(client_surfaces, vec![crate::config::canonical_surface()]);
+        let dev_types: Vec<&str> = built
+            .headers()
+            .get_all("x-imperal-device-type")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(dev_types, vec![crate::config::device_type()]);
+        assert_eq!(
+            built.headers().get("accept").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
     }
 }

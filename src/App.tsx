@@ -9,6 +9,7 @@ import { AppsView } from './features/apps/AppsView';
 import { ExtAppView } from './features/apps/ExtAppView';
 import { MobileUltraShell, type MobileSheetKind } from './features/mobile/MobileUltraShell';
 import { useVerificationCenter } from './features/verification/useVerificationCenter';
+import { isRealLiveAgent } from './features/verification/verificationApi';
 import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
 import { ByollmTab } from './features/byollm/ByollmTab';
 import { api } from './lib/api';
@@ -132,6 +133,7 @@ export function App() {
   const [mobileShareSignal, setMobileShareSignal] = useState(0);
   const [mobileThreadTitle, setMobileThreadTitle] = useState<string | null>(null);
   const [mobileThreadKind, setMobileThreadKind] = useState<'chat' | 'cloud-agent' | 'local-agent' | 'mcp-agent'>('chat');
+  const [mobileCanShareChat, setMobileCanShareChat] = useState<boolean>(true);
   const [openSecuritySignal, setOpenSecuritySignal] = useState(0);
   const [openConversationTarget, setOpenConversationTarget] = useState<{
     conversationId: string;
@@ -338,8 +340,9 @@ export function App() {
     }
 
     const isRu = resolvedLocale === 'ru';
-    const workingAgents = vc.agents.filter((a) => a.state === 'work');
-    const waitingAgents = vc.agents.filter((a) => a.state === 'wait');
+    const realAgents = vc.agents.filter((a) => isRealLiveAgent(a));
+    const workingAgents = realAgents.filter((a) => a.state === 'work');
+    const waitingAgents = realAgents.filter((a) => a.state === 'wait');
     const totalPending = vc.pendingConfirmations.length + waitingAgents.length;
 
     if (totalPending > 0) {
@@ -777,7 +780,7 @@ export function App() {
           onOpenThreads={() => setMobileThreadsSignal((s) => s + 1)}
           onNewChat={triggerNewChat}
           onShareChat={() => setMobileShareSignal((s) => s + 1)}
-          canShareChat={Boolean(activeSessionId)}
+          canShareChat={Boolean(activeSessionId) && mobileCanShareChat}
           notificationsSound={settings.notifications_sound}
           onToggleNotificationSound={() => {
             void handlePatchSettings({ notifications_sound: !settings.notifications_sound });
@@ -842,6 +845,7 @@ export function App() {
             shareChatSignal={mobileShareSignal}
             onActiveTitleChange={setMobileThreadTitle}
             onActiveThreadKindChange={setMobileThreadKind}
+            onActiveCanShareChange={setMobileCanShareChat}
             liveAgents={vc.agents}
             liveAgentsRefreshing={vc.refreshing}
             pokingAgentId={vc.pokingAgentId}
