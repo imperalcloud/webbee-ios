@@ -22,6 +22,18 @@ import {
 } from 'lucide-react';
 import { invokeCommand, listenEvent, isTauriEnvironment, openExternalUrl } from '../../lib/bridge';
 import { api } from '../../lib/api';
+import {
+  applyChannelAConversationDelta,
+  createClientMsgId,
+  createDraftConversationId,
+  isDraftConversationId,
+  localStore,
+  mergeMessagesCanonical,
+  parseChannelBUserMessage,
+  sortConversationsCanonical,
+  type ConversationStreamFrame,
+  type HubConversationEventPayload,
+} from '../../lib/localStore';
 import { notifyWebbeeAttention, unlockWebbeeNotificationAudio } from '../../lib/notifications';
 import { useI18n, formatIsoShort, isPreviewRuntime, UiMarkdown } from '../../lib/ui-helpers';
 import { classifyConversationChannel } from '../../lib/channelGroups';
@@ -455,6 +467,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedConv, setSelectedConv] = useState<ConversationSummary | null>(null);
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
+  const selectedConvRef = useRef<ConversationSummary | null>(null);
+  selectedConvRef.current = selectedConv;
+  const messagesRef = useRef<ConversationMessage[]>([]);
+  messagesRef.current = messages;
+  const sendingRef = useRef(false);
+  const activeAssistantMsgIdRef = useRef<string | null>(null);
+  const outboxDrainingRef = useRef(false);
+  const remoteStreamAccumRef = useRef<string>('');
   const [drawerOpen, setDrawerOpen] = useState(initialSidebarOpen);
   const [composerMode, setComposerMode] = useState<MobileComposerMode>('default');
   const [composerModel, setComposerModel] = useState<MobileComposerModel>('auto');
@@ -465,11 +485,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   // Live streaming turn state
   const [sending, setSending] = useState(false);
+  sendingRef.current = sending;
   const [chatQueue, setChatQueue] = useState<Array<{ id: string; text: string; createdAt: number }>>([]);
   const drainingChatQueueRef = useRef(false);
   const [typingPhase, setTypingPhase] = useState<string | null>(null);
   const [streamingText, setStreamingText] = useState<string>('');
   const [activeAssistantMsgId, setActiveAssistantMsgId] = useState<string | null>(null);
+  activeAssistantMsgIdRef.current = activeAssistantMsgId;
   const [activeWorkflowId, setActiveWorkflowId] = useState<string | null>(null);
   const [liveActions, setLiveActions] = useState<TurnActionItem[]>([]);
   const [liveActivityEntries, setLiveActivityEntries] = useState<ActivityGroupEntry[]>([]);
@@ -662,15 +684,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           dedup.set(item.id, { ...prev, ...item });
         }
       }
-      const sorted = Array.from(dedup.values()).sort((a, b) =>
-        (b.updated_at || '').localeCompare(a.updated_at || '')
-      );
-      setConversations(sorted);
+      const sorted = sortConversationsCanonical(Array.from(dedup.values()));
+      setConversations((prev) => {
+        const localDrafts = prev.filter((c) => c.is_draft || isDraftConversationId(c.id));
+        const merged = localDrafts.length > 0 ? [...localDrafts, ...sorted] : sorted;
+        return sortConversationsCanonical(merged);
+      });
+      void localStore.upsertConversations(sorted);
       updateProjectsState((prev) => mergeServerPinnedIds(prev, sorted));
       void syncCloudChatProjects(projectsStateRef.current, sorted)
         .then((synced) => {
           projectsStateRef.current = synced;
           setProjectsState(synced);
+          void localStore.replaceEntityCache('projects', synced.projects);
         })
         .catch(() => {});
       setSelectedConv((prev) => {
@@ -761,6 +787,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       }
       if (swm.ok) {
         setSharedWithMeCount(swm.items.length);
+        void localStore.replaceEntityCache('shared_with_me', swm.items);
       }
     } catch {
       // keep previous shares on transient network failure
@@ -978,22 +1005,76 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setLoadingMessages(false);
       return;
     }
-    if (!silent) {
+    const cleanOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
+
+    // 1. 0 ms Local-First SQLite hydration before network
+    let localMaxSeq = 0;
+    let hydratedFromCache = false;
+    if (isTauriEnvironment()) {
+      const [cached, storedMaxSeq] = await Promise.all([
+        localStore.listMessages(convId, cleanOwner, 150),
+        localStore.maxSeq(convId, cleanOwner),
+      ]);
+      localMaxSeq = storedMaxSeq;
+      if (cached.length > 0) {
+        hydratedFromCache = true;
+        setMessages((prev) => (selectedConvRef.current?.id === convId && prev.length > 0 ? mergeMessagesCanonical(prev, cached) : cached));
+        for (const m of cached) {
+          if (typeof m.seq === 'number' && m.seq > localMaxSeq) localMaxSeq = m.seq;
+        }
+      }
+    }
+
+    if (isDraftConversationId(convId)) {
+      if (!hydratedFromCache) setMessages([]);
+      setError(null);
+      setLoadingMessages(false);
+      return;
+    }
+
+    if (!silent && !hydratedFromCache) {
       setLoadingMessages(true);
       setError(null);
     }
     try {
-      const cleanOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
+      // 2. Channel C incremental delta catch-up (`after_seq`) when local SQLite already has history
+      const afterSeqParam = localMaxSeq > 0 ? localMaxSeq : null;
       const list = isTauriEnvironment()
         ? await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
             conversation_id: convId,
             limit: 100,
             owner_id: cleanOwner,
+            ...(afterSeqParam ? { after_seq: afterSeqParam } : {}),
           })
-        : await api.getConversationMessages(convId, 100, cleanOwner);
-      setMessages(Array.isArray(list) ? list : []);
+        : await api.getConversationMessages(
+            convId,
+            100,
+            cleanOwner,
+            afterSeqParam ? { after_seq: afterSeqParam } : undefined
+          );
+      const incoming = Array.isArray(list) ? list : [];
+      if (incoming.length > 0) {
+        void localStore.upsertMessages(convId, incoming, cleanOwner);
+      }
+      if (afterSeqParam) {
+        if (incoming.length > 0) {
+          setMessages((prev) => mergeMessagesCanonical(prev, incoming));
+        }
+      } else {
+        setMessages((prev) => {
+          const pendingLocal = prev.filter((m) => m.optimistic_state === 'pending' || m.optimistic_state === 'failed');
+          return pendingLocal.length > 0 ? mergeMessagesCanonical(pendingLocal, incoming) : incoming;
+        });
+      }
+      let nextMaxSeq = localMaxSeq;
+      for (const m of incoming) {
+        if (typeof m.seq === 'number' && m.seq > nextMaxSeq) nextMaxSeq = m.seq;
+      }
+      if (nextMaxSeq > 0) {
+        void localStore.markRead(convId, cleanOwner, nextMaxSeq);
+      }
     } catch (err) {
-      if (silent) return;
+      if (silent || hydratedFromCache) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/\b404\b|not\s*found/i.test(msg)) {
         setMessages([]);
@@ -1008,6 +1089,46 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       }
     }
   }, [isRu]);
+
+  // 0 ms Cold-Start Hydration from Local-First SQLite before network completes
+  useEffect(() => {
+    if (isPreviewRuntime() || !isTauriEnvironment()) return;
+    let cancelled = false;
+    void (async () => {
+      const [cachedConvs, cachedProjects, cachedSwm] = await Promise.all([
+        localStore.listConversations(false),
+        localStore.getEntityCache<ChatProject>('projects'),
+        localStore.getEntityCache<SharedWithMeItem>('shared_with_me'),
+      ]);
+      if (cancelled) return;
+      if (cachedConvs.length > 0) {
+        setConversations((prev) => (prev.length > 0 ? prev : cachedConvs));
+        setLoadingList(false);
+        setSelectedConv((prev) => {
+          if (prev || didInitialAutoSelectRef.current || initialEmptyChat) return prev;
+          didInitialAutoSelectRef.current = true;
+          const preferredKind =
+            clientSurface === 'ios' ? 'ios' : clientSurface === 'android-phone' ? 'mobile' : 'desktop';
+          return (
+            cachedConvs.find(
+              (c) => classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).kind === preferredKind
+            ) ||
+            cachedConvs[0] ||
+            null
+          );
+        });
+      }
+      if (cachedProjects.length > 0) {
+        updateProjectsState((prev) => (prev.projects.length > 0 ? prev : { ...prev, projects: cachedProjects }));
+      }
+      if (cachedSwm.length > 0) {
+        setSharedWithMeCount((prev) => (prev > 0 ? prev : cachedSwm.length));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [clientSurface, initialEmptyChat, updateProjectsState]);
 
   useEffect(() => {
     loadConversations();
@@ -1082,8 +1203,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     if (newChatSignal > 0) {
       didInitialAutoSelectRef.current = true;
       setSelectedAgentId(null);
-      setSelectedConv(null);
-      setMessages([]);
       setStreamingText('');
       setLiveActions([]);
       setLiveActivityEntries([]);
@@ -1091,8 +1210,47 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setLastTurnActions([]);
       setLastTurnChips([]);
       setError(null);
+      setMessages([]);
+
+      if (isPreviewRuntime()) {
+        setSelectedConv(null);
+        return;
+      }
+
+      // 0 ms Instant local draft conversation (`draft-<uuid>`) — promoted to server conv_id on first send
+      const current = selectedConvRef.current;
+      if (current && isDraftConversationId(current.id) && messagesRef.current.length === 0) {
+        return;
+      }
+      const draftId = createDraftConversationId();
+      const nowIso = new Date().toISOString();
+      const draftConv: ConversationSummary = {
+        id: draftId,
+        title: isRu ? 'Новый чат' : 'New chat',
+        room_id: '',
+        room_name: '',
+        surface: clientSurface,
+        kind: 'chat',
+        updated_at: nowIso,
+        message_count: 0,
+        last_message_preview: null,
+        pinned: false,
+        archived: false,
+        project_id: selectedProjectId ?? null,
+        is_draft: true,
+        last_seq: 0,
+        local_read_seq: 0,
+        unread_count: 0,
+      };
+      skipNextLoadForConvIdRef.current = draftId;
+      setConversations((prev) => {
+        const withoutOldEmptyDrafts = prev.filter((c) => !isDraftConversationId(c.id) || (c.message_count ?? 0) > 0);
+        return sortConversationsCanonical([draftConv, ...withoutOldEmptyDrafts]);
+      });
+      setSelectedConv(draftConv);
+      void localStore.upsertConversations([draftConv]);
     }
-  }, [newChatSignal]);
+  }, [newChatSignal, clientSurface, isRu, selectedProjectId]);
 
   useEffect(() => {
     if (openThreadsSignal > 0) {
@@ -1117,26 +1275,312 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     };
   }, []);
 
+  // Channel B — Active Thread Live SSE: GET /v1/conversations/{id}/events
+  useEffect(() => {
+    if (isPreviewRuntime() || !isTauriEnvironment()) return;
+    const convId = selectedConv?.id?.trim();
+    if (!convId || isDraftConversationId(convId)) return;
+    if (selectedConv?.room_id === 'agent' && selectedConv?.surface === 'agent') return;
+    const cleanOwner = selectedConv?.owner_id?.trim() || null;
+
+    let disposed = false;
+    let sawDisconnect = false;
+    const offs: Array<() => void> = [];
+    remoteStreamAccumRef.current = '';
+
+    void (async () => {
+      const offFrame = await listenEvent<ConversationStreamFrame>('conversation_events_frame', (frame) => {
+        if (disposed || !frame || frame.conversation_id !== convId) return;
+        const ev = (frame.event || '').trim();
+        const data = (frame.data && typeof frame.data === 'object' ? frame.data : {}) as Record<string, unknown>;
+
+        if (ev === 'access_revoked') {
+          void localStore.purgeRevoked('conversation', convId, cleanOwner);
+          void localStore.stopConversationEventsStream(convId);
+          setConversations((prev) => prev.filter((c) => c.id !== convId));
+          updateProjectsState((prev) => removeConversationFromProjects(prev, convId));
+          setSelectedConv((prev) => (prev?.id === convId ? null : prev));
+          setMessages([]);
+          setStreamingText('');
+          setSending(false);
+          const reason = typeof data.reason === 'string' ? data.reason : 'access_revoked';
+          setError(
+            reason === 'conversation_deleted'
+              ? isRu
+                ? 'Чат был удалён'
+                : 'Conversation was deleted'
+              : isRu
+                ? 'Доступ к чату отозван'
+                : 'Access to this conversation was revoked'
+          );
+          return;
+        }
+
+        if (ev === 'user_message') {
+          const parsed = parseChannelBUserMessage(data);
+          if (parsed) {
+            setMessages((prev) => mergeMessagesCanonical(prev, [parsed]));
+            void localStore.upsertMessages(convId, [parsed], cleanOwner);
+          }
+          return;
+        }
+
+        // Cross-device / co-author live assistant turn streaming when this device is not owning the active turn
+        const frameAsstId =
+          typeof data.assistant_message_id === 'string'
+            ? data.assistant_message_id
+            : typeof data.turn_id === 'string'
+              ? data.turn_id
+              : null;
+        const ownedLocally =
+          sendingRef.current &&
+          (!frameAsstId || !activeAssistantMsgIdRef.current || frameAsstId === activeAssistantMsgIdRef.current);
+        if (ownedLocally) return;
+
+        if (ev === 'token') {
+          const delta = String(data.delta ?? data.text ?? '');
+          if (delta) {
+            remoteStreamAccumRef.current += delta;
+            setStreamingText(remoteStreamAccumRef.current);
+          }
+        } else if (ev === 'status' || ev === 'thinking') {
+          const phase = typeof data.phase === 'string' ? data.phase : ev;
+          setTypingPhase(phase);
+        } else if (ev === 'done' || ev === 'error') {
+          remoteStreamAccumRef.current = '';
+          setStreamingText('');
+          setTypingPhase(null);
+          void loadMessages(convId, cleanOwner, true);
+        }
+      });
+      if (disposed) {
+        offFrame();
+        return;
+      }
+      offs.push(offFrame);
+
+      const offStatus = await listenEvent<{ conversation_id?: string; connected?: boolean }>(
+        'conversation_events_status',
+        (st) => {
+          if (disposed || st?.conversation_id !== convId) return;
+          if (st.connected === false) {
+            sawDisconnect = true;
+          } else if (st.connected === true && sawDisconnect) {
+            sawDisconnect = false;
+            void loadMessages(convId, cleanOwner, true);
+          }
+        }
+      );
+      if (disposed) {
+        offStatus();
+        return;
+      }
+      offs.push(offStatus);
+
+      await localStore.startConversationEventsStream(convId, { ownerId: cleanOwner });
+    })();
+
+    return () => {
+      disposed = true;
+      remoteStreamAccumRef.current = '';
+      offs.forEach((u) => u());
+      void localStore.stopConversationEventsStream(convId);
+    };
+  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.room_id, selectedConv?.surface, isRu, loadMessages, updateProjectsState]);
+
   useEffect(() => {
     if (isPreviewRuntime() || typeof window === 'undefined') return;
     let lastRefreshAt = 0;
-    const refreshIfVisible = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    let hubWasDisconnected = false;
+
+    const drainPendingOutbox = async () => {
+      if (!isTauriEnvironment() || outboxDrainingRef.current) return;
+      outboxDrainingRef.current = true;
+      try {
+        const pending = await localStore.listOutbox();
+        for (const item of pending) {
+          if (!item?.client_msg_id || !item.text?.trim()) continue;
+          if (item.status === 'sent' || item.status === 'sending') continue;
+          if (!item.conversation_id || isDraftConversationId(item.conversation_id)) continue;
+          await localStore.updateOutboxStatus(item.client_msg_id, 'sending', null, true);
+          try {
+            const res = await invokeCommand<ChatSendResponse>('chat_send_message', {
+              text: item.text,
+              conversation_id: item.conversation_id,
+              client_msg_id: item.client_msg_id,
+              attachments: item.attachments ?? undefined,
+              ...(item.owner_id ? { owner_id: item.owner_id } : {}),
+            });
+            if (res.ok) {
+              await localStore.removeOutbox(item.client_msg_id);
+              const active = selectedConvRef.current;
+              if (active?.id === item.conversation_id) {
+                const serverUserId = res.user_message_id || res.message_id || item.client_msg_id;
+                setMessages((prev) =>
+                  mergeMessagesCanonical(prev, [
+                    {
+                      id: serverUserId,
+                      role: 'user',
+                      content: item.text,
+                      created_at: new Date().toISOString(),
+                      surface: clientSurface,
+                      client_msg_id: item.client_msg_id,
+                      seq: typeof res.user_seq === 'number' ? res.user_seq : null,
+                      optimistic_state: 'sent',
+                    },
+                  ])
+                );
+              }
+            } else {
+              await localStore.updateOutboxStatus(item.client_msg_id, 'failed', res.error || 'Retry failed', false);
+            }
+          } catch (err) {
+            await localStore.updateOutboxStatus(
+              item.client_msg_id,
+              'failed',
+              err instanceof Error ? err.message : String(err),
+              false
+            );
+          }
+        }
+      } finally {
+        outboxDrainingRef.current = false;
+      }
+    };
+
+    const runForegroundCatchUp = (force = false) => {
+      if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastRefreshAt < 4000) return;
+      if (!force && now - lastRefreshAt < 2500) return;
       lastRefreshAt = now;
       void loadConversations();
       void loadCloudShares();
+      void drainPendingOutbox();
+      const active = selectedConvRef.current;
+      if (active?.id && !isDraftConversationId(active.id) && !(active.room_id === 'agent' && active.surface === 'agent')) {
+        void loadMessages(active.id, active.owner_id ?? null, true);
+      }
+    };
+
+    const onFocus = () => {
+      runForegroundCatchUp(false);
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') refreshIfVisible();
+      if (document.visibilityState === 'visible') runForegroundCatchUp(false);
     };
-    window.addEventListener('focus', refreshIfVisible);
+    const onForegroundResume = () => {
+      runForegroundCatchUp(true);
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('webbee-foreground-resume', onForegroundResume);
     document.addEventListener('visibilitychange', onVisibility);
+
     let gone = false;
     const offs: Array<() => void> = [];
     if (isTauriEnvironment()) {
-      for (const evName of ['hub_collab_share', 'hub_presence_updated', 'hub_agents_poke']) {
+      // Channel A — Real-time conversation O(1) delta events from /v1/events/stream
+      void listenEvent<HubConversationEventPayload>('hub_conversation_event', (evt) => {
+        if (gone || !evt?.action) return;
+        const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
+        const activeId = selectedConvRef.current?.id ?? null;
+        let deletedId: string | null = null;
+        setConversations((prev) => {
+          const applied = applyChannelAConversationDelta(prev, evt.action, data, activeId);
+          deletedId = applied.deletedId ?? null;
+          return applied.next;
+        });
+
+        const cid = String(data.conversation_id ?? evt.id ?? '').trim();
+        if (evt.action === 'deleted' || (deletedId && deletedId === activeId)) {
+          if (cid && cid === activeId) {
+            void localStore.stopConversationEventsStream(cid);
+            setSelectedConv(null);
+            setMessages([]);
+            setStreamingText('');
+          }
+          if (cid) {
+            updateProjectsState((prev) => removeConversationFromProjects(prev, cid));
+          }
+          return;
+        }
+
+        if (evt.action === 'updated' && cid && cid === activeId) {
+          const patch =
+            data.patch && typeof data.patch === 'object' && !Array.isArray(data.patch)
+              ? (data.patch as Record<string, unknown>)
+              : data;
+          setSelectedConv((prev) => {
+            if (!prev || prev.id !== cid) return prev;
+            return {
+              ...prev,
+              ...(typeof patch.title === 'string' && patch.title.trim() ? { title: patch.title.trim() } : {}),
+              ...(typeof patch.pinned === 'boolean' ? { pinned: patch.pinned } : {}),
+              ...(typeof patch.archived === 'boolean' ? { archived: patch.archived } : {}),
+              ...(Object.prototype.hasOwnProperty.call(patch, 'project_id')
+                ? {
+                    project_id:
+                      typeof patch.project_id === 'string' && patch.project_id.trim()
+                        ? patch.project_id.trim()
+                        : null,
+                  }
+                : {}),
+            };
+          });
+        }
+
+        if (
+          (evt.action === 'message_created' || evt.action === 'message_delivered') &&
+          cid &&
+          cid === activeId &&
+          !sendingRef.current
+        ) {
+          void loadMessages(cid, selectedConvRef.current?.owner_id ?? null, true);
+        }
+      }).then((unlisten) => {
+        if (gone) unlisten();
+        else offs.push(unlisten);
+      });
+
+      // Channel A reconnect catch-up
+      void listenEvent<{ connected?: boolean }>('hub_events_status', (st) => {
+        if (gone) return;
+        if (st?.connected === false) {
+          hubWasDisconnected = true;
+        } else if (st?.connected === true && hubWasDisconnected) {
+          hubWasDisconnected = false;
+          runForegroundCatchUp(true);
+        }
+      }).then((unlisten) => {
+        if (gone) unlisten();
+        else offs.push(unlisten);
+      });
+
+      // Zero-Trust revocation on collab share events
+      void listenEvent<{ action?: string; data?: Record<string, unknown> }>('hub_collab_share', (evt) => {
+        if (gone) return;
+        const action = (evt?.action || '').toLowerCase();
+        const data = (evt?.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
+        if (action === 'revoked' || action === 'deleted' || action === 'access_revoked') {
+          const rType = String(data.resource_type ?? '').trim();
+          const rId = String(data.resource_id ?? data.conversation_id ?? '').trim();
+          if (rType === 'conversation' && rId) {
+            setConversations((prev) => prev.filter((c) => c.id !== rId));
+            updateProjectsState((prev) => removeConversationFromProjects(prev, rId));
+            if (selectedConvRef.current?.id === rId) {
+              void localStore.stopConversationEventsStream(rId);
+              setSelectedConv(null);
+              setMessages([]);
+            }
+          }
+        }
+        void loadConversations();
+        void loadCloudShares();
+      }).then((unlisten) => {
+        if (gone) unlisten();
+        else offs.push(unlisten);
+      });
+
+      for (const evName of ['hub_presence_updated', 'hub_agents_poke']) {
         void listenEvent(evName, () => {
           void loadConversations();
           void loadCloudShares();
@@ -1149,47 +1593,45 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return () => {
       gone = true;
       offs.forEach((u) => u());
-      window.removeEventListener('focus', refreshIfVisible);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('webbee-foreground-resume', onForegroundResume);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loadConversations, loadCloudShares]);
+  }, [clientSurface, loadConversations, loadCloudShares, loadMessages, updateProjectsState]);
 
   const handleCreateNewChat = useCallback(
     async (
       initialTitle?: string,
       projectIdOverride?: string | null,
-      skipInitialMessagesLoad = false
+      skipInitialMessagesLoad = false,
+      draftIdToPromote?: string | null
     ): Promise<ConversationSummary | null> => {
       const brandTitle = isMobileSurface ? 'Webbee Mobile' : 'Webbee Desktop';
       const title = (initialTitle || '').trim() || `${brandTitle} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
       const activeProjectId =
         projectIdOverride !== undefined ? (projectIdOverride || undefined) : (selectedProjectId || undefined);
+      const cleanDraftId =
+        draftIdToPromote && isDraftConversationId(draftIdToPromote) ? draftIdToPromote.trim() : null;
+
+      let created: ConversationSummary;
       if (isTauriEnvironment()) {
-        const created = await invokeCommand<ConversationSummary>('create_conversation', {
+        created = await invokeCommand<ConversationSummary>('create_conversation', {
           title,
           project_id: activeProjectId ?? null,
         });
-        if (activeProjectId && created.id) {
-          updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
-        }
-        if (skipInitialMessagesLoad && created.id) {
-          skipNextLoadForConvIdRef.current = created.id;
-        }
-        await loadConversations(created.id);
-        setSelectedConv(created);
-        return created;
+      } else {
+        const raw = await api.createConversation(title, undefined, activeProjectId ?? null);
+        created = {
+          id: String(raw.id || raw.conversation_id || ''),
+          title: String(raw.title || title),
+          room_id: '',
+          room_name: '',
+          surface: String(raw.primary_surface || raw.surface || clientSurface),
+          updated_at: new Date().toISOString(),
+          message_count: 0,
+          project_id: activeProjectId ?? null,
+        };
       }
-      const raw = await api.createConversation(title, undefined, activeProjectId ?? null);
-      const created: ConversationSummary = {
-        id: String(raw.id || raw.conversation_id || ''),
-        title: String(raw.title || title),
-        room_id: '',
-        room_name: '',
-        surface: String(raw.primary_surface || raw.surface || clientSurface),
-        updated_at: new Date().toISOString(),
-        message_count: 0,
-        project_id: activeProjectId ?? null,
-      };
       if (!created.id) throw new Error('Server did not return conversation id');
       if (activeProjectId) {
         updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
@@ -1197,21 +1639,37 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       if (skipInitialMessagesLoad) {
         skipNextLoadForConvIdRef.current = created.id;
       }
-      await loadConversations(created.id);
+      if (cleanDraftId) {
+        void localStore.promoteDraft(cleanDraftId, created);
+        setConversations((prev) =>
+          sortConversationsCanonical([
+            created,
+            ...prev.filter((c) => c.id !== cleanDraftId && c.id !== created.id),
+          ])
+        );
+      } else {
+        void localStore.upsertConversations([created]);
+        setConversations((prev) =>
+          sortConversationsCanonical([created, ...prev.filter((c) => c.id !== created.id)])
+        );
+      }
       setSelectedConv(created);
       return created;
     },
-    [clientSurface, isMobileSurface, loadConversations, selectedProjectId, updateProjectsState]
+    [clientSurface, isMobileSurface, selectedProjectId, updateProjectsState]
   );
 
   const handleRenameConversation = async (convId: string, nextTitleInput: string) => {
     const nextTitle = nextTitleInput.trim();
     if (!nextTitle) return;
     try {
-      await invokeCommand('rename_conversation', {
-        conversation_id: convId,
-        title: nextTitle,
-      });
+      if (!isDraftConversationId(convId)) {
+        await invokeCommand('rename_conversation', {
+          conversation_id: convId,
+          title: nextTitle,
+        });
+      }
+      void localStore.patchConversation(convId, { title: nextTitle });
       setConversations((prev) =>
         prev.map((c) => (c.id === convId ? { ...c, title: nextTitle } : c))
       );
@@ -1228,10 +1686,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       return;
     }
     try {
-      await invokeCommand('delete_conversation', { conversation_id: convId });
+      if (!isDraftConversationId(convId)) {
+        await invokeCommand('delete_conversation', { conversation_id: convId });
+      }
+      void localStore.deleteConversation(convId);
       setConversations((prev) => prev.filter((c) => c.id !== convId));
       updateProjectsState((prev) => removeConversationFromProjects(prev, convId));
       if (selectedConv?.id === convId) {
+        void localStore.stopConversationEventsStream(convId);
         setSelectedConv(null);
         setMessages([]);
       }
@@ -1246,12 +1708,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       const nextPinned = !currentlyPinned;
       updateProjectsState((prev) => setConversationPinnedLocal(prev, conv.id, nextPinned));
       setConversations((prev) =>
-        prev.map((c) => (c.id === conv.id ? { ...c, pinned: nextPinned } : c))
+        sortConversationsCanonical(prev.map((c) => (c.id === conv.id ? { ...c, pinned: nextPinned } : c)))
       );
       if (selectedConv?.id === conv.id) {
         setSelectedConv((prev) => (prev ? { ...prev, pinned: nextPinned } : null));
       }
-      if (isPreviewRuntime()) return;
+      void localStore.patchConversation(conv.id, { pinned: nextPinned }, conv.owner_id ?? null);
+      if (isPreviewRuntime() || isDraftConversationId(conv.id)) return;
       try {
         if (isTauriEnvironment()) {
           await invokeCommand('update_conversation', {
@@ -1265,8 +1728,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         // Revert optimistic pin on server failure
         updateProjectsState((prev) => setConversationPinnedLocal(prev, conv.id, currentlyPinned));
         setConversations((prev) =>
-          prev.map((c) => (c.id === conv.id ? { ...c, pinned: currentlyPinned } : c))
+          sortConversationsCanonical(prev.map((c) => (c.id === conv.id ? { ...c, pinned: currentlyPinned } : c)))
         );
+        void localStore.patchConversation(conv.id, { pinned: currentlyPinned }, conv.owner_id ?? null);
         setError(err instanceof Error ? err.message : String(err));
       }
     },
@@ -1441,8 +1905,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const lastHandledShareSignalRef = useRef(shareChatSignal);
   const handleShareConversationRef = useRef(handleShareConversation);
   handleShareConversationRef.current = handleShareConversation;
-  const selectedConvRef = useRef(selectedConv);
-  selectedConvRef.current = selectedConv;
 
   useEffect(() => {
     if (shareChatSignal > 0 && shareChatSignal !== lastHandledShareSignalRef.current) {
@@ -1588,37 +2050,61 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       const displayAttachments = readyAttachments.length > 0
         ? `\n\n📎 ${readyAttachments.map((a) => a.name).join(', ')}`
         : '';
+      const clientMsgId = createClientMsgId();
       const optimisticUserMsg: ConversationMessage = {
-        id: `local_u_${Date.now()}`,
+        id: `local_${clientMsgId}`,
+        client_msg_id: clientMsgId,
         role: 'user',
         content: `${text}${displayAttachments}`.trim() || fallbackAttachNames,
         created_at: new Date().toISOString(),
         surface: clientSurface,
+        optimistic_state: 'pending',
       };
-      setMessages((prev) => [...prev, optimisticUserMsg]);
+      setMessages((prev) => mergeMessagesCanonical(prev, [optimisticUserMsg]));
 
       let unlisten: (() => void) | null = null;
+      let resolvedConvId: string | null = null;
+      let resolvedOwnerId: string | null = null;
 
       try {
         let conv = selectedConv;
-        if (!conv) {
+        if (!conv || isDraftConversationId(conv.id)) {
+          const draftId = conv && isDraftConversationId(conv.id) ? conv.id : null;
           conv = await handleCreateNewChat(
             text.slice(0, 48) || fallbackAttachNames.slice(0, 48) || (isMobileSurface ? 'Webbee Mobile Chat' : 'Webbee Desktop Chat'),
-            undefined,
-            true
+            conv?.project_id ?? undefined,
+            true,
+            draftId
           );
         }
         if (!conv?.id) {
           throw new Error('Could not resolve active conversation');
         }
+        resolvedConvId = conv.id;
 
         const sendAttachments = readyAttachments.length > 0 ? readyAttachments.slice(0, 20) : undefined;
         const voiceModeParam = usedVoiceInput ? ('live' as const) : undefined;
         const crossAccountOwnerId = resolveCrossAccountOwnerId(conv);
+        resolvedOwnerId = crossAccountOwnerId ?? null;
+
+        // Write-through optimistic bubble + outbox entry to Local-First SQLite before network send
+        void localStore.upsertMessages(conv.id, [optimisticUserMsg], crossAccountOwnerId);
+        void localStore.enqueueOutbox({
+          client_msg_id: clientMsgId,
+          conversation_id: conv.id,
+          owner_id: crossAccountOwnerId ?? '',
+          text: outboundText,
+          attachments: sendAttachments ?? null,
+          status: 'sending',
+          attempts: 1,
+          last_error: null,
+        });
+
         const sendRes = isTauriEnvironment()
           ? await invokeCommand<ChatSendResponse>('chat_send_message', {
               text: outboundText,
               conversation_id: conv.id,
+              client_msg_id: clientMsgId,
               attachments: sendAttachments,
               ...(crossAccountOwnerId ? { owner_id: crossAccountOwnerId } : {}),
               ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
@@ -1626,6 +2112,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           : await api.sendChatMessage({
               text: outboundText,
               conversation_id: conv.id,
+              client_msg_id: clientMsgId,
               attachments: sendAttachments,
               ...(crossAccountOwnerId ? { owner_id: crossAccountOwnerId } : {}),
               ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
@@ -1634,6 +2121,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         if (!sendRes.ok || !sendRes.assistant_message_id) {
           throw new Error((sendRes as { error?: string }).error || 'Failed to send message');
         }
+
+        // Reconcile optimistic user message with server id + user_seq and remove from outbox
+        void localStore.removeOutbox(clientMsgId);
+        const serverUserId = sendRes.user_message_id || sendRes.message_id || optimisticUserMsg.id;
+        const reconciledUserMsg: ConversationMessage = {
+          ...optimisticUserMsg,
+          id: serverUserId,
+          client_msg_id: sendRes.client_msg_id || clientMsgId,
+          seq: typeof sendRes.user_seq === 'number' ? sendRes.user_seq : optimisticUserMsg.seq ?? null,
+          optimistic_state: 'sent',
+        };
+        setMessages((prev) => mergeMessagesCanonical(prev, [reconciledUserMsg]));
+        void localStore.upsertMessages(conv.id, [reconciledUserMsg], crossAccountOwnerId);
 
         if (readyAttachments.length > 0) {
           for (const att of uploadedAttachments) {
@@ -1697,17 +2197,18 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             .filter((entry) => entry.kind === 'guide' && entry.text?.trim())
             .map((entry) => entry.text!.trim());
           if (finalText) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                id: asstId,
-                role: 'assistant',
-                content: finalText,
-                created_at: new Date().toISOString(),
-                surface: clientSurface,
-                ...(capturedGuideLines.length > 0 ? { guide: capturedGuideLines } : {}),
-              },
-            ]);
+            const assistantMsg: ConversationMessage = {
+              id: asstId,
+              role: 'assistant',
+              content: finalText,
+              created_at: new Date().toISOString(),
+              surface: clientSurface,
+              seq: typeof sendRes.assistant_seq === 'number' ? sendRes.assistant_seq : null,
+              optimistic_state: 'sent',
+              ...(capturedGuideLines.length > 0 ? { guide: capturedGuideLines } : {}),
+            };
+            setMessages((prev) => mergeMessagesCanonical(prev, [assistantMsg]));
+            void localStore.upsertMessages(conv!.id, [assistantMsg], conv!.owner_id ?? null);
           }
           if (turnTools.length > 0) {
             setLastTurnActions([...turnTools]);
@@ -1728,7 +2229,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           setActiveAssistantMsgId(null);
           setActiveWorkflowId(null);
 
-          await loadMessages(conv!.id, conv!.owner_id ?? null);
+          await loadMessages(conv!.id, conv!.owner_id ?? null, true);
 
           const willAutoSpeak = Boolean(
             finalText &&
@@ -1906,7 +2407,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         }
       } catch (err) {
         unlisten?.();
-        setError(err instanceof Error ? err.message : String(err));
+        const errMsg = err instanceof Error ? err.message : String(err);
+        void localStore.updateOutboxStatus(clientMsgId, 'failed', errMsg, false);
+        const failedUserMsg: ConversationMessage = {
+          ...optimisticUserMsg,
+          optimistic_state: 'failed',
+        };
+        setMessages((prev) => mergeMessagesCanonical(prev, [failedUserMsg]));
+        if (resolvedConvId) {
+          void localStore.upsertMessages(resolvedConvId, [failedUserMsg], resolvedOwnerId);
+        }
+        setError(errMsg);
         setSending(false);
         setTypingPhase(null);
         setActiveAssistantMsgId(null);

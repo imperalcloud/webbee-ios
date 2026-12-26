@@ -715,13 +715,19 @@ class ApiClient {
   async getConversationMessages(
     conversationId: string,
     limit = 100,
-    ownerId?: string | null
+    ownerId?: string | null,
+    opts?: { after_seq?: number | null; before_seq?: number | null }
   ): Promise<import('../types').ConversationMessage[]> {
     const cid = conversationId.trim();
     const lim = Math.max(1, Math.min(250, Math.round(limit)));
     const qs = new URLSearchParams({ limit: String(lim) });
     const cleanOwner = typeof ownerId === 'string' ? ownerId.trim() : '';
     if (cleanOwner) qs.set('owner_id', cleanOwner);
+    if (typeof opts?.after_seq === 'number' && Number.isFinite(opts.after_seq) && opts.after_seq >= 0) {
+      qs.set('after_seq', String(Math.floor(opts.after_seq)));
+    } else if (typeof opts?.before_seq === 'number' && Number.isFinite(opts.before_seq) && opts.before_seq > 0) {
+      qs.set('before_seq', String(Math.floor(opts.before_seq)));
+    }
     const raw = await this.request<Record<string, unknown> | unknown[]>(
       `/v1/conversations/${encodeURIComponent(cid)}/messages?${qs.toString()}`,
       { method: 'GET' }
@@ -741,9 +747,18 @@ class ApiClient {
         id: String(m.id ?? m.message_id ?? `msg_${idx}`),
         role: String(m.role ?? m.sender ?? 'assistant'),
         content: String(m.content ?? m.text ?? m.body ?? ''),
-        created_at: String(m.created_at ?? m.timestamp ?? ''),
+        created_at: String(m.created_at ?? m.timestamp ?? m.ts ?? ''),
         surface: typeof m.surface === 'string' ? m.surface : null,
         model: typeof m.model === 'string' ? m.model : typeof m.model_tier === 'string' ? m.model_tier : null,
+        seq: typeof m.seq === 'number' && Number.isFinite(m.seq) ? m.seq : null,
+        client_msg_id: typeof m.client_msg_id === 'string' && m.client_msg_id.trim() ? m.client_msg_id.trim() : null,
+        status: typeof m.status === 'string' ? m.status : null,
+        type: typeof m.type === 'string' ? m.type : null,
+        actor_id: typeof m.actor_id === 'string' ? m.actor_id : null,
+        sender_id: typeof m.sender_id === 'string' ? m.sender_id : null,
+        attachments: Array.isArray(m.attachments)
+          ? (m.attachments as import('../types').ChatAttachmentRef[])
+          : null,
         guide: Array.isArray(m.guide)
           ? m.guide.filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
           : typeof m.guide === 'string' && m.guide.trim()
@@ -753,7 +768,12 @@ class ApiClient {
           m.metadata && typeof m.metadata === 'object' && !Array.isArray(m.metadata)
             ? (m.metadata as Record<string, unknown>)
             : null,
+        optimistic_state: 'sent' as const,
       }));
+  }
+
+  async getRealtimeEventsContract(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/v1/events/contract', { method: 'GET' });
   }
 
   async createConversation(
@@ -786,17 +806,11 @@ class ApiClient {
     text: string;
     conversation_id?: string;
     ext_id?: string;
+    client_msg_id?: string;
     attachments?: unknown[];
     voice_mode?: 'off' | 'live';
     owner_id?: string | null;
-  }): Promise<{
-    ok: boolean;
-    message_id?: string;
-    assistant_message_id?: string;
-    workflow_id?: string;
-    surface?: string;
-    ts?: unknown;
-  }> {
+  }): Promise<import('../types').ChatSendResponse> {
     const cleanText = String(params.text ?? '').trim();
     if (!cleanText) {
       throw new Error('Message text must not be empty');
@@ -813,6 +827,10 @@ class ApiClient {
     const eid = typeof params.ext_id === 'string' ? params.ext_id.trim() : '';
     if (eid && /^[A-Za-z0-9_.-]{1,128}$/.test(eid)) {
       body.ext_id = eid;
+    }
+    const cmid = typeof params.client_msg_id === 'string' ? params.client_msg_id.trim() : '';
+    if (cmid && /^[A-Za-z0-9_.:-]{1,128}$/.test(cmid)) {
+      body.client_msg_id = cmid;
     }
     const oid = typeof params.owner_id === 'string' ? params.owner_id.trim() : '';
     if (oid && /^[A-Za-z0-9_-]{1,128}$/.test(oid)) {
@@ -2504,6 +2522,11 @@ class ApiClient {
       }
     }
     await invokeCommand('clear_credentials');
+    try {
+      await invokeCommand('local_store_wipe');
+    } catch {
+      // Rust clear_credentials also wipes local_store; best-effort double guard
+    }
   }
 
   async logout(): Promise<void> {

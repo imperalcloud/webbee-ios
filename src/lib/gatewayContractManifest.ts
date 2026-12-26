@@ -1,8 +1,8 @@
 /**
  * Canonical Imperal Gateway API contract manifest for `webbee-ios` (TS, Rust, Watch Swift).
  *
- * SSoT snapshot audited directly against live `auth.imperal.io`
- * (OpenAPI `sha256=ec00cad313ab`, 438 paths / 521 routes, Coworking & Sharing v2).
+ * SSoT snapshot audited strictly against the local OpenAPI dump (`/tmp/imperal-gateway-openapi-live.json`,
+ * `sha256=24d93225b7ab`, 439 paths / 522 routes, Realtime Chat Sync v1 + Coworking & Sharing v2).
  *
  * Every `/v1/*` endpoint invoked anywhere in `src/`, `src-tauri/src/`, or
  * `src-tauri/gen/apple/` MUST exist in `GATEWAY_CONTRACT_ROUTES` with a matching
@@ -32,11 +32,11 @@ export interface GatewayRouteContract {
 
 export const GATEWAY_CONTRACT_SNAPSHOT = {
   host: 'https://auth.imperal.io',
-  release: '2026-12-25_coworking-v2',
-  auditedAt: '2026-12-25',
-  openApiSha256: 'ec00cad313ab20589b340235e1f367d4dd9c9a3e13818d39a4c03efde8cb4ac7',
-  pathCount: 438,
-  routeCount: 521,
+  release: '2026-12-26_realtime-chat-sync-v1',
+  auditedAt: '2026-12-26',
+  openApiSha256: '24d93225b7ab58c09b08c6365a8a61719c52247e8111385236b85f9d0f8b43da',
+  pathCount: 439,
+  routeCount: 522,
 } as const;
 
 /**
@@ -135,9 +135,35 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
     queryParams: ['owner_id'],
     bodyRequired: ['text'],
   },
-  { path: '/v1/conversations/{param}/messages', methods: ['GET'], gatewayModule: 'app/conversations/router.py', queryParams: ['limit', 'before_seq', 'owner_id'] },
+  {
+    path: '/v1/conversations/{param}/events',
+    methods: ['GET'],
+    gatewayModule: 'app/conversations/router.py',
+    queryParams: ['after', 'owner_id'],
+  },
+  {
+    path: '/v1/conversations/{param}/messages',
+    methods: ['GET'],
+    gatewayModule: 'app/conversations/router.py',
+    queryParams: ['limit', 'before_seq', 'after_seq', 'owner_id'],
+  },
   { path: '/v1/chat/messages', methods: ['GET'], gatewayModule: 'app/chat/router.py', queryParams: ['limit', 'after_ts', 'include_apps'] },
-  { path: '/v1/chat/send', methods: ['POST'], gatewayModule: 'app/chat/router.py', bodyRequired: ['text'] },
+  {
+    path: '/v1/chat/send',
+    methods: ['POST'],
+    gatewayModule: 'app/chat/router.py',
+    bodyRequired: ['text'],
+    bodyAllowed: [
+      'attachments',
+      'client_msg_id',
+      'conversation_id',
+      'ext_id',
+      'owner_id',
+      'surface',
+      'text',
+      'voice_mode',
+    ],
+  },
   { path: '/v1/chat/stop', methods: ['POST'], gatewayModule: 'app/chat/router.py', bodyRequired: ['assistant_message_id'] },
   { path: '/v1/chat/turn/{param}/live', methods: ['GET'], gatewayModule: 'app/chat/router.py', queryParams: ['after'] },
   { path: '/v1/chat/turn/{param}/stream', methods: ['GET'], gatewayModule: 'app/chat/router.py', queryParams: ['after'] },
@@ -265,6 +291,7 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   { path: '/v1/confirmations/{param}/reject', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
   { path: '/v1/confirmations/{param}/accept', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
   { path: '/v1/confirmations/{param}/cancel', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
+  { path: '/v1/events/contract', methods: ['GET'], gatewayModule: 'app/events/router.py' },
   { path: '/v1/events/stream', methods: ['GET'], gatewayModule: 'app/events/router.py', queryParams: ['tenant_id', 'token', 'user_id', 'source_types'] },
 
   // ─── Settings, Notifications & APNs Push Devices ───────────────────────────

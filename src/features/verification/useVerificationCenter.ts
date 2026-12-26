@@ -1,6 +1,7 @@
 import { isLiveConfirmation } from '@imperal/ui-kit/work';
 import { canReleaseOnThisDevice, needsDeviceRelease, signDecision } from '../../lib/deviceRelease';
 import { isTauriEnvironment, listenEvent } from '../../lib/bridge';
+import { localStore } from '../../lib/localStore';
 import { playWebbeeNotificationSound, sendWebbeeOsNotification } from '../../lib/notifications';
 
 /** the kind a sign-in request's system notification carries: its click opens Security */
@@ -241,6 +242,24 @@ export function useVerificationCenter(
     };
   }, []);
 
+  // 0 ms cold-start hydration of live agents from isolated per-user SQLite cache
+  useEffect(() => {
+    if (!enabled || previewMode || !isSignedIn) return;
+    let cancelled = false;
+    void localStore
+      .getEntityCache<LiveAgentSession>('agents')
+      .then((cached) => {
+        if (cancelled || !mountedRef.current || cached.length === 0) return;
+        setSnapshot((prev) =>
+          prev.agents.length > 0 ? prev : { ...prev, agents: cached }
+        );
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, previewMode, isSignedIn]);
+
   const refresh = useCallback(async () => {
     if (previewMode) {
       setSnapshot(buildPreviewVerificationSnapshot());
@@ -266,6 +285,7 @@ export function useVerificationCenter(
       ]);
       if (mountedRef.current) {
         setSnapshot(next);
+        void localStore.replaceEntityCache('agents', next.agents);
         const liveGates = next.confirmations.filter((g) => isLiveConfirmation(g));
         if (initialGatesLoadedRef.current) {
           liveGates.forEach(notifyPendingGate);

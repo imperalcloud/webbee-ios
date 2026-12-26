@@ -7,6 +7,7 @@
 //! - `notifications` (`added` / `seen` -> `hub_notifications`): canonical one-bell sync across all surfaces
 //! - `agents` (`poke` / `agents.poke` / `agent_poke` -> `hub_agents_poke`): instant live-agents sidebar refresh
 //! - `collab` (`share.created|accepted|declined|updated|revoked` -> `hub_collab_share`, `presence.updated` -> `hub_presence_updated`): real-time coworking & presence updates
+//! - `conversation` (`created|updated|deleted|activated|message_created|message_delivered` -> `hub_conversation_event`): Realtime Chat Sync v1 Channel A delta updates + SQLite write-through
 //! - `coding_remote` (`mirror_frame` -> `hub_coding_remote_mirror`): live coding session stream on iOS
 //! After every reconnect, emits `hub_events_reconnect` so the UI refreshes any missed frames.
 
@@ -171,6 +172,354 @@ pub(crate) fn presence_updated_of(frame: &Value) -> Option<(&str, &Value)> {
         return Some((action, frame.get("data").unwrap_or(&Value::Null)));
     }
     None
+}
+
+/// Canonical Realtime Chat Sync v1 Channel A event (`scope == "conversation"`):
+/// `created`, `updated`, `deleted`, `activated`, `message_created`, `message_delivered`.
+/// Also supports backward-compatible `scope == "hub", action == "message_delivered"` carrying `conversation_id`.
+pub(crate) fn conversation_event_of(frame: &Value) -> Option<(&str, &Value)> {
+    let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
+    let action = frame.get("action").and_then(Value::as_str)?;
+    let data = frame.get("data").unwrap_or(&Value::Null);
+    if scope == "conversation"
+        && matches!(
+            action,
+            "created"
+                | "updated"
+                | "deleted"
+                | "activated"
+                | "message_created"
+                | "message_delivered"
+        )
+    {
+        return Some((action, data));
+    }
+    if scope == "hub"
+        && action == "message_delivered"
+        && data
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+    {
+        return Some(("message_delivered", data));
+    }
+    None
+}
+
+/// Applies a Channel A `conversation.*` event directly into the local SQLite store (write-through)
+/// so the DB stays warm even before WebView handles the emitted event.
+pub(crate) fn apply_conversation_event_to_local_store(action: &str, data: &Value) {
+    let cid = data
+        .get("conversation_id")
+        .or_else(|| data.get("id"))
+        .or_else(|| data.get("conversation").and_then(|c| c.get("id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if cid.is_empty() {
+        return;
+    }
+    let oid = data
+        .get("owner_id")
+        .or_else(|| data.get("conversation").and_then(|c| c.get("owner_id")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let updated_at = data
+        .get("updated_at")
+        .or_else(|| data.get("ts"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+
+    let _ = crate::local_store::with_active_user_db(|conn| match action {
+        "created" => {
+            let src = data.get("conversation").unwrap_or(data);
+            let row = crate::local_store::LocalConversationRow {
+                id: cid.to_string(),
+                owner_id: oid.to_string(),
+                project_id: src
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                title: src
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("New chat")
+                    .to_string(),
+                title_generated: src
+                    .get("title_generated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                kind: src
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("chat")
+                    .to_string(),
+                primary_surface: src
+                    .get("primary_surface")
+                    .or_else(|| src.get("surface"))
+                    .or_else(|| data.get("surface"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("ios")
+                    .to_string(),
+                pinned: src.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                archived: src.get("archived").and_then(Value::as_bool).unwrap_or(false),
+                message_count: src
+                    .get("message_count")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                preview: src
+                    .get("preview")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                last_seq: src.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
+                local_read_seq: 0,
+                unread_count: 0,
+                updated_at: if updated_at.is_empty() {
+                    src.get("updated_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    updated_at.to_string()
+                },
+                created_at: src
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or(updated_at)
+                    .to_string(),
+                is_draft: false,
+                access: src.get("access").cloned(),
+                raw: Some(src.clone()),
+            };
+            let _ = crate::local_store::upsert_conversations_in(conn, &[row])?;
+            Ok(())
+        }
+        "updated" => {
+            let patch = data.get("patch").unwrap_or(data);
+            let patched = crate::local_store::patch_conversation_in(
+                conn,
+                cid,
+                oid,
+                patch,
+                if updated_at.is_empty() {
+                    None
+                } else {
+                    Some(updated_at)
+                },
+            )?;
+            if !patched {
+                if let Some(conv_obj) = data.get("conversation").filter(|v| v.is_object()) {
+                    let row = crate::local_store::LocalConversationRow {
+                        id: cid.to_string(),
+                        owner_id: oid.to_string(),
+                        project_id: conv_obj
+                            .get("project_id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        title: conv_obj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("New chat")
+                            .to_string(),
+                        title_generated: conv_obj
+                            .get("title_generated")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        kind: conv_obj
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("chat")
+                            .to_string(),
+                        primary_surface: conv_obj
+                            .get("primary_surface")
+                            .or_else(|| conv_obj.get("surface"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("ios")
+                            .to_string(),
+                        pinned: conv_obj.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                        archived: conv_obj.get("archived").and_then(Value::as_bool).unwrap_or(false),
+                        message_count: conv_obj
+                            .get("message_count")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        preview: conv_obj
+                            .get("preview")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        last_seq: conv_obj.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
+                        local_read_seq: 0,
+                        unread_count: 0,
+                        updated_at: if updated_at.is_empty() {
+                            conv_obj
+                                .get("updated_at")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string()
+                        } else {
+                            updated_at.to_string()
+                        },
+                        created_at: conv_obj
+                            .get("created_at")
+                            .and_then(Value::as_str)
+                            .unwrap_or(updated_at)
+                            .to_string(),
+                        is_draft: false,
+                        access: conv_obj.get("access").cloned(),
+                        raw: Some(conv_obj.clone()),
+                    };
+                    let _ = crate::local_store::upsert_conversations_in(conn, &[row])?;
+                }
+            }
+            Ok(())
+        }
+        "deleted" => {
+            let owner_opt = if oid.is_empty() { None } else { Some(oid) };
+            let _ = crate::local_store::delete_conversation_cascade_in(conn, cid, owner_opt)?;
+            Ok(())
+        }
+        "message_created" => {
+            let preview = data
+                .get("preview")
+                .or_else(|| data.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let user_seq = data.get("user_seq").or_else(|| data.get("seq")).and_then(Value::as_i64);
+            if let Some(msg_id) = data
+                .get("user_message_id")
+                .or_else(|| data.get("message_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let text = data
+                    .get("text")
+                    .or_else(|| data.get("preview"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let row = crate::local_store::LocalMessageRow {
+                    id: msg_id.to_string(),
+                    client_msg_id: data
+                        .get("client_msg_id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    conversation_id: cid.to_string(),
+                    owner_id: oid.to_string(),
+                    seq: user_seq.unwrap_or(0),
+                    role: data
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("user")
+                        .to_string(),
+                    content: text.to_string(),
+                    status: "done".to_string(),
+                    msg_type: "message".to_string(),
+                    surface: data
+                        .get("surface")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                    actor_id: data
+                        .get("actor_id")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                    attachments: None,
+                    meta: None,
+                    ts: data
+                        .get("ts")
+                        .or_else(|| data.get("updated_at"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    optimistic_state: "sent".to_string(),
+                };
+                let _ = crate::local_store::upsert_messages_in(conn, &[row])?;
+                if let Some(cmid) = data
+                    .get("client_msg_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = crate::local_store::remove_outbox_in(conn, cmid);
+                }
+            }
+            let _ = crate::local_store::apply_conversation_message_delta_in(
+                conn,
+                cid,
+                oid,
+                preview,
+                updated_at,
+                user_seq,
+                true,
+                false,
+            )?;
+            Ok(())
+        }
+        "message_delivered" => {
+            let preview = data
+                .get("preview")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let seq = data.get("seq").and_then(Value::as_i64);
+            let _ = crate::local_store::apply_conversation_message_delta_in(
+                conn,
+                cid,
+                oid,
+                preview,
+                updated_at,
+                seq,
+                true,
+                true,
+            )?;
+            Ok(())
+        }
+        _ => Ok(()),
+    });
+}
+
+/// Immediately purges revoked shared resources from SQLite when `share.revoked` arrives over SSE.
+pub(crate) fn apply_collab_revocation_to_local_store(action: &str, data: &Value) {
+    if action != "share.revoked" && action != "revoked" {
+        return;
+    }
+    let resource_type = data
+        .get("resource_type")
+        .and_then(Value::as_str)
+        .unwrap_or("conversation");
+    let resource_id = data
+        .get("resource_id")
+        .or_else(|| data.get("conversation_id"))
+        .or_else(|| data.get("project_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let owner_id = data
+        .get("owner_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let share_id = data
+        .get("share_id")
+        .or_else(|| data.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let _ = crate::local_store::with_active_user_db(|conn| {
+        let _ = crate::local_store::purge_revoked_resource_in(
+            conn,
+            resource_type,
+            resource_id,
+            owner_id,
+            share_id,
+        )?;
+        Ok(())
+    });
 }
 
 /// Live coding-remote mirror frame (`scope == "coding_remote"` and `action == "mirror_frame"`).
@@ -474,29 +823,65 @@ pub async fn sync_background_alerts_once() -> bool {
 
 async fn read_once(app: &AppHandle) -> Result<(), String> {
     let client = build_sse_http_client()?;
+    let saved_last_event_id: Option<String> = crate::local_store::with_active_user_db(|conn| {
+        Ok(crate::local_store::get_sync_cursor_in(conn, "hub_events")?
+            .and_then(|c| c.last_event_id))
+    })
+    .ok()
+    .flatten();
+
     let mut resp = send_authed(|gw| {
-        Ok(client
+        let mut req = client
             .get(format!("{}/v1/events/stream", gw))
-            .header("Accept", "text/event-stream"))
+            .header("Accept", "text/event-stream");
+        if let Some(ref eid) = saved_last_event_id {
+            if !eid.trim().is_empty() {
+                req = req.header("Last-Event-ID", eid.trim());
+            }
+        }
+        Ok(req)
     })
     .await?;
     if !resp.status().is_success() {
+        let _ = app.emit("hub_events_status", serde_json::json!({ "connected": false }));
         return Err(format!("events stream HTTP {}", resp.status().as_u16()));
     }
+    let _ = app.emit("hub_events_status", serde_json::json!({ "connected": true }));
     let _ = app.emit("hub_events_reconnect", ());
     let mut buffer = String::new();
     let mut data_lines: Vec<String> = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    let mut cur_event_id: Option<String> = None;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        let _ = app.emit("hub_events_status", serde_json::json!({ "connected": false }));
+        e.to_string()
+    })? {
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(pos) = buffer.find('\n') {
             let line = buffer[..pos].trim_end_matches('\r').to_string();
             buffer.drain(..=pos);
             if line.is_empty() {
+                if let Some(eid) = cur_event_id.take() {
+                    if !eid.is_empty() {
+                        let _ = crate::local_store::with_active_user_db(|conn| {
+                            crate::local_store::set_sync_cursor_in(conn, "hub_events", 0, Some(&eid))
+                        });
+                    }
+                }
                 if !data_lines.is_empty() {
                     let raw = data_lines.join("\n");
                     data_lines.clear();
                     if let Ok(frame) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(data) = usage_charged_of(&frame) {
+                        if let Some((action, data)) = conversation_event_of(&frame) {
+                            apply_conversation_event_to_local_store(action, data);
+                            let _ = app.emit(
+                                "hub_conversation_event",
+                                serde_json::json!({
+                                    "action": action,
+                                    "id": frame.get("id").and_then(Value::as_str),
+                                    "data": data,
+                                }),
+                            );
+                        } else if let Some(data) = usage_charged_of(&frame) {
                             let _ = app.emit("hub_usage_charged", data.clone());
                         } else if let Some((action, data)) = sign_in_request_of(&frame) {
                             if let Some(rid) = data.get("request_id").and_then(Value::as_str) {
@@ -522,6 +907,7 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
                                 serde_json::json!({ "action": action, "data": data }),
                             );
                         } else if let Some((action, data)) = collab_share_of(&frame) {
+                            apply_collab_revocation_to_local_store(action, data);
                             let _ = app.emit(
                                 "hub_collab_share",
                                 serde_json::json!({ "action": action, "data": data }),
@@ -541,11 +927,17 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
                 }
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("data:") {
+            if let Some(rest) = line.strip_prefix("id:") {
+                let clean = rest.trim();
+                if !clean.is_empty() {
+                    cur_event_id = Some(clean.to_string());
+                }
+            } else if let Some(rest) = line.strip_prefix("data:") {
                 data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
             }
         }
     }
+    let _ = app.emit("hub_events_status", serde_json::json!({ "connected": false }));
     Ok(())
 }
 
@@ -705,8 +1097,8 @@ pub extern "C" fn webbee_rust_register_apns_token(
 mod tests {
     use super::{
         agents_poke_of, build_push_delete_url, build_push_register_body, coding_remote_mirror_of,
-        collab_share_of, device_key_pending_of, notifications_of, presence_updated_of,
-        sign_in_request_of, usage_charged_of, PushDeviceRegistration,
+        collab_share_of, conversation_event_of, device_key_pending_of, notifications_of,
+        presence_updated_of, sign_in_request_of, usage_charged_of, PushDeviceRegistration,
     };
     use serde_json::json;
 
@@ -815,6 +1207,49 @@ mod tests {
         assert_eq!(data.get("kind").and_then(|v| v.as_str()), Some("guide"));
         assert!(coding_remote_mirror_of(&json!({"scope": "coding_remote", "action": "other", "data": {}})).is_none());
         assert!(coding_remote_mirror_of(&json!({"scope": "hub", "action": "mirror_frame", "data": {}})).is_none());
+    }
+
+    #[test]
+    fn passes_all_six_canonical_conversation_events_and_legacy_hub_delivery() {
+        for act in [
+            "created",
+            "updated",
+            "deleted",
+            "activated",
+            "message_created",
+            "message_delivered",
+        ] {
+            let frame = json!({
+                "scope": "conversation",
+                "action": act,
+                "id": "conv_1",
+                "data": { "conversation_id": "conv_1", "owner_id": "imp_u_1" }
+            });
+            assert_eq!(conversation_event_of(&frame).map(|(a, _)| a), Some(act));
+        }
+
+        let legacy_hub = json!({
+            "scope": "hub",
+            "action": "message_delivered",
+            "data": { "conversation_id": "conv_1", "msg_id": "m_1", "preview": "hi" }
+        });
+        assert_eq!(
+            conversation_event_of(&legacy_hub).map(|(a, _)| a),
+            Some("message_delivered")
+        );
+
+        assert!(conversation_event_of(&json!({
+            "scope": "conversation",
+            "action": "unknown_action",
+            "data": { "conversation_id": "conv_1" }
+        }))
+        .is_none());
+        assert!(conversation_event_of(&json!({
+            "scope": "hub",
+            "action": "message_delivered",
+            "data": { "msg_id": "m_1" }
+        }))
+        .is_none());
     }
 
     #[test]

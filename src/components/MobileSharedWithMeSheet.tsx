@@ -18,6 +18,7 @@ import { api } from '../lib/api';
 import { formatAccessRoleLabel, formatAccessViaLabel } from '../lib/access';
 import { formatSurfaceBadge } from '../lib/channelGroups';
 import { isPreviewRuntime } from '../lib/ui-helpers';
+import { localStore } from '../lib/localStore';
 import type { CentralShareResourceType, SharedWithMeItem } from '../types';
 
 export interface MobileSharedWithMeSheetProps {
@@ -128,7 +129,11 @@ export const MobileSharedWithMeSheet: React.FC<MobileSharedWithMeSheetProps> = (
       setError(null);
       return;
     }
-    setLoading(true);
+    const cached = await localStore.getEntityCache<SharedWithMeItem>('shared_with_me');
+    if (cached.length > 0) {
+      setItems((prev) => (prev.length > 0 ? prev : cached));
+    }
+    setLoading(cached.length === 0);
     setError(null);
     try {
       const res = await api.listSharedWithMe();
@@ -136,6 +141,7 @@ export const MobileSharedWithMeSheet: React.FC<MobileSharedWithMeSheetProps> = (
         setError(res.error || (isRu ? 'Не удалось загрузить общие ресурсы' : 'Failed to load shared items'));
       } else {
         setItems(res.items);
+        void localStore.replaceEntityCache('shared_with_me', res.items);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

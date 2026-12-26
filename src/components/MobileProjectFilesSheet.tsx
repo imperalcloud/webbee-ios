@@ -30,6 +30,7 @@ import {
   resolveResourceAccess,
 } from '../lib/access';
 import { isPreviewRuntime } from '../lib/ui-helpers';
+import { localStore } from '../lib/localStore';
 import type { ChatProject, FileRef } from '../types';
 
 export interface MobileProjectFilesSheetProps {
@@ -103,7 +104,12 @@ export const MobileProjectFilesSheet: React.FC<MobileProjectFilesSheetProps> = (
       setError(null);
       return;
     }
-    setLoading(true);
+    const cacheScope = { projectId: project.id, ownerId: ownerId ?? null };
+    const cachedFiles = await localStore.getEntityCache<FileRef>('files_meta', cacheScope);
+    if (cachedFiles.length > 0) {
+      setFiles((prev) => (prev.length > 0 ? prev : cachedFiles));
+    }
+    setLoading(cachedFiles.length === 0);
     setError(null);
     try {
       const [filesRes, sourcesRes] = await Promise.all([
@@ -112,6 +118,7 @@ export const MobileProjectFilesSheet: React.FC<MobileProjectFilesSheetProps> = (
       ]);
       if (filesRes.ok) {
         setFiles(filesRes.files);
+        void localStore.replaceEntityCache('files_meta', filesRes.files, cacheScope);
       } else if (filesRes.status !== 404) {
         setError(filesRes.error || (isRu ? 'Не удалось загрузить файлы' : 'Failed to load files'));
       }

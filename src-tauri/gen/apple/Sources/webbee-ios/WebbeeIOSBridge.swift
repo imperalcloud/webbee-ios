@@ -1476,6 +1476,37 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             "signed_at": signedAt,
         ])
     }
+
+    // MARK: - Zero-Trust Local SQLite Storage Protection (iOS FileProtection + Exclude from iCloud Backup)
+
+    @objc public func protectLocalStoragePath(_ rawPath: String) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: trimmed) else { return false }
+
+        var ok = true
+        do {
+            try fm.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: trimmed
+            )
+        } catch {
+            NSLog("[WebbeeIOSBridge] Failed setting FileProtection on %@: %@", trimmed, error.localizedDescription)
+            ok = false
+        }
+
+        var url = URL(fileURLWithPath: trimmed)
+        do {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try url.setResourceValues(values)
+        } catch {
+            NSLog("[WebbeeIOSBridge] Failed excluding %@ from iCloud backup: %@", trimmed, error.localizedDescription)
+            ok = false
+        }
+        return ok
+    }
 }
 
 private final class NativeEncodedAudioDelegate: NSObject, AVAudioPlayerDelegate {
@@ -1677,4 +1708,10 @@ public func webbee_ios_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
     if let ptr {
         free(ptr)
     }
+}
+
+@_cdecl("webbee_ios_protect_path")
+public func webbee_ios_protect_path(_ path: UnsafePointer<CChar>?) -> Bool {
+    guard let path else { return false }
+    return WebbeeIOSBridge.shared.protectLocalStoragePath(String(cString: path))
 }

@@ -9,6 +9,7 @@ mod gateway;
 mod http_proxy;
 mod hub_events;
 mod keychain;
+mod local_store;
 mod mobile_bridge;
 mod rooms;
 mod settings_store;
@@ -77,6 +78,8 @@ pub fn run() {
             rooms::chat_get_messages,
             rooms::chat_start_turn_stream,
             rooms::chat_stop_turn_stream,
+            rooms::chat_start_conversation_events,
+            rooms::chat_stop_conversation_events,
             rooms::activate_conversation,
             rooms::rename_conversation,
             rooms::update_conversation,
@@ -112,6 +115,26 @@ pub fn run() {
             rooms::get_orchestra_rooms,
             rooms::get_orchestra_session_rooms,
             rooms::act_orchestra_room,
+            local_store::local_store_snapshot,
+            local_store::local_store_list_conversations,
+            local_store::local_store_upsert_conversations,
+            local_store::local_store_patch_conversation,
+            local_store::local_store_delete_conversation,
+            local_store::local_store_promote_draft,
+            local_store::local_store_mark_read,
+            local_store::local_store_list_messages,
+            local_store::local_store_upsert_messages,
+            local_store::local_store_max_seq,
+            local_store::local_store_enqueue_outbox,
+            local_store::local_store_update_outbox_status,
+            local_store::local_store_remove_outbox,
+            local_store::local_store_list_outbox,
+            local_store::local_store_replace_entity_cache,
+            local_store::local_store_get_entity_cache,
+            local_store::local_store_purge_revoked,
+            local_store::local_store_get_cursor,
+            local_store::local_store_set_cursor,
+            local_store::local_store_wipe,
         ])
         .setup(|app| {
             keychain::set_app_handle(app.handle().clone());
@@ -119,6 +142,7 @@ pub fn run() {
             if let Ok(data_dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&data_dir);
                 keychain::set_app_data_dir(data_dir.clone());
+                local_store::set_app_data_dir(data_dir.clone());
                 settings_store::set_app_data_dir(data_dir);
             }
             if app.get_webview_window("main").is_none() {

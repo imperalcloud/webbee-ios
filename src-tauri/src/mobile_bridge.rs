@@ -55,6 +55,7 @@ mod ios_live_activity_hooks {
     pub type KeychainGetOrCreateSecretFn =
         unsafe extern "C" fn(*const c_char, *const c_char, usize) -> *mut c_char;
     pub type KeychainDeleteSecretFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
+    pub type StorageProtectPathFn = unsafe extern "C" fn(*const c_char) -> bool;
     pub type FreeStringFn = unsafe extern "C" fn(*mut c_char);
 
     #[derive(Copy, Clone)]
@@ -94,6 +95,7 @@ mod ios_live_activity_hooks {
     static VOICE_AUDIO_HOOKS: OnceLock<VoiceAudioHooks> = OnceLock::new();
     static DEVICE_AUTH_HOOKS: OnceLock<DeviceAuthHooks> = OnceLock::new();
     static KEYCHAIN_HOOKS: OnceLock<KeychainHooks> = OnceLock::new();
+    static STORAGE_PROTECT_HOOK: OnceLock<StorageProtectPathFn> = OnceLock::new();
 
     pub fn register(update: UpdateLiveActivityFn, end: EndLiveActivityFn) {
         let _ = HOOKS.set(Hooks { update, end });
@@ -127,6 +129,10 @@ mod ios_live_activity_hooks {
         let _ = KEYCHAIN_HOOKS.set(hooks);
     }
 
+    pub fn register_storage_protect(protect_fn: StorageProtectPathFn) {
+        let _ = STORAGE_PROTECT_HOOK.set(protect_fn);
+    }
+
     pub fn get() -> Option<Hooks> {
         HOOKS.get().copied()
     }
@@ -157,6 +163,10 @@ mod ios_live_activity_hooks {
 
     pub fn get_keychain() -> Option<KeychainHooks> {
         KEYCHAIN_HOOKS.get().copied()
+    }
+
+    pub fn get_storage_protect() -> Option<StorageProtectPathFn> {
+        STORAGE_PROTECT_HOOK.get().copied()
     }
 }
 
@@ -279,6 +289,34 @@ pub fn ios_keychain_delete_secret(service: &str, account: &str) -> bool {
         return false;
     };
     unsafe { (hooks.delete_secret)(c_service.as_ptr(), c_account.as_ptr()) }
+}
+
+/// Called from `main.mm` on iOS to register the Swift `webbee_ios_protect_path` FFI hook
+/// (`NSFileProtectionCompleteUntilFirstUserAuthentication` + `isExcludedFromBackup = true`).
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_register_ios_storage_protect_hook(
+    protect_fn: ios_live_activity_hooks::StorageProtectPathFn,
+) {
+    ios_live_activity_hooks::register_storage_protect(protect_fn);
+}
+
+/// Applies native iOS Data Protection and excludes the path from iCloud backups.
+#[cfg(target_os = "ios")]
+pub fn ios_protect_local_path(path: &str) -> bool {
+    use std::ffi::CString;
+    let Some(protect_fn) = ios_live_activity_hooks::get_storage_protect() else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(path.replace('\0', "")) else {
+        return false;
+    };
+    unsafe { protect_fn(c_path.as_ptr()) }
+}
+
+#[cfg(not(target_os = "ios"))]
+pub fn ios_protect_local_path(_path: &str) -> bool {
+    true
 }
 
 /// Called from Swift `WebbeeIOSBridge` when a paired Apple Watch initiates RFC 8628

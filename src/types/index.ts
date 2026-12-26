@@ -246,6 +246,7 @@ export interface ConversationInfo {
   room_id: string;
   room_name: string;
   surface: string;
+  kind?: string | null;
   updated_at: string;
   message_count: number;
   last_message_preview?: string | null;
@@ -263,6 +264,12 @@ export interface ConversationInfo {
   shared?: boolean;
   member_count?: number;
   access?: ResourceAccess | null;
+  /** Realtime Chat Sync v1 / Local-First SQLite metadata */
+  last_seq?: number;
+  local_read_seq?: number;
+  unread_count?: number;
+  title_generated?: boolean;
+  is_draft?: boolean;
 }
 
 export interface ChatProject {
@@ -405,16 +412,31 @@ export interface ConversationMessage {
   suggestions?: Array<string | ConversationNextStep> | null;
   attachments?: ChatAttachmentRef[] | null;
   metadata?: Record<string, unknown> | null;
+  /** Realtime Chat Sync v1 / Local-First SQLite fields */
+  seq?: number | null;
+  client_msg_id?: string | null;
+  status?: string | null;
+  type?: string | null;
+  actor_id?: string | null;
+  sender_id?: string | null;
+  optimistic_state?: 'pending' | 'sent' | 'failed';
 }
 
 export interface ChatSendResponse {
   ok: boolean;
   status?: number;
   message_id?: string | null;
+  user_message_id?: string | null;
   assistant_message_id?: string | null;
+  conversation_id?: string | null;
+  client_msg_id?: string | null;
+  user_seq?: number | null;
+  assistant_seq?: number | null;
   workflow_id?: string | null;
   surface?: string | null;
   ts?: unknown;
+  owner_id?: string | null;
+  acting_as?: string | null;
   error?: string | null;
 }
 

@@ -13,6 +13,7 @@ import { isRealLiveAgent } from './features/verification/verificationApi';
 import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
 import { ByollmTab } from './features/byollm/ByollmTab';
 import { api } from './lib/api';
+import { localStore } from './lib/localStore';
 import { rememberLastAccount } from './lib/lastAccount';
 import type { NotificationClickTarget } from './lib/notifications';
 import {
@@ -236,6 +237,8 @@ export function App() {
     let disposed = false;
     void listenEvent<{ reason?: string }>(AUTH_TERMINAL_EVENT, () => {
       if (disposed) return;
+      void localStore.stopConversationEventsStream();
+      void localStore.wipe();
       api.setToken(null);
       setActiveSessionId(null);
       setActiveExtAppId(null);
@@ -268,17 +271,23 @@ export function App() {
     };
   }, [user, isPreviewAuthenticated, settings.gateway_url]);
 
-  // Instant foreground resume bridge: Rust hub_events_foreground + visibilitychange -> webbee-foreground-resume
+  // Instant foreground resume & SSE reconnect catch-up bridge:
+  // Rust hub_events_foreground + hub_events_reconnect + visibilitychange -> webbee-foreground-resume
   useEffect(() => {
     if (!user || isPreviewAuthenticated) return;
     let disposed = false;
     let unlistenFg: (() => void) | null = null;
-    const triggerForegroundResume = (callRustWake: boolean) => {
+    let unlistenReconnect: (() => void) | null = null;
+    const triggerForegroundResume = (
+      callRustWake: boolean,
+      source: 'foreground' | 'reconnect' | 'visibility' = 'foreground'
+    ) => {
       const now = Date.now();
-      if (now - lastForegroundWakeAtRef.current < 1500) return;
+      const throttleMs = source === 'reconnect' ? 600 : 1500;
+      if (now - lastForegroundWakeAtRef.current < throttleMs) return;
       lastForegroundWakeAtRef.current = now;
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('webbee-foreground-resume'));
+        window.dispatchEvent(new CustomEvent('webbee-foreground-resume', { detail: { source } }));
       }
       if (callRustWake && isTauriEnvironment()) {
         void invokeCommand('hub_events_wake').catch(() => {});
@@ -286,21 +295,28 @@ export function App() {
     };
     if (isTauriEnvironment()) {
       void listenEvent<unknown>('hub_events_foreground', () => {
-        if (!disposed) triggerForegroundResume(false);
+        if (!disposed) triggerForegroundResume(false, 'foreground');
       }).then((off) => {
         if (disposed) off();
         else unlistenFg = off;
       });
+      void listenEvent<unknown>('hub_events_reconnect', () => {
+        if (!disposed) triggerForegroundResume(false, 'reconnect');
+      }).then((off) => {
+        if (disposed) off();
+        else unlistenReconnect = off;
+      });
     }
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        triggerForegroundResume(true);
+        triggerForegroundResume(true, 'visibility');
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       disposed = true;
       unlistenFg?.();
+      unlistenReconnect?.();
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [user, isPreviewAuthenticated]);
@@ -414,22 +430,40 @@ export function App() {
     }
   }, [user, isPreviewAuthenticated, mobileVoiceOpen, vc.agents, vc.pendingConfirmations, resolvedLocale]);
 
-  // Load cloud BYOLLM & Marketplace apps once authenticated
+  // Load cloud BYOLLM & Marketplace apps once authenticated (0 ms SQLite hydration + write-through)
   useEffect(() => {
     if (!user || isPreviewAuthenticated) return;
+    let cancelled = false;
+
+    void localStore
+      .getEntityCache<ExtensionApp>('apps', { kind: 'marketplace' })
+      .then((cached) => {
+        if (!cancelled && cached.length > 0) {
+          setApps((prev) => (prev.length > 0 ? prev : cached));
+        }
+      })
+      .catch(() => {});
+
     api
       .getMyLlmConfig()
       .then((cfg) => {
-        if (cfg) setCloudByollm(normalizeCloudByollmConfig(cfg));
+        if (!cancelled && cfg) setCloudByollm(normalizeCloudByollmConfig(cfg));
       })
       .catch(() => {});
 
     api
       .getMarketplaceApps()
       .then((list) => {
-        if (Array.isArray(list)) setApps(list);
+        if (!cancelled && Array.isArray(list)) {
+          setApps(list);
+          void localStore.replaceEntityCache('apps', list, { kind: 'marketplace' });
+        }
       })
       .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, [user, isPreviewAuthenticated]);
 
   const handleSaveSettings = useCallback(async (next: DesktopSettings) => {
@@ -462,6 +496,8 @@ export function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
+    await localStore.stopConversationEventsStream();
+    await localStore.wipe();
     await api.logout();
     setActiveSessionId(null);
     setActiveExtAppId(null);

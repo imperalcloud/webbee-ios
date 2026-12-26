@@ -500,6 +500,14 @@ pub fn save_stored_credentials_sync(creds: &StoredCredentials) -> Result<(), Str
     let key = load_or_create_seal_key()?;
     let _lock = FileLock::acquire_in(&dir, true);
     write_sealed_locked(&dir, creds, &key)?;
+    if let Some(uid) = creds
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = crate::local_store::enforce_single_active_user_store(uid);
+    }
     let hint = creds
         .email
         .as_deref()
@@ -511,6 +519,7 @@ pub fn save_stored_credentials_sync(creds: &StoredCredentials) -> Result<(), Str
 
 /// Internal-only: deletes `session.sealed` (and any leftover legacy `credentials.json`).
 pub fn clear_stored_credentials_sync() -> Result<(), String> {
+    let _ = crate::local_store::wipe_all_local_stores();
     let Some(dir) = get_storage_dir() else {
         crate::settings_store::sync_last_account_sync(None);
         return Ok(());
