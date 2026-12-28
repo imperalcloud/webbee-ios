@@ -29,6 +29,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Select Xcode 26 (iOS 26 & watchOS 26 SDKs for App Store Connect)
+        run: |
+          set -euo pipefail
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "${XCODE_APP}" ] || [ ! -d "${XCODE_APP}" ]; then
+            echo "::error::No Xcode 26.x installation found under /Applications (required for iOS/watchOS 26 SDK & App Store Connect)."
+            ls -la /Applications
+            exit 1
+          fi
+          echo "Selecting ${XCODE_APP}"
+          sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          xcodebuild -version
+          xcodebuild -showsdks
+
       - name: Verify no diagnostic screenshots or keys are tracked
         run: |
           if [ -d screenshots ] && [ -n "$(git ls-files screenshots)" ]; then
