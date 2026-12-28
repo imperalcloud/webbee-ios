@@ -893,6 +893,9 @@ class ApiClient {
     if (typeof payload.turn_id === 'string' && payload.turn_id.trim()) {
       body.turn_id = payload.turn_id.trim();
     }
+    if (typeof payload.client_msg_id === 'string' && payload.client_msg_id.trim()) {
+      body.client_msg_id = payload.client_msg_id.trim();
+    }
     const oid = typeof payload.owner_id === 'string' ? payload.owner_id.trim() : '';
     let qs = '';
     if (oid && /^[A-Za-z0-9_-]{1,128}$/.test(oid)) {
@@ -939,7 +942,13 @@ class ApiClient {
     if (!cid || !cleanText) {
       return { ok: false, status: 422, error: 'Missing conversation_id or text' };
     }
-    const body: Record<string, unknown> = { text: cleanText };
+    const body: Record<string, unknown> = {
+      text: cleanText,
+      surface: payload.surface?.trim() || getClientSurface(),
+    };
+    if (typeof payload.client_msg_id === 'string' && payload.client_msg_id.trim()) {
+      body.client_msg_id = payload.client_msg_id.trim();
+    }
     const oid = typeof payload.owner_id === 'string' ? payload.owner_id.trim() : '';
     let qs = '';
     if (oid && /^[A-Za-z0-9_-]{1,128}$/.test(oid)) {

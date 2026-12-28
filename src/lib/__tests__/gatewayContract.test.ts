@@ -694,7 +694,7 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
     );
 
     await client.listActiveConfirmations();
-    await client.decideConfirmation('conf_1', 'confirm');
+    await client.decideConfirmation('conf_1', 'confirm', { ownerId: 'imp_u_owner' });
     await client.decideConfirmation('conf_2', 'answer', { answer: 'Proceed with deploy' });
     await client.approveDeviceCode('ABCD-1234');
     await client.denyDeviceCode('ABCD-1234');
@@ -712,8 +712,12 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
     await client.pokeAgentSession('sess_fallback', 'fallback prompt');
 
     const paths = vCalls.map((c) => `${c.method} ${new URL(c.url).pathname}${new URL(c.url).search}`);
-    expect(paths).toContain('GET /v1/confirmations/active');
+    expect(paths).toContain('GET /v1/confirmations/active?include_shared=true');
     expect(paths).toContain('POST /v1/confirmations/conf_1/decide');
+    expect(vCalls.find((c) => c.url.includes('/v1/confirmations/conf_1/decide'))?.body).toEqual({
+      decision: 'approve',
+      owner_id: 'imp_u_owner',
+    });
     expect(paths).toContain('POST /v1/auth/cli/device/approve');
     expect(paths).toContain('POST /v1/auth/cli/device/deny');
     expect(paths).toContain('GET /v1/auth/sessions/device-key/pending/pend_1234567890123456');

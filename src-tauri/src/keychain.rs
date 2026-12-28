@@ -120,7 +120,13 @@ impl From<&StoredCredentials> for PublicSessionInfo {
             signed_in: has_at || has_rt,
             has_refresh_token: has_rt,
             email: c.email.clone(),
-            user_id: c.user_id.clone(),
+            user_id: c
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| jwt_user_id(&c.access_token)),
             nickname: c.nickname.clone(),
             plan: c.plan.clone(),
             plan_status: c.plan_status.clone(),
@@ -569,6 +575,25 @@ fn decode_base64url_no_pad(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Extracts a string claim (e.g. `sub`, `user_id`, `imperal_id`) from a JWT payload without verifying signature.
+pub fn jwt_claim_string(jwt: &str, claim: &str) -> Option<String> {
+    let payload_b64 = jwt.trim().split('.').nth(1)?;
+    let decoded = decode_base64url_no_pad(payload_b64)?;
+    let val: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    val.get(claim)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Resolves the canonical `imperal_id` (`user_id`) from a JWT access token (`imperal_id` -> `user_id` -> `sub`).
+pub fn jwt_user_id(jwt: &str) -> Option<String> {
+    jwt_claim_string(jwt, "imperal_id")
+        .or_else(|| jwt_claim_string(jwt, "user_id"))
+        .or_else(|| jwt_claim_string(jwt, "sub"))
 }
 
 fn jwt_claim_f64(token: &str, claim: &str) -> Option<f64> {

@@ -123,15 +123,37 @@ pub(crate) fn notifications_of(frame: &Value) -> Option<(&str, &Value)> {
     Some((action, frame.get("data").unwrap_or(&Value::Null)))
 }
 
-/// Live-agents poke/wake SSE event (`agents.poke`, `agent_poke`, or scope `agents` with action `poke` / `wake` / `updated` / `status`).
+/// Live-agents SSE event (`agents.*`, `agent_*`, or scope `agents` with any state/poke/wake/update action).
 pub(crate) fn agents_poke_of(frame: &Value) -> Option<(&str, &Value)> {
     let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
     let action = frame.get("action").and_then(Value::as_str)?;
     if action == "agents.poke"
         || action == "agent_poke"
-        || (scope == "agents" && matches!(action, "poke" | "wake" | "updated" | "status" | "agent_poke"))
+        || action.starts_with("agents.")
+        || action.starts_with("agent_")
+        || (scope == "agents" && !action.trim().is_empty())
     {
         return Some((action, frame.get("data").unwrap_or(&Value::Null)));
+    }
+    None
+}
+
+/// Real-time 2-step confirmation status event (`scope == "hub"` with `action == "confirmation.confirmed"` /
+/// `"confirmation.cancelled"` / `"confirmation.*"` or `scope == "confirmations"`).
+pub(crate) fn confirmation_event_of(frame: &Value) -> Option<(&str, &Value)> {
+    let scope = frame.get("scope").and_then(Value::as_str).unwrap_or("");
+    let action = frame.get("action").and_then(Value::as_str)?;
+    let data = frame.get("data").unwrap_or(&Value::Null);
+    if scope == "hub" && action.starts_with("confirmation.") {
+        return Some((action, data));
+    }
+    if scope == "confirmations"
+        && matches!(
+            action,
+            "confirmed" | "cancelled" | "created" | "updated" | "expired"
+        )
+    {
+        return Some((action, data));
     }
     None
 }
@@ -223,7 +245,14 @@ pub(crate) fn apply_conversation_event_to_local_store(action: &str, data: &Value
     }
     let oid = data
         .get("owner_id")
+        .or_else(|| data.get("access").and_then(|a| a.get("owner_id")))
+        .or_else(|| data.get("patch").and_then(|p| p.get("access")).and_then(|a| a.get("owner_id")))
         .or_else(|| data.get("conversation").and_then(|c| c.get("owner_id")))
+        .or_else(|| {
+            data.get("conversation")
+                .and_then(|c| c.get("access"))
+                .and_then(|a| a.get("owner_id"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
@@ -294,19 +323,30 @@ pub(crate) fn apply_conversation_event_to_local_store(action: &str, data: &Value
                     .unwrap_or(updated_at)
                     .to_string(),
                 is_draft: false,
-                access: src.get("access").cloned(),
+                access: src.get("access").or_else(|| data.get("access")).cloned(),
                 raw: Some(src.clone()),
             };
             let _ = crate::local_store::upsert_conversations_in(conn, &[row])?;
             Ok(())
         }
         "updated" => {
-            let patch = data.get("patch").unwrap_or(data);
+            let mut merged_patch = data.get("patch").unwrap_or(data).clone();
+            if let Some(patch_obj) = merged_patch.as_object_mut() {
+                if !patch_obj.contains_key("access") {
+                    if let Some(acc) = data
+                        .get("access")
+                        .or_else(|| data.get("conversation").and_then(|c| c.get("access")))
+                        .filter(|v| v.is_object())
+                    {
+                        patch_obj.insert("access".to_string(), acc.clone());
+                    }
+                }
+            }
             let patched = crate::local_store::patch_conversation_in(
                 conn,
                 cid,
                 oid,
-                patch,
+                &merged_patch,
                 if updated_at.is_empty() {
                     None
                 } else {
@@ -372,7 +412,7 @@ pub(crate) fn apply_conversation_event_to_local_store(action: &str, data: &Value
                             .unwrap_or(updated_at)
                             .to_string(),
                         is_draft: false,
-                        access: conv_obj.get("access").cloned(),
+                        access: conv_obj.get("access").or_else(|| data.get("access")).cloned(),
                         raw: Some(conv_obj.clone()),
                     };
                     let _ = crate::local_store::upsert_conversations_in(conn, &[row])?;
@@ -749,8 +789,8 @@ pub async fn sync_background_alerts_once() -> bool {
         }
     }
 
-    // 2. Pending 2-step confirmations
-    let conf_url = format!("{}/v1/confirmations/active", gw);
+    // 2. Pending 2-step confirmations (including shared confirmations with approve right)
+    let conf_url = format!("{}/v1/confirmations/active?include_shared=true", gw);
     if validate_gateway_url(&conf_url).is_ok() {
         if let Ok(resp) = send_authed_raw(&gw, || {
             Ok(client.get(&conf_url).header("Accept", "application/json"))
@@ -821,7 +861,35 @@ pub async fn sync_background_alerts_once() -> bool {
     any_ok
 }
 
-async fn read_once(app: &AppHandle) -> Result<(), String> {
+/// True for terminal Zero-Trust stream revocation events (`access_revoked`, `session_revoked`, `stream_revoked`).
+pub(crate) fn stream_revoked_reason(
+    sse_event: Option<&str>,
+    frame: Option<&Value>,
+) -> Option<String> {
+    if let Some(ev) = sse_event.map(str::trim) {
+        if matches!(ev, "access_revoked" | "session_revoked" | "stream_revoked") {
+            return Some(ev.to_string());
+        }
+    }
+    if let Some(f) = frame {
+        for key in ["event", "action", "type"] {
+            if let Some(v) = f.get(key).and_then(Value::as_str).map(str::trim) {
+                if matches!(v, "access_revoked" | "session_revoked" | "stream_revoked") {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StreamOutcome {
+    Closed,
+    Revoked(String),
+}
+
+async fn read_once(app: &AppHandle, ever_connected: &mut bool) -> Result<StreamOutcome, String> {
     let client = build_sse_http_client()?;
     let saved_last_event_id: Option<String> = crate::local_store::with_active_user_db(|conn| {
         Ok(crate::local_store::get_sync_cursor_in(conn, "hub_events")?
@@ -833,7 +901,9 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
     let mut resp = send_authed(|gw| {
         let mut req = client
             .get(format!("{}/v1/events/stream", gw))
-            .header("Accept", "text/event-stream");
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity")
+            .header("Cache-Control", "no-cache");
         if let Some(ref eid) = saved_last_event_id {
             if !eid.trim().is_empty() {
                 req = req.header("Last-Event-ID", eid.trim());
@@ -847,10 +917,14 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
         return Err(format!("events stream HTTP {}", resp.status().as_u16()));
     }
     let _ = app.emit("hub_events_status", serde_json::json!({ "connected": true }));
-    let _ = app.emit("hub_events_reconnect", ());
+    if *ever_connected {
+        let _ = app.emit("hub_events_reconnect", ());
+    }
+    *ever_connected = true;
     let mut buffer = String::new();
     let mut data_lines: Vec<String> = Vec::new();
     let mut cur_event_id: Option<String> = None;
+    let mut cur_event_name: Option<String> = None;
     while let Some(chunk) = resp.chunk().await.map_err(|e| {
         let _ = app.emit("hub_events_status", serde_json::json!({ "connected": false }));
         e.to_string()
@@ -867,62 +941,93 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
                         });
                     }
                 }
-                if !data_lines.is_empty() {
+                let ev_name = cur_event_name.take();
+                let frame_opt = if !data_lines.is_empty() {
                     let raw = data_lines.join("\n");
                     data_lines.clear();
-                    if let Ok(frame) = serde_json::from_str::<Value>(&raw) {
-                        if let Some((action, data)) = conversation_event_of(&frame) {
-                            apply_conversation_event_to_local_store(action, data);
-                            let _ = app.emit(
-                                "hub_conversation_event",
-                                serde_json::json!({
-                                    "action": action,
-                                    "id": frame.get("id").and_then(Value::as_str),
-                                    "data": data,
-                                }),
-                            );
-                        } else if let Some(data) = usage_charged_of(&frame) {
-                            let _ = app.emit("hub_usage_charged", data.clone());
-                        } else if let Some((action, data)) = sign_in_request_of(&frame) {
-                            if let Some(rid) = data.get("request_id").and_then(Value::as_str) {
-                                mark_alert_seen(&format!("signin:{rid}"));
-                            }
-                            let _ = app.emit(
-                                "hub_sign_in_request",
-                                serde_json::json!({ "action": action, "data": data }),
-                            );
-                        } else if let Some((action, data)) = device_key_pending_of(&frame) {
-                            let _ = app.emit(
-                                "hub_device_key",
-                                serde_json::json!({ "action": action, "data": data }),
-                            );
-                        } else if let Some((action, data)) = notifications_of(&frame) {
-                            let _ = app.emit(
-                                "hub_notifications",
-                                serde_json::json!({ "action": action, "data": data }),
-                            );
-                        } else if let Some((action, data)) = agents_poke_of(&frame) {
-                            let _ = app.emit(
-                                "hub_agents_poke",
-                                serde_json::json!({ "action": action, "data": data }),
-                            );
-                        } else if let Some((action, data)) = collab_share_of(&frame) {
-                            apply_collab_revocation_to_local_store(action, data);
-                            let _ = app.emit(
-                                "hub_collab_share",
-                                serde_json::json!({ "action": action, "data": data }),
-                            );
-                        } else if let Some((action, data)) = presence_updated_of(&frame) {
-                            let _ = app.emit(
-                                "hub_presence_updated",
-                                serde_json::json!({ "action": action, "data": data }),
-                            );
-                        } else if let Some((session_id, data)) = coding_remote_mirror_of(&frame) {
-                            let _ = app.emit(
-                                "hub_coding_remote_mirror",
-                                serde_json::json!({ "session_id": session_id, "data": data }),
-                            );
+                    serde_json::from_str::<Value>(&raw).ok()
+                } else {
+                    None
+                };
+                if let Some(reason) = stream_revoked_reason(ev_name.as_deref(), frame_opt.as_ref()) {
+                    let _ = app.emit(
+                        "hub_stream_revoked",
+                        serde_json::json!({
+                            "reason": reason,
+                            "data": frame_opt.unwrap_or(Value::Null),
+                        }),
+                    );
+                    let _ = app.emit(
+                        "hub_events_status",
+                        serde_json::json!({
+                            "connected": false,
+                            "revoked": true,
+                            "reason": reason,
+                        }),
+                    );
+                    return Ok(StreamOutcome::Revoked(reason));
+                }
+                if let Some(frame) = frame_opt {
+                    if let Some((action, data)) = conversation_event_of(&frame) {
+                        apply_conversation_event_to_local_store(action, data);
+                        let _ = app.emit(
+                            "hub_conversation_event",
+                            serde_json::json!({
+                                "action": action,
+                                "id": frame.get("id").and_then(Value::as_str),
+                                "data": data,
+                            }),
+                        );
+                    } else if let Some(data) = usage_charged_of(&frame) {
+                        let _ = app.emit("hub_usage_charged", data.clone());
+                    } else if let Some((action, data)) = sign_in_request_of(&frame) {
+                        if let Some(rid) = data.get("request_id").and_then(Value::as_str) {
+                            mark_alert_seen(&format!("signin:{rid}"));
                         }
+                        let _ = app.emit(
+                            "hub_sign_in_request",
+                            serde_json::json!({ "action": action, "data": data }),
+                        );
+                    } else if let Some((action, data)) = device_key_pending_of(&frame) {
+                        let _ = app.emit(
+                            "hub_device_key",
+                            serde_json::json!({ "action": action, "data": data }),
+                        );
+                    } else if let Some((action, data)) = confirmation_event_of(&frame) {
+                        let _ = app.emit(
+                            "hub_confirmation_event",
+                            serde_json::json!({
+                                "action": action,
+                                "id": frame.get("id").and_then(Value::as_str),
+                                "data": data,
+                            }),
+                        );
+                    } else if let Some((action, data)) = notifications_of(&frame) {
+                        let _ = app.emit(
+                            "hub_notifications",
+                            serde_json::json!({ "action": action, "data": data }),
+                        );
+                    } else if let Some((action, data)) = agents_poke_of(&frame) {
+                        let _ = app.emit(
+                            "hub_agents_poke",
+                            serde_json::json!({ "action": action, "data": data }),
+                        );
+                    } else if let Some((action, data)) = collab_share_of(&frame) {
+                        apply_collab_revocation_to_local_store(action, data);
+                        let _ = app.emit(
+                            "hub_collab_share",
+                            serde_json::json!({ "action": action, "data": data }),
+                        );
+                    } else if let Some((action, data)) = presence_updated_of(&frame) {
+                        let _ = app.emit(
+                            "hub_presence_updated",
+                            serde_json::json!({ "action": action, "data": data }),
+                        );
+                    } else if let Some((session_id, data)) = coding_remote_mirror_of(&frame) {
+                        let _ = app.emit(
+                            "hub_coding_remote_mirror",
+                            serde_json::json!({ "session_id": session_id, "data": data }),
+                        );
                     }
                 }
                 continue;
@@ -932,13 +1037,18 @@ async fn read_once(app: &AppHandle) -> Result<(), String> {
                 if !clean.is_empty() {
                     cur_event_id = Some(clean.to_string());
                 }
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                let clean = rest.trim();
+                if !clean.is_empty() {
+                    cur_event_name = Some(clean.to_string());
+                }
             } else if let Some(rest) = line.strip_prefix("data:") {
                 data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
             }
         }
     }
     let _ = app.emit("hub_events_status", serde_json::json!({ "connected": false }));
-    Ok(())
+    Ok(StreamOutcome::Closed)
 }
 
 /// Start (or restart) reading the account's live event stream. Idempotent: replaces any active reader.
@@ -954,10 +1064,15 @@ pub async fn hub_events_start(
     });
     let handle = tokio::spawn(async move {
         let mut backoff = 2u64;
+        let mut ever_connected = false;
         loop {
-            let res = read_once(&app).await;
+            let res = read_once(&app, &mut ever_connected).await;
             match res {
-                Ok(()) => backoff = 2,
+                Ok(StreamOutcome::Revoked(_)) => {
+                    // Zero-Trust Stream Security: terminal revocation closes stream immediately with no reconnect loop
+                    break;
+                }
+                Ok(StreamOutcome::Closed) => backoff = 2,
                 Err(_) => backoff = (backoff * 2).min(30),
             }
             tokio::select! {
@@ -1097,8 +1212,9 @@ pub extern "C" fn webbee_rust_register_apns_token(
 mod tests {
     use super::{
         agents_poke_of, build_push_delete_url, build_push_register_body, coding_remote_mirror_of,
-        collab_share_of, conversation_event_of, device_key_pending_of, notifications_of,
-        presence_updated_of, sign_in_request_of, usage_charged_of, PushDeviceRegistration,
+        collab_share_of, confirmation_event_of, conversation_event_of, device_key_pending_of,
+        notifications_of, presence_updated_of, sign_in_request_of, stream_revoked_reason,
+        usage_charged_of, PushDeviceRegistration,
     };
     use serde_json::json;
 
@@ -1149,9 +1265,37 @@ mod tests {
         assert_eq!(agents_poke_of(&direct).map(|(a, _)| a), Some("agents.poke"));
         let agent_poke = json!({"action": "agent_poke", "data": {"session_id": "s3"}});
         assert_eq!(agents_poke_of(&agent_poke).map(|(a, _)| a), Some("agent_poke"));
-        let scoped = json!({"scope": "agents", "action": "poke", "data": {"session_id": "s2"}});
-        assert_eq!(agents_poke_of(&scoped).map(|(a, _)| a), Some("poke"));
+        for act in [
+            "poke",
+            "label_updated",
+            "state_changed",
+            "live_activity",
+            "tool_activity",
+            "turn_started",
+            "turn_completed",
+        ] {
+            let scoped = json!({
+                "scope": "agents",
+                "action": act,
+                "data": { "session_id": "s2", "owner_id": "imp_u_owner", "acting_as": "member" }
+            });
+            assert_eq!(agents_poke_of(&scoped).map(|(a, _)| a), Some(act));
+        }
         assert!(agents_poke_of(&json!({"scope": "hub", "action": "poke"})).is_none());
+    }
+
+    #[test]
+    fn passes_variant_b_hub_confirmation_events() {
+        for act in ["confirmation.confirmed", "confirmation.cancelled"] {
+            let frame = json!({
+                "scope": "hub",
+                "action": act,
+                "id": "cnf_1",
+                "data": { "confirmation_id": "cnf_1", "owner_id": "imp_u_owner", "decided_by": "imp_u_member" }
+            });
+            assert_eq!(confirmation_event_of(&frame).map(|(a, _)| a), Some(act));
+        }
+        assert!(confirmation_event_of(&json!({"scope": "hub", "action": "bell", "data": {}})).is_none());
     }
 
     #[test]
@@ -1274,5 +1418,29 @@ mod tests {
             del,
             "https://auth.imperal.io/v1/me/notifications/push/devices/dev%2F123"
         );
+    }
+
+    #[test]
+    fn detects_terminal_zero_trust_stream_revocation_events() {
+        for ev in ["access_revoked", "session_revoked", "stream_revoked"] {
+            assert_eq!(stream_revoked_reason(Some(ev), None).as_deref(), Some(ev));
+            let by_event = json!({ "event": ev });
+            assert_eq!(
+                stream_revoked_reason(None, Some(&by_event)).as_deref(),
+                Some(ev)
+            );
+            let by_action = json!({ "scope": "auth", "action": ev });
+            assert_eq!(
+                stream_revoked_reason(None, Some(&by_action)).as_deref(),
+                Some(ev)
+            );
+            let by_type = json!({ "type": ev });
+            assert_eq!(
+                stream_revoked_reason(None, Some(&by_type)).as_deref(),
+                Some(ev)
+            );
+        }
+        assert!(stream_revoked_reason(Some("message"), Some(&json!({ "action": "updated" }))).is_none());
+        assert!(stream_revoked_reason(None, None).is_none());
     }
 }

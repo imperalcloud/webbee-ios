@@ -12,6 +12,7 @@
  */
 
 import { invokeCommand, isTauriEnvironment } from './bridge';
+import { normalizeResourceAccess } from './access';
 import type {
   ChatAttachmentRef,
   ConversationMessage,
@@ -155,9 +156,49 @@ export function sortConversationsCanonical(list: ConversationSummary[]): Convers
   });
 }
 
-export function conversationRowToSummary(row: LocalConversationRow): ConversationSummary {
+export function conversationRowToSummary(
+  row: LocalConversationRow,
+  currentUserId?: string | null
+): ConversationSummary {
   const raw = row.raw && typeof row.raw === 'object' ? row.raw : {};
-  const access = (row.access ?? raw.access ?? null) as ResourceAccess | null;
+  const rawAccess = row.access ?? raw.access ?? null;
+  const ownerId = row.owner_id || (typeof raw.owner_id === 'string' ? raw.owner_id : null);
+  const normalizedCurrentUid = typeof currentUserId === 'string' ? currentUserId.trim() : '';
+  const isForeignOwner = Boolean(
+    ownerId && normalizedCurrentUid && ownerId.trim() !== normalizedCurrentUid
+  );
+  const accessFallback = {
+    owner_id: ownerId,
+    owner_label: typeof raw.owner_label === 'string' ? raw.owner_label : null,
+    my_role: typeof raw.my_role === 'string' ? raw.my_role : null,
+    my_right: typeof raw.my_right === 'string' ? raw.my_right : null,
+    direction:
+      typeof raw.direction === 'string'
+        ? raw.direction
+        : isForeignOwner
+          ? 'incoming'
+          : null,
+    via: typeof raw.via === 'string' ? raw.via : isForeignOwner ? 'account' : null,
+    share_id: typeof raw.share_id === 'string' ? raw.share_id : null,
+    shared: typeof raw.shared === 'boolean' ? raw.shared || isForeignOwner : isForeignOwner,
+  };
+  const access: ResourceAccess | null = rawAccess
+    ? normalizeResourceAccess(
+        isForeignOwner &&
+          typeof rawAccess === 'object' &&
+          !Array.isArray(rawAccess) &&
+          String((rawAccess as Record<string, unknown>).kind ?? '').trim().toLowerCase() === 'own'
+          ? { ...(rawAccess as Record<string, unknown>), kind: 'shared_in' }
+          : rawAccess,
+        accessFallback
+      )
+    : isForeignOwner
+      ? normalizeResourceAccess({ kind: 'shared_in', owner_id: ownerId ?? '' }, accessFallback)
+      : null;
+  const isShared =
+    typeof raw.shared === 'boolean'
+      ? raw.shared || isForeignOwner
+      : Boolean(access && access.kind && access.kind !== 'own') || isForeignOwner;
   return {
     id: row.id,
     title: row.title || (typeof raw.title === 'string' ? raw.title : 'New chat'),
@@ -171,14 +212,19 @@ export function conversationRowToSummary(row: LocalConversationRow): Conversatio
     pinned: Boolean(row.pinned),
     archived: Boolean(row.archived),
     project_id: row.project_id ?? (typeof raw.project_id === 'string' ? raw.project_id : null),
-    owner_id: row.owner_id || (typeof raw.owner_id === 'string' ? raw.owner_id : null),
+    owner_id: ownerId,
     owner_label: typeof raw.owner_label === 'string' ? raw.owner_label : null,
     my_role: typeof raw.my_role === 'string' ? raw.my_role : null,
     my_right: typeof raw.my_right === 'string' ? raw.my_right : null,
-    direction: typeof raw.direction === 'string' ? raw.direction : null,
+    direction:
+      typeof raw.direction === 'string'
+        ? raw.direction
+        : isForeignOwner
+          ? 'incoming'
+          : null,
     via: typeof raw.via === 'string' ? raw.via : null,
     share_id: typeof raw.share_id === 'string' ? raw.share_id : null,
-    shared: typeof raw.shared === 'boolean' ? raw.shared : Boolean(access && access.kind && access.kind !== 'own'),
+    shared: isShared,
     access,
     last_seq: row.last_seq ?? 0,
     local_read_seq: row.local_read_seq ?? 0,
@@ -285,7 +331,8 @@ export function applyChannelAConversationDelta(
   prev: ConversationSummary[],
   action: string,
   data: Record<string, unknown>,
-  activeConversationId?: string | null
+  activeConversationId?: string | null,
+  currentUserId?: string | null
 ): {
   next: ConversationSummary[];
   deletedId?: string | null;
@@ -298,12 +345,66 @@ export function applyChannelAConversationDelta(
   const cid = String(data.conversation_id ?? data.id ?? convObj?.id ?? '').trim();
   if (!cid) return { next: prev };
 
+  const patchObj =
+    data.patch && typeof data.patch === 'object' && !Array.isArray(data.patch)
+      ? (data.patch as Record<string, unknown>)
+      : null;
+  const incomingAccessRaw =
+    (patchObj?.access && typeof patchObj.access === 'object' && !Array.isArray(patchObj.access)
+      ? (patchObj.access as Record<string, unknown>)
+      : null) ??
+    (data.access && typeof data.access === 'object' && !Array.isArray(data.access)
+      ? (data.access as Record<string, unknown>)
+      : null) ??
+    (convObj?.access && typeof convObj.access === 'object' && !Array.isArray(convObj.access)
+      ? (convObj.access as Record<string, unknown>)
+      : null);
+  const incomingAccess = incomingAccessRaw as ResourceAccess | null;
   const ownerId =
     typeof data.owner_id === 'string' && data.owner_id.trim()
       ? data.owner_id.trim()
       : typeof convObj?.owner_id === 'string' && convObj.owner_id.trim()
         ? convObj.owner_id.trim()
-        : null;
+        : typeof incomingAccessRaw?.owner_id === 'string' && incomingAccessRaw.owner_id.trim()
+          ? incomingAccessRaw.owner_id.trim()
+          : null;
+  const normalizedCurrentUid = typeof currentUserId === 'string' ? currentUserId.trim() : '';
+  const actingAs =
+    typeof data.acting_as === 'string'
+      ? data.acting_as.trim().toLowerCase()
+      : typeof convObj?.acting_as === 'string'
+        ? convObj.acting_as.trim().toLowerCase()
+        : '';
+  const isSharedByContract =
+    actingAs === 'member' ||
+    Boolean(ownerId && normalizedCurrentUid && ownerId !== normalizedCurrentUid) ||
+    incomingAccess?.kind === 'shared_in';
+  const normalizedIncomingAccess = incomingAccessRaw
+    ? normalizeResourceAccess(
+        isSharedByContract &&
+          String(incomingAccessRaw.kind ?? '').trim().toLowerCase() === 'own'
+          ? { ...incomingAccessRaw, kind: 'shared_in' }
+          : incomingAccessRaw,
+        {
+          owner_id: ownerId,
+          shared: isSharedByContract,
+          direction: isSharedByContract ? 'incoming' : null,
+        }
+      )
+    : null;
+  const effectiveAccess: ResourceAccess | null =
+    normalizedIncomingAccess ??
+    (isSharedByContract
+      ? normalizeResourceAccess(
+          { kind: 'shared_in', owner_id: ownerId ?? '' },
+          {
+            owner_id: ownerId,
+            shared: true,
+            direction: 'incoming',
+            via: 'account',
+          }
+        )
+      : null);
   const updatedAt =
     typeof data.updated_at === 'string' && data.updated_at.trim()
       ? data.updated_at.trim()
@@ -325,6 +426,15 @@ export function applyChannelAConversationDelta(
   if (action === 'created') {
     const src = convObj ?? data;
     const existingIdx = prev.findIndex((c) => c.id === cid);
+    const createdAccess =
+      effectiveAccess ??
+      (src.access && typeof src.access === 'object' && !Array.isArray(src.access)
+        ? normalizeResourceAccess(src.access, {
+            owner_id: ownerId,
+            shared: isSharedByContract,
+            direction: isSharedByContract ? 'incoming' : null,
+          })
+        : null);
     const created: ConversationSummary = {
       id: cid,
       title: String(src.title ?? 'New chat'),
@@ -339,7 +449,18 @@ export function applyChannelAConversationDelta(
       archived: Boolean(src.archived),
       project_id: typeof src.project_id === 'string' && src.project_id.trim() ? src.project_id.trim() : null,
       owner_id: ownerId,
-      access: (src.access as ResourceAccess | null) ?? null,
+      direction:
+        typeof src.direction === 'string'
+          ? src.direction
+          : isSharedByContract
+            ? 'incoming'
+            : null,
+      shared:
+        typeof src.shared === 'boolean'
+          ? src.shared || isSharedByContract
+          : Boolean(createdAccess && createdAccess.kind && createdAccess.kind !== 'own') ||
+            isSharedByContract,
+      access: createdAccess,
       last_seq: typeof src.last_seq === 'number' ? src.last_seq : 0,
       unread_count: 0,
       is_draft: false,
@@ -352,16 +473,20 @@ export function applyChannelAConversationDelta(
   }
 
   if (action === 'updated') {
-    const patch =
-      data.patch && typeof data.patch === 'object' && !Array.isArray(data.patch)
-        ? (data.patch as Record<string, unknown>)
-        : data;
+    const patch = patchObj ?? data;
     const existingIdx = prev.findIndex((c) => c.id === cid);
     if (existingIdx < 0) {
       if (!convObj) return { next: prev };
-      return applyChannelAConversationDelta(prev, 'created', { ...data, conversation: convObj }, activeConversationId);
+      return applyChannelAConversationDelta(
+        prev,
+        'created',
+        { ...data, conversation: convObj },
+        activeConversationId,
+        currentUserId
+      );
     }
     const cur = prev[existingIdx];
+    const nextAccess = effectiveAccess ?? cur.access ?? null;
     const nextItem: ConversationSummary = {
       ...cur,
       ...(typeof patch.title === 'string' && patch.title.trim() ? { title: patch.title.trim() } : {}),
@@ -376,6 +501,19 @@ export function applyChannelAConversationDelta(
                 : null,
           }
         : {}),
+      ...(effectiveAccess
+        ? {
+            access: nextAccess,
+            shared: Boolean(nextAccess?.kind && nextAccess.kind !== 'own') || isSharedByContract,
+            ...(isSharedByContract ? { direction: cur.direction ?? 'incoming' } : {}),
+          }
+        : isSharedByContract
+          ? {
+              shared: true,
+              direction: cur.direction ?? 'incoming',
+            }
+          : {}),
+      ...(ownerId && (!cur.owner_id || isSharedByContract) ? { owner_id: ownerId } : {}),
       updated_at:
         typeof patch.updated_at === 'string' && patch.updated_at.trim()
           ? patch.updated_at.trim()
@@ -515,13 +653,18 @@ export const localStore = {
     }
   },
 
-  async listConversations(includeArchived = false): Promise<ConversationSummary[]> {
+  async listConversations(
+    includeArchived = false,
+    currentUserId?: string | null
+  ): Promise<ConversationSummary[]> {
     if (!isTauriEnvironment()) return [];
     try {
       const rows = await invokeCommand<LocalConversationRow[]>('local_store_list_conversations', {
         include_archived: includeArchived,
       });
-      return sortConversationsCanonical(Array.isArray(rows) ? rows.map(conversationRowToSummary) : []);
+      return sortConversationsCanonical(
+        Array.isArray(rows) ? rows.map((row) => conversationRowToSummary(row, currentUserId)) : []
+      );
     } catch {
       return [];
     }
@@ -691,7 +834,7 @@ export const localStore = {
   },
 
   async replaceEntityCache(
-    entity: 'projects' | 'shared_with_me' | 'agents' | 'files_meta' | 'apps' | 'extensions',
+    entity: 'projects' | 'shared_with_me' | 'agents' | 'files_meta' | 'apps' | 'extensions' | 'rooms' | 'confirmations' | 'cloud_shares',
     items: unknown[],
     scope?: { kind?: string; projectId?: string | null; conversationId?: string | null; ownerId?: string | null }
   ): Promise<void> {
@@ -711,7 +854,7 @@ export const localStore = {
   },
 
   async getEntityCache<T = Record<string, unknown>>(
-    entity: 'projects' | 'shared_with_me' | 'agents' | 'files_meta' | 'apps' | 'extensions',
+    entity: 'projects' | 'shared_with_me' | 'agents' | 'files_meta' | 'apps' | 'extensions' | 'rooms' | 'confirmations' | 'cloud_shares',
     scope?: { kind?: string; projectId?: string | null; conversationId?: string | null; ownerId?: string | null }
   ): Promise<T[]> {
     if (!isTauriEnvironment()) return [];
@@ -765,7 +908,7 @@ export const localStore = {
       return false;
     }
     try {
-      return await invokeCommand<boolean>('conversation_events_start', {
+      return await invokeCommand<boolean>('chat_start_conversation_events', {
         conversation_id: conversationId.trim(),
         owner_id: opts?.ownerId?.trim() || null,
         after: opts?.after?.trim() || null,
@@ -778,7 +921,7 @@ export const localStore = {
   async stopConversationEventsStream(conversationId?: string | null): Promise<void> {
     if (!isTauriEnvironment()) return;
     try {
-      await invokeCommand('conversation_events_stop', {
+      await invokeCommand('chat_stop_conversation_events', {
         conversation_id: conversationId?.trim() || null,
       });
     } catch {

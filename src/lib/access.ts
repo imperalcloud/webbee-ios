@@ -390,7 +390,7 @@ export function isSharedOutResource(resource: AccessLikeResource | null | undefi
   return resolveResourceAccess(resource).kind === 'shared_out';
 }
 
-/** Returns owner_id to pass on cross-account gateway requests (only when `shared_in` or explicitly set). */
+/** Returns owner_id to pass on cross-account gateway requests (strictly only when `shared_in`). */
 export function resolveCrossAccountOwnerId(
   resource: AccessLikeResource | null | undefined
 ): string | null {
@@ -399,8 +399,6 @@ export function resolveCrossAccountOwnerId(
   const id = access.owner_id || strVal(resource.owner_id);
   if (!id) return null;
   if (access.kind === 'shared_in') return id;
-  // Legacy fallback: flat owner_id on a shared conversation/agent
-  if (resource.shared && id) return id;
   return null;
 }
 

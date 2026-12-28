@@ -4,7 +4,6 @@
   "src/features/byollm/ByollmTab.tsx": 4,
   "src/features/conversations/ConversationsView.tsx": 84,
   "src/features/conversations/ShareChatSheet.tsx": 9,
-  "src/features/conversations/TurnActivityBlock.tsx": 30,
   "src/features/marketplace/MarketplaceTab.tsx": 1,
   "src/features/mobile/MobileSheet.tsx": 1,
   "src/features/mobile/MobileUltraShell.tsx": 1,

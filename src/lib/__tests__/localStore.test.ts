@@ -225,4 +225,39 @@ describe('Local-First SQLite & Realtime Chat Sync v1 (src/lib/localStore.ts)', (
     expect(msgBack.client_msg_id).toBe('cmsg_42');
     expect(msgBack.guide).toEqual(['Checking build']);
   });
+
+  it('Variant B: classifies Channel A account-share conversations with foreign owner_id / acting_as=member as shared_in (never own)', () => {
+    const res = applyChannelAConversationDelta(
+      [],
+      'created',
+      {
+        conversation_id: 'conv_acct_shared_1',
+        owner_id: 'imp_u_owner',
+        actor_id: 'imp_u_owner',
+        acting_as: 'member',
+        conversation: {
+          id: 'conv_acct_shared_1',
+          owner_id: 'imp_u_owner',
+          title: 'Account Shared Chat',
+          primary_surface: 'web',
+          updated_at: '2026-12-26T10:00:00Z',
+          message_count: 1,
+        },
+      },
+      null,
+      'imp_u_me'
+    );
+    expect(res.next).toHaveLength(1);
+    expect(res.next[0].owner_id).toBe('imp_u_owner');
+    expect(res.next[0].shared).toBe(true);
+    expect(res.next[0].access?.kind).toBe('shared_in');
+    expect(res.next[0].access?.owner_id).toBe('imp_u_owner');
+
+    // SQLite row round-trip with currentUserId preserves shared_in classification
+    const row = summaryToConversationRow(res.next[0]);
+    const hydrated = conversationRowToSummary({ ...row, access: null }, 'imp_u_me');
+    expect(hydrated.shared).toBe(true);
+    expect(hydrated.owner_id).toBe('imp_u_owner');
+    expect(hydrated.access?.kind).toBe('shared_in');
+  });
 });

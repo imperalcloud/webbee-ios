@@ -7,6 +7,7 @@ import {
   formatTurnPhaseLabel,
   mergeActivityEntries,
   parseTurnStreamEvent,
+  resolveChannelBEventName,
   type ActivityGroupEntry,
 } from '../turnActivity';
 
@@ -168,5 +169,54 @@ describe('turnActivity — Guide commentary & live action timeline', () => {
       'conn-ssh__run_command',
       'web_search',
     ]);
+  });
+
+  it('resolves unnamed Channel B terminal_events frames by data.type and merges thinking_delta / tool_use / tool_result', () => {
+    for (const kind of [
+      'text_delta',
+      'thinking_delta',
+      'step',
+      'tool_use',
+      'tool_result',
+      'turn_done',
+      'done',
+      'guide',
+      'status',
+      'error',
+      'user',
+      'access_revoked',
+      'session_revoked',
+      'stream_revoked',
+    ]) {
+      expect(resolveChannelBEventName('', { type: kind })).toBe(kind);
+      expect(resolveChannelBEventName('message', { type: kind })).toBe(kind);
+    }
+    expect(resolveChannelBEventName('user_message', { type: 'text_delta' })).toBe('user_message');
+
+    const t1 = applyParsedTurnEvent(
+      [],
+      parseTurnStreamEvent('thinking_delta', { type: 'thinking_delta', delta: 'Проверяю ' }),
+      100
+    );
+    const t2 = applyParsedTurnEvent(
+      t1.next,
+      parseTurnStreamEvent('thinking_delta', { type: 'thinking_delta', delta: 'контракт.' }),
+      120
+    );
+    expect(t2.next).toHaveLength(1);
+    expect(t2.next[0]).toMatchObject({ kind: 'thinking', text: 'Проверяю контракт.' });
+
+    const u1 = applyParsedTurnEvent(
+      t2.next,
+      parseTurnStreamEvent('tool_use', { type: 'tool_use', id: 'tu_1', name: 'bash', input: { command: 'ls' } }),
+      200
+    );
+    const u2 = applyParsedTurnEvent(
+      u1.next,
+      parseTurnStreamEvent('tool_result', { type: 'tool_result', tool_use_id: 'tu_1', is_error: false, content: 'ok' }),
+      300
+    );
+    expect(u2.next).toHaveLength(2);
+    expect(u2.next[1]).toMatchObject({ id: 'tu_1', kind: 'tool', tool: 'bash', ok: true, summary: 'ok' });
   });
 });

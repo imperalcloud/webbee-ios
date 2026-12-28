@@ -20,7 +20,10 @@ import {
   AUTH_TERMINAL_EVENT,
   DEFAULT_PANEL_URL,
 } from './lib/imperalConfig';
-import { resolveBootAuthSession } from './lib/authBootstrap';
+import {
+  buildInstantUserFromStoredCredentials,
+  revalidateBootAuthSession,
+} from './lib/authBootstrap';
 import {
   DEFAULT_DESKTOP_SETTINGS,
   invokeCommand,
@@ -205,7 +208,8 @@ export function App() {
       });
   }, [initialQuery.themeOverride]);
 
-  // Verify stored credentials on startup
+  // Local-first 0 ms startup: hydrate from sealed local session immediately (never block UI/SQLite on network),
+  // then revalidate profile + wallet in the background (Telegram-style instant boot).
   useEffect(() => {
     if (isPreviewAuthenticated || isPreviewLogin) {
       setAuthChecking(false);
@@ -214,14 +218,35 @@ export function App() {
     let cancelled = false;
     async function checkAuth() {
       try {
-        const { user: bootUser } = await resolveBootAuthSession(api);
+        const creds = await api.getStoredCredentials();
         if (cancelled) return;
-        if (bootUser) {
-          setUser(bootUser);
+        const instantUser = buildInstantUserFromStoredCredentials(creds);
+        if (!instantUser) {
+          setAuthChecking(false);
+          return;
+        }
+        // Unblock shell, SQLite hydration (chats, messages, live agents, projects), and SSE streams at ~0 ms
+        setUser(instantUser);
+        setAuthChecking(false);
+
+        // Background revalidation (parallel getMe + getWallet)
+        const reval = await revalidateBootAuthSession(api);
+        if (cancelled) return;
+        if (reval.revoked) {
+          void localStore.stopConversationEventsStream();
+          void localStore.wipe();
+          setActiveSessionId(null);
+          setActiveExtAppId(null);
+          setApps([]);
+          setCloudByollm(null);
+          setUser(null);
+          return;
+        }
+        if (reval.user) {
+          setUser(reval.user);
         }
       } catch {
         // Not signed in
-      } finally {
         if (!cancelled) setAuthChecking(false);
       }
     }
@@ -537,6 +562,38 @@ export function App() {
       if (!text) return '';
 
       const convId = activeSessionId || undefined;
+
+      // When the active thread is a live remote agent (terminal/MCP/desktop/cloud/shared),
+      // route voice input through canonical agent steering (`vc.pokeAgent`) instead of `/v1/chat/send`.
+      if (convId) {
+        const matchedAgent = vc.agents.find(
+          (a) =>
+            isRealLiveAgent(a) &&
+            (a.id === convId || (Boolean(a.conversation_id) && a.conversation_id === convId))
+        );
+        if (matchedAgent) {
+          hooks?.onPhase?.('working');
+          const res = await vc.pokeAgent(matchedAgent.id, text);
+          if (!res.ok) {
+            throw new Error(
+              res.error ||
+                (resolvedLocale === 'ru'
+                  ? 'Не удалось передать указание агенту'
+                  : 'Failed to steer remote agent')
+            );
+          }
+          const agentLabel =
+            matchedAgent.label || matchedAgent.name || matchedAgent.title || matchedAgent.project || 'Agent';
+          const ack =
+            resolvedLocale === 'ru'
+              ? `Передала указание агенту «${agentLabel}».`
+              : `Sent instruction to “${agentLabel}”.`;
+          hooks?.onDelta?.(ack, ack);
+          hooks?.onPhase?.('done');
+          return ack;
+        }
+      }
+
       const sendRes = isTauriEnvironment()
         ? await invokeCommand<ChatSendResponse>('chat_send_message', {
             text,
@@ -730,7 +787,7 @@ export function App() {
 
       return streamBrowserLiveVoiceTurn(assistantId, api, hooks);
     },
-    [activeSessionId]
+    [activeSessionId, vc.agents, vc.pokeAgent, resolvedLocale]
   );
 
   // Loading Splash — canonical Lit Hive entrance (1:1 parity with Webbee Desktop v0.2.30)
@@ -867,6 +924,7 @@ export function App() {
           )}
         >
           <ConversationsView
+            currentUserId={user.user_id}
             userName={user.nickname || (user.email ? user.email.split('@')[0] : '')}
             userBalance={user.balance_tokens ?? user.balance}
             settings={settings}

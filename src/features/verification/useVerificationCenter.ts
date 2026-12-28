@@ -33,11 +33,15 @@ export function decisionErrorText(err: { status: number; detail: string; code?: 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildPreviewVerificationSnapshot,
+  canApproveConfirmationGate,
   isRealLiveAgent,
+  resolveConfirmationOwnerId,
   VerificationApiClient,
   VerificationApiError,
   normalizeSignInRequest,
+  type ExtendedDecisionRequestOptions,
   type LiveAgentSession,
+  type SharedConfirmationGate,
 } from './verificationApi';
 import type { CloudShareRecord, SignInRequest } from '@imperal/ui-kit/work';
 import type { ActiveSession, ConfirmationGate, DecisionRequestOptions, DeviceApproveResponse, DeviceDenyResponse, GateDecision, OrchestraRoomSummary, VerificationSnapshot } from '@imperal/ui-kit/work';
@@ -234,6 +238,8 @@ export function useVerificationCenter(
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
+  const agentsInFlightRef = useRef(false);
+  const sseConnectedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -242,23 +248,54 @@ export function useVerificationCenter(
     };
   }, []);
 
-  // 0 ms cold-start hydration of live agents from isolated per-user SQLite cache
+  // 0 ms cold-start hydration of persistent agents, rooms & confirmations from per-user SQLite
   useEffect(() => {
     if (!enabled || previewMode || !isSignedIn) return;
     let cancelled = false;
-    void localStore
-      .getEntityCache<LiveAgentSession>('agents')
-      .then((cached) => {
-        if (cancelled || !mountedRef.current || cached.length === 0) return;
-        setSnapshot((prev) =>
-          prev.agents.length > 0 ? prev : { ...prev, agents: cached }
-        );
-      })
-      .catch(() => {});
+    void Promise.all([
+      localStore.getEntityCache<LiveAgentSession>('agents').catch(() => []),
+      localStore.getEntityCache<OrchestraRoomSummary>('rooms').catch(() => []),
+      localStore.getEntityCache<ConfirmationGate>('confirmations').catch(() => []),
+    ]).then(([cachedAgents, cachedRooms, cachedGates]) => {
+      if (cancelled || !mountedRef.current) return;
+      if (cachedAgents.length > 0 || cachedRooms.length > 0 || cachedGates.length > 0) {
+        setSnapshot((prev) => ({
+          ...prev,
+          agents: prev.agents.length > 0 ? prev.agents : cachedAgents,
+          rooms: prev.rooms.length > 0 ? prev.rooms : cachedRooms,
+          confirmations: prev.confirmations.length > 0 ? prev.confirmations : cachedGates,
+        }));
+        setLoading(false);
+      }
+    });
     return () => {
       cancelled = true;
     };
   }, [enabled, previewMode, isSignedIn]);
+
+  // Fast independent agent-only delta sync (never blocked by confirmations/sessions/shares)
+  const refreshAgentsFast = useCallback(async () => {
+    if (previewMode || !isSignedIn || agentsInFlightRef.current) return;
+    agentsInFlightRef.current = true;
+    try {
+      const { agents, rooms } = await client.getAgentsOverview();
+      if (!mountedRef.current) return;
+      setSnapshot((prev) => ({
+        ...prev,
+        agents,
+        rooms,
+        fetchedAt: Date.now(),
+        errors: { ...prev.errors, agents: undefined },
+      }));
+      setLoading(false);
+      void localStore.replaceEntityCache('agents', agents);
+      void localStore.replaceEntityCache('rooms', rooms);
+    } catch {
+      // Preserve persistent SQLite-hydrated agents on transient network failure
+    } finally {
+      agentsInFlightRef.current = false;
+    }
+  }, [client, isSignedIn, previewMode]);
 
   const refresh = useCallback(async () => {
     if (previewMode) {
@@ -277,23 +314,73 @@ export function useVerificationCenter(
     inFlightRef.current = true;
     setRefreshing(true);
     try {
-      // the open sign-in requests and pending incoming shares beside the snapshot
-      const [next, requests, shares] = await Promise.all([
-        client.loadSnapshot(),
+      // Launch fast agent overview alongside full verification snapshot so agents render ASAP
+      const agentsPromise = client
+        .getAgentsOverview()
+        .then((res) => {
+          if (mountedRef.current) {
+            setSnapshot((prev) => ({
+              ...prev,
+              agents: res.agents,
+              rooms: res.rooms,
+              fetchedAt: Date.now(),
+              errors: { ...prev.errors, agents: undefined },
+            }));
+            setLoading(false);
+            void localStore.replaceEntityCache('agents', res.agents);
+            void localStore.replaceEntityCache('rooms', res.rooms);
+          }
+          return { ok: true as const, ...res };
+        })
+        .catch((err) => ({
+          ok: false as const,
+          error: err instanceof Error ? err.message : 'Failed to load agents',
+        }));
+
+      const [confirmationsRes, sessionsRes, agentsRes, requests, shares] = await Promise.all([
+        client
+          .listActiveConfirmations()
+          .then((value) => ({ ok: true as const, value }))
+          .catch((err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : 'Failed to load confirmations',
+          })),
+        client
+          .listSessions()
+          .then((value) => ({ ok: true as const, value }))
+          .catch((err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : 'Failed to load sessions',
+          })),
+        agentsPromise,
         client.listSignInRequests().catch(() => null),
         client.listIncomingPendingShares().catch(() => null),
       ]);
+
       if (mountedRef.current) {
-        setSnapshot(next);
-        void localStore.replaceEntityCache('agents', next.agents);
-        const liveGates = next.confirmations.filter((g) => isLiveConfirmation(g));
-        if (initialGatesLoadedRef.current) {
-          liveGates.forEach(notifyPendingGate);
-        } else {
-          liveGates.forEach((g) => {
-            if (g.confirmation_id) notifiedGatesRef.current.add(g.confirmation_id);
-          });
-          initialGatesLoadedRef.current = true;
+        setSnapshot((prev) => ({
+          confirmations: confirmationsRes.ok ? confirmationsRes.value : prev.confirmations,
+          sessions: sessionsRes.ok ? sessionsRes.value : prev.sessions,
+          agents: agentsRes.ok ? agentsRes.agents : prev.agents,
+          rooms: agentsRes.ok ? agentsRes.rooms : prev.rooms,
+          fetchedAt: Date.now(),
+          errors: {
+            ...(confirmationsRes.ok ? {} : { confirmations: confirmationsRes.error }),
+            ...(sessionsRes.ok ? {} : { sessions: sessionsRes.error }),
+            ...(agentsRes.ok ? {} : { agents: agentsRes.error }),
+          },
+        }));
+        if (confirmationsRes.ok) {
+          void localStore.replaceEntityCache('confirmations', confirmationsRes.value);
+          const liveGates = confirmationsRes.value.filter((g) => isLiveConfirmation(g));
+          if (initialGatesLoadedRef.current) {
+            liveGates.forEach(notifyPendingGate);
+          } else {
+            liveGates.forEach((g) => {
+              if (g.confirmation_id) notifiedGatesRef.current.add(g.confirmation_id);
+            });
+            initialGatesLoadedRef.current = true;
+          }
         }
         if (requests) {
           // a request decided here stays gone: the list can still carry it for a few seconds after the
@@ -329,12 +416,18 @@ export function useVerificationCenter(
 
   useEffect(() => {
     if (!enabled || previewMode || !isSignedIn || pollIntervalMs <= 0) return;
+    let lastPollAt = Date.now();
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      // When Channel A SSE is live, throttle background fallback polling to 60s safety net
+      const effectiveInterval = sseConnectedRef.current ? Math.max(pollIntervalMs * 4, 60_000) : pollIntervalMs;
+      if (Date.now() - lastPollAt < effectiveInterval) return;
+      lastPollAt = Date.now();
       void refresh();
-    }, pollIntervalMs);
+    }, Math.min(pollIntervalMs, 15_000));
     const onForeground = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      lastPollAt = Date.now();
       void refresh();
     };
     window.addEventListener('focus', onForeground);
@@ -399,7 +492,7 @@ export function useVerificationCenter(
     async (
       confirmationId: string,
       decision: GateDecision,
-      options?: DecisionRequestOptions
+      options?: ExtendedDecisionRequestOptions
     ) => {
       setPendingGateId(confirmationId);
       try {
@@ -426,13 +519,26 @@ export function useVerificationCenter(
           return { ok: true };
         }
 
-        // money / person-only "allow" on this Mac: Touch ID, then this device signs exactly this decision
-        let opts = options;
-        const gate = snapshotRef.current.confirmations.find((g) => g.confirmation_id === confirmationId);
+        // money / person-only "allow" on this device: biometric confirmation + device assertion,
+        // and fail-closed Variant B capability gating + owner_id propagation for shared confirmations
+        let opts: ExtendedDecisionRequestOptions | undefined = options;
+        const gate = snapshotRef.current.confirmations.find(
+          (g) => g.confirmation_id === confirmationId
+        ) as SharedConfirmationGate | undefined;
+        if (gate && !canApproveConfirmationGate(gate)) {
+          return {
+            ok: false,
+            error: tx('useVerificationCenter.you_may_not_decide_this'),
+          };
+        }
+        const sharedOwnerId = options?.ownerId ?? resolveConfirmationOwnerId(gate);
+        if (sharedOwnerId) {
+          opts = { ...(opts ?? {}), ownerId: sharedOwnerId };
+        }
         const approving = decision === 'approve' || decision === 'confirm' || decision === 'accept';
-        if (approving && needsDeviceRelease(gate) && canReleaseOnThisDevice() && gate && !options?.deviceAssertion) {
+        if (approving && needsDeviceRelease(gate) && canReleaseOnThisDevice() && gate && !opts?.deviceAssertion) {
           try {
-            opts = { ...(options ?? {}), ...(await signDecision(gate, 'approve')) };
+            opts = { ...(opts ?? {}), ...(await signDecision(gate, 'approve')) };
           } catch (err) {
             return {
               ok: false,
@@ -574,16 +680,190 @@ export function useVerificationCenter(
     }
   }, [client, previewMode]);
 
-  // another device's key asks or stopped asking (gateway event), or SSE reconnected: refresh at once
+  // Track Channel A SSE connectivity & apply O(1) agent deltas immediately on live events
   useEffect(() => {
     if (!enabled || previewMode || !isSignedIn || !isTauriEnvironment()) return;
     const offs: Array<() => void> = [];
     let gone = false;
+
+    void listenEvent<{ connected?: boolean }>('hub_events_status', (st) => {
+      if (!gone) sseConnectedRef.current = Boolean(st?.connected);
+    }).then((u) => {
+      if (gone) u();
+      else offs.push(u);
+    });
+
+    // O(1) instant delta patch for agent SSE frames (owner + Variant B shared fanout) + fast reconciliation
+    void listenEvent<{ action?: string; data?: Record<string, unknown> }>('hub_agents_poke', (evt) => {
+      if (gone) return;
+      const d = evt?.data && typeof evt.data === 'object' ? evt.data : null;
+      const act = String(evt?.action ?? '').trim().toLowerCase();
+      const aid = d
+        ? String(d.session_id ?? d.agent_id ?? d.id ?? '').trim()
+        : '';
+      if (aid && d) {
+        const rawState = String(d.activity_state ?? d.state ?? d.status ?? '').trim().toLowerCase();
+        const mappedState: 'work' | 'wait' | 'idle' | 'fail' | undefined =
+          act === 'turn_started' ||
+          rawState === 'working' ||
+          rawState === 'work' ||
+          rawState === 'busy' ||
+          rawState === 'active' ||
+          d.busy === true
+            ? 'work'
+            : rawState === 'waiting' || rawState === 'wait' || rawState === 'blocked'
+              ? 'wait'
+              : rawState === 'fail' || rawState === 'failed' || rawState === 'error'
+                ? 'fail'
+                : act === 'turn_completed' ||
+                    rawState === 'idle' ||
+                    rawState === 'ready' ||
+                    d.busy === false
+                  ? 'idle'
+                  : undefined;
+        const nextLabel =
+          typeof d.label === 'string' && d.label.trim() ? d.label.trim() : undefined;
+        const nextActivity =
+          (typeof d.activity === 'string' && d.activity.trim() ? d.activity.trim() : undefined) ??
+          (typeof d.current_action === 'string' && d.current_action.trim()
+            ? d.current_action.trim()
+            : undefined);
+        const isSharedMember =
+          (typeof d.acting_as === 'string' && d.acting_as.trim().toLowerCase() === 'member') ||
+          (typeof d.category === 'string' && d.category.trim().toLowerCase() === 'shared');
+        const nextOwnerId =
+          typeof d.owner_id === 'string' && d.owner_id.trim() ? d.owner_id.trim() : undefined;
+        const nextProjectId =
+          typeof d.project_id === 'string' && d.project_id.trim()
+            ? d.project_id.trim()
+            : undefined;
+        const nowSec = Math.floor(Date.now() / 1000);
+        setSnapshot((prev) => {
+          const idx = prev.agents.findIndex((a) => a.id === aid);
+          if (idx < 0) return prev;
+          const nextAgents = [...prev.agents];
+          const cur = nextAgents[idx] as LiveAgentSession;
+          nextAgents[idx] = {
+            ...cur,
+            ...(mappedState ? { state: mappedState } : {}),
+            ...(typeof d.busy === 'boolean' ? { busy: d.busy } : {}),
+            ...(typeof d.activity_state === 'string' ? { activity_state: d.activity_state } : {}),
+            ...(nextLabel ? { label: nextLabel, name: nextLabel, title: nextLabel } : {}),
+            ...(nextActivity ? { step: nextActivity, current_action: nextActivity } : {}),
+            ...(typeof d.task === 'string' && d.task.trim() ? { task: d.task.trim() } : {}),
+            ...(typeof d.summary === 'string' && d.summary.trim() ? { summary: d.summary.trim() } : {}),
+            ...(isSharedMember
+              ? {
+                  category: 'shared',
+                  shared: true,
+                  access_kind: cur.access_kind || 'shared_in',
+                }
+              : {}),
+            ...(nextOwnerId ? { owner_id: nextOwnerId } : {}),
+            ...(nextProjectId ? { project_id: nextProjectId } : {}),
+            moved_at: nowSec,
+            updatedAt: nowSec,
+          };
+          void localStore.replaceEntityCache('agents', nextAgents);
+          return { ...prev, agents: nextAgents };
+        });
+      }
+      void refreshAgentsFast();
+    }).then((u) => {
+      if (gone) u();
+      else offs.push(u);
+    });
+
+    // O(1) instant confirmation status update from Channel A (`scope="hub", action="confirmation.confirmed"|"confirmation.cancelled"`)
+    void listenEvent<{ action?: string; id?: string | null; data?: Record<string, unknown> }>(
+      'hub_confirmation_event',
+      (evt) => {
+        if (gone || !evt) return;
+        const d = evt.data && typeof evt.data === 'object' ? evt.data : null;
+        const act = String(evt.action ?? '').trim().toLowerCase();
+        const cid =
+          (typeof evt.id === 'string' && evt.id.trim()) ||
+          (d && typeof d.confirmation_id === 'string' && d.confirmation_id.trim()) ||
+          '';
+        if (cid) {
+          const nextStatus =
+            act.endsWith('confirmed') || act === 'approved'
+              ? 'confirmed'
+              : act.endsWith('cancelled') || act.endsWith('rejected')
+                ? 'cancelled'
+                : act.endsWith('expired')
+                  ? 'expired'
+                  : null;
+          if (nextStatus) {
+            setSnapshot((prev) => {
+              const idx = prev.confirmations.findIndex((g) => g.confirmation_id === cid);
+              if (idx < 0) return prev;
+              const nextConfirmations = [...prev.confirmations];
+              nextConfirmations[idx] = {
+                ...nextConfirmations[idx],
+                status: nextStatus,
+                released_at: Math.floor(Date.now() / 1000),
+              };
+              void localStore.replaceEntityCache('confirmations', nextConfirmations);
+              return { ...prev, confirmations: nextConfirmations };
+            });
+          }
+        }
+        void refresh();
+      }
+    ).then((u) => {
+      if (gone) u();
+      else offs.push(u);
+    });
+
+    // O(1) live state patch on coding-remote mirror frames so Home live-agent cards light up immediately
+    void listenEvent<{ session_id?: string | null; data?: Record<string, unknown> }>(
+      'hub_coding_remote_mirror',
+      (evt) => {
+        if (gone || !evt) return;
+        const d = evt.data && typeof evt.data === 'object' ? evt.data : null;
+        const sid =
+          (typeof evt.session_id === 'string' && evt.session_id.trim()) ||
+          (d && typeof d.session_id === 'string' && d.session_id.trim()) ||
+          '';
+        if (!sid || !d) return;
+        const stepLine =
+          (typeof d.text === 'string' && d.text.trim()) ||
+          (typeof d.line === 'string' && d.line.trim()) ||
+          (typeof d.summary === 'string' && d.summary.trim()) ||
+          (typeof d.message === 'string' && d.message.trim()) ||
+          '';
+        const nowSec = Math.floor(Date.now() / 1000);
+        setSnapshot((prev) => {
+          const idx = prev.agents.findIndex(
+            (a) => a.id === sid || (a as LiveAgentSession).conversation_id === sid
+          );
+          if (idx < 0) return prev;
+          const nextAgents = [...prev.agents];
+          const cur = nextAgents[idx] as LiveAgentSession;
+          const isDone = d.kind === 'done' || d.event === 'done' || d.busy === false;
+          const updatedAgent: LiveAgentSession = {
+            ...cur,
+            state: isDone ? 'idle' : cur.state === 'wait' ? 'wait' : 'work',
+            busy: !isDone,
+            ...(stepLine ? { step: stepLine, current_action: stepLine } : {}),
+            moved_at: nowSec,
+            updatedAt: nowSec,
+          };
+          nextAgents[idx] = updatedAgent;
+          void localStore.replaceEntityCache('agents', nextAgents);
+          return { ...prev, agents: nextAgents };
+        });
+      }
+    ).then((u) => {
+      if (gone) u();
+      else offs.push(u);
+    });
+
     for (const evName of [
       'hub_device_key',
       'hub_events_reconnect',
       'hub_notifications',
-      'hub_agents_poke',
       'hub_collab_share',
       'hub_presence_updated',
     ]) {
@@ -596,7 +876,7 @@ export function useVerificationCenter(
       gone = true;
       offs.forEach((u) => u());
     };
-  }, [enabled, isSignedIn, previewMode, refresh]);
+  }, [enabled, isSignedIn, previewMode, refresh, refreshAgentsFast]);
 
   // a new computer asks to sign in, or its request closed: the card appears or goes at once; a finished sign-in
   // re-reads the sessions (the new computer is one of them now)
@@ -704,9 +984,10 @@ export function useVerificationCenter(
           }));
           return { ok: true, status: 'poked' };
         }
-        const matched = snapshotRef.current.agents.find((a) => a.id === id) as
-          | LiveAgentSession
-          | undefined;
+        const matched = snapshotRef.current.agents.find((a) => {
+          const live = a as LiveAgentSession;
+          return live.id === id || (Boolean(live.conversation_id) && live.conversation_id === id);
+        }) as LiveAgentSession | undefined;
         const explicitOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
         const derivedOwner =
           matched &&
@@ -716,7 +997,14 @@ export function useVerificationCenter(
             matched.shared)
             ? matched.resource_access?.owner_id || matched.owner_id || null
             : null;
-        const res = await client.pokeAgentSession(id, prompt, explicitOwner ?? derivedOwner);
+        const targetSessionId = matched?.id || id;
+        const targetConversationId = matched?.conversation_id || null;
+        const res = await client.pokeAgentSession(
+          targetSessionId,
+          prompt,
+          explicitOwner ?? derivedOwner,
+          targetConversationId
+        );
         void refresh();
         return { ok: res.ok, status: res.status, attachHint: res.attach_hint };
       } catch (err) {
@@ -733,7 +1021,9 @@ export function useVerificationCenter(
 
   const pendingConfirmations = useMemo(
     () =>
-      snapshot.confirmations.filter((g) => isLiveConfirmation(g)),
+      snapshot.confirmations.filter(
+        (g) => isLiveConfirmation(g) && canApproveConfirmationGate(g as SharedConfirmationGate)
+      ),
     [snapshot.confirmations]
   );
 

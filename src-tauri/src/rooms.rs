@@ -456,14 +456,20 @@ pub async fn list_rooms_and_conversations(
     limit: Option<u32>,
 ) -> Result<Vec<RoomGroup>, String> {
     let lim = limit.unwrap_or(50).clamp(1, 200);
-    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+    let gw_opt = gateway_url.as_deref();
+    let own_fut = send_authed_opt(gw_opt, |gw| {
         let client = http_client()?;
         let url = format!("{}/v1/conversations?limit={}", gw, lim);
         Ok(client.get(&url).header("Accept", "application/json"))
-    })
-    .await
-    .map_err(|e| format!("Failed to fetch conversations: {}", e))?;
+    });
+    let shared_fut = send_authed_opt(gw_opt, |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/conversations/shared?limit={}", gw, lim);
+        Ok(client.get(&url).header("Accept", "application/json"))
+    });
+    let (own_res, shared_res) = tokio::join!(own_fut, shared_fut);
 
+    let resp = own_res.map_err(|e| format!("Failed to fetch conversations: {}", e))?;
     if !resp.status().is_success() {
         return Err(format!("Gateway HTTP {} loading conversations", resp.status()));
     }
@@ -481,15 +487,9 @@ pub async fn list_rooms_and_conversations(
     let mut seen_ids: std::collections::HashSet<String> =
         parsed.iter().map(|c| c.id.clone()).collect();
 
-    // Also include shared conversations (GET /v1/conversations/shared — gateway aab2116)
+    // Also include shared conversations (GET /v1/conversations/shared — fetched in parallel above)
     // carrying owner_id, my_role, via, share_id, project_id so shared threads & projects appear cleanly.
-    if let Ok(shared_resp) = send_authed_opt(gateway_url.as_deref(), |gw| {
-        let client = http_client()?;
-        let url = format!("{}/v1/conversations/shared?limit={}", gw, lim);
-        Ok(client.get(&url).header("Accept", "application/json"))
-    })
-    .await
-    {
+    if let Ok(shared_resp) = shared_res {
         if shared_resp.status().is_success() {
             if let Ok(shared_raw) = shared_resp.json::<Value>().await {
                 let shared_arr = shared_raw
@@ -501,11 +501,44 @@ pub async fn list_rooms_and_conversations(
                     .unwrap_or_default();
                 for item in &shared_arr {
                     if let Some(mut conv) = parse_conversation(item) {
+                        if conv.shared.is_none() {
+                            conv.shared = Some(true);
+                        }
                         if seen_ids.insert(conv.id.clone()) {
-                            if conv.shared.is_none() {
-                                conv.shared = Some(true);
-                            }
                             parsed.push(conv);
+                        } else if let Some(existing) =
+                            parsed.iter_mut().find(|c| c.id == conv.id)
+                        {
+                            if existing.owner_id.is_none() && conv.owner_id.is_some() {
+                                existing.owner_id = conv.owner_id;
+                            }
+                            if existing.owner_label.is_none() && conv.owner_label.is_some() {
+                                existing.owner_label = conv.owner_label;
+                            }
+                            if existing.access.is_none() && conv.access.is_some() {
+                                existing.access = conv.access;
+                            }
+                            if existing.my_role.is_none() && conv.my_role.is_some() {
+                                existing.my_role = conv.my_role;
+                            }
+                            if existing.my_right.is_none() && conv.my_right.is_some() {
+                                existing.my_right = conv.my_right;
+                            }
+                            if existing.direction.is_none() && conv.direction.is_some() {
+                                existing.direction = conv.direction;
+                            }
+                            if existing.via.is_none() && conv.via.is_some() {
+                                existing.via = conv.via;
+                            }
+                            if existing.share_id.is_none() && conv.share_id.is_some() {
+                                existing.share_id = conv.share_id;
+                            }
+                            if existing.project_id.is_none() && conv.project_id.is_some() {
+                                existing.project_id = conv.project_id;
+                            }
+                            if existing.shared != Some(true) && conv.shared == Some(true) {
+                                existing.shared = Some(true);
+                            }
                         }
                     }
                 }
@@ -1274,7 +1307,11 @@ where
             gw, assistant_message_id, after
         );
         let mut resp = send_authed_raw(gw, || {
-            Ok(client.get(&url).header("Accept", "text/event-stream"))
+            Ok(client
+                .get(&url)
+                .header("Accept", "text/event-stream")
+                .header("Accept-Encoding", "identity")
+                .header("Cache-Control", "no-cache"))
         })
         .await
         .map_err(|e| format!("Failed to open /v1/chat/turn/{}/stream: {}", assistant_message_id, e))?;
@@ -1557,6 +1594,25 @@ pub(crate) fn build_conversation_events_url(
     url
 }
 
+fn resolve_channel_b_event_name(cur_event: Option<&str>, data: &Value) -> String {
+    if let Some(ev) = cur_event.map(str::trim).filter(|s| !s.is_empty()) {
+        if !ev.eq_ignore_ascii_case("message") {
+            return ev.to_string();
+        }
+    }
+    for key in ["type", "event", "kind"] {
+        if let Some(v) = data
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+    }
+    "message".to_string()
+}
+
 fn persist_channel_b_frame(
     conversation_id: &str,
     owner_id: &str,
@@ -1570,7 +1626,7 @@ fn persist_channel_b_frame(
             let _ = crate::local_store::set_sync_cursor_in(conn, &scope_key, 0, Some(event_id));
         }
         match ev_type {
-            "user_message" => {
+            "user_message" | "user" => {
                 if let Some(msg_id) = data
                     .get("id")
                     .or_else(|| data.get("user_message_id"))
@@ -1625,6 +1681,57 @@ fn persist_channel_b_frame(
                     let _ = crate::local_store::upsert_messages_in(conn, &[row])?;
                     if let Some(ref c) = cmid {
                         let _ = crate::local_store::remove_outbox_in(conn, c);
+                    }
+                }
+            }
+            "done" | "turn_done" => {
+                if let Some(msg_id) = data
+                    .get("assistant_message_id")
+                    .or_else(|| data.get("message_id"))
+                    .or_else(|| data.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let content = data
+                        .get("content")
+                        .or_else(|| data.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !content.trim().is_empty() {
+                        let seq = data
+                            .get("seq")
+                            .or_else(|| data.get("assistant_seq"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        let row = crate::local_store::LocalMessageRow {
+                            id: msg_id.to_string(),
+                            client_msg_id: None,
+                            conversation_id: conversation_id.to_string(),
+                            owner_id: owner_id.to_string(),
+                            seq,
+                            role: "assistant".to_string(),
+                            content: content.to_string(),
+                            status: "done".to_string(),
+                            msg_type: "message".to_string(),
+                            surface: data
+                                .get("surface")
+                                .and_then(Value::as_str)
+                                .map(String::from),
+                            actor_id: data
+                                .get("actor_id")
+                                .and_then(Value::as_str)
+                                .map(String::from),
+                            attachments: data.get("attachments").cloned(),
+                            meta: Some(data.clone()),
+                            ts: data
+                                .get("ts")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(crate::local_store::now_iso_rfc3339),
+                            optimistic_state: "sent".to_string(),
+                        };
+                        let _ = crate::local_store::upsert_messages_in(conn, &[row])?;
                     }
                 }
             }
@@ -1721,7 +1828,11 @@ pub async fn chat_start_conversation_events(
                 cursor.as_deref(),
             );
             let req_res = send_authed_raw(&gw, || {
-                let mut req = client.get(&url).header("Accept", "text/event-stream");
+                let mut req = client
+                    .get(&url)
+                    .header("Accept", "text/event-stream")
+                    .header("Accept-Encoding", "identity")
+                    .header("Cache-Control", "no-cache");
                 if let Some(ref eid) = cursor {
                     if !eid.trim().is_empty() {
                         req = req.header("Last-Event-ID", eid.trim());
@@ -1750,25 +1861,9 @@ pub async fn chat_start_conversation_events(
 
             let status = resp.status().as_u16();
             if status == 403 || status == 404 {
-                if status == 403 {
-                    persist_channel_b_frame(
-                        &cid_task,
-                        &oid_str,
-                        "",
-                        "access_revoked",
-                        &json!({ "status": status }),
-                    );
-                    let _ = app_clone.emit(
-                        "conversation_events_frame",
-                        json!({
-                            "conversation_id": cid_task,
-                            "owner_id": clean_owner,
-                            "id": "",
-                            "event": "access_revoked",
-                            "data": { "status": status },
-                        }),
-                    );
-                }
+                // Do not synthetically purge SQLite on HTTP 403/404 handshake errors
+                // (e.g. transient shared-project authorization mismatch); genuine revocations
+                // arrive as explicit SSE `event: access_revoked` or Channel A `share.revoked`.
                 let _ = app_clone.emit(
                     "conversation_events_status",
                     json!({
@@ -1807,6 +1902,7 @@ pub async fn chat_start_conversation_events(
             let mut cur_event: Option<String> = None;
             let mut data_lines: Vec<String> = Vec::new();
             let mut revoked = false;
+            let mut revoked_reason: Option<String> = None;
 
             while let Ok(Some(chunk)) = resp.chunk().await {
                 buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -1822,7 +1918,7 @@ pub async fn chat_start_conversation_events(
                         if !eid.is_empty() {
                             cursor = Some(eid.clone());
                         }
-                        let ev_type = cur_event.take().unwrap_or_else(|| "message".to_string());
+                        let raw_event = cur_event.take();
                         let raw_data = data_lines.join("\n");
                         data_lines.clear();
                         let data_val: Value = if raw_data.trim().is_empty() {
@@ -1831,6 +1927,7 @@ pub async fn chat_start_conversation_events(
                             serde_json::from_str(&raw_data)
                                 .unwrap_or_else(|_| json!({ "raw": raw_data }))
                         };
+                        let ev_type = resolve_channel_b_event_name(raw_event.as_deref(), &data_val);
                         persist_channel_b_frame(&cid_task, &oid_str, &eid, &ev_type, &data_val);
                         let _ = app_clone.emit(
                             "conversation_events_frame",
@@ -1842,8 +1939,12 @@ pub async fn chat_start_conversation_events(
                                 "data": data_val,
                             }),
                         );
-                        if ev_type == "access_revoked" {
+                        if matches!(
+                            ev_type.as_str(),
+                            "access_revoked" | "session_revoked" | "stream_revoked"
+                        ) {
                             revoked = true;
+                            revoked_reason = Some(ev_type);
                             break;
                         }
                         continue;
@@ -1878,6 +1979,8 @@ pub async fn chat_start_conversation_events(
                 json!({
                     "conversation_id": cid_task,
                     "connected": false,
+                    "revoked": revoked,
+                    "reason": revoked_reason,
                 }),
             );
             if revoked {
@@ -4547,5 +4650,39 @@ mod tests {
 
         let fallback_body = build_voice_reply_pref_body("unknown");
         assert_eq!(fallback_body["mode"], json!("on"));
+    }
+
+    #[test]
+    fn resolve_channel_b_event_name_parses_unnamed_terminal_events_frames() {
+        for kind in [
+            "text_delta",
+            "thinking_delta",
+            "step",
+            "tool_use",
+            "tool_result",
+            "turn_done",
+            "done",
+            "guide",
+            "status",
+            "error",
+            "user",
+            "access_revoked",
+            "session_revoked",
+            "stream_revoked",
+        ] {
+            let payload = json!({ "type": kind, "delta": "hi" });
+            assert_eq!(resolve_channel_b_event_name(None, &payload), kind);
+            assert_eq!(resolve_channel_b_event_name(Some("message"), &payload), kind);
+            assert_eq!(resolve_channel_b_event_name(Some("  "), &payload), kind);
+        }
+        let explicit = json!({ "type": "text_delta" });
+        assert_eq!(
+            resolve_channel_b_event_name(Some("user_message"), &explicit),
+            "user_message"
+        );
+        assert_eq!(
+            resolve_channel_b_event_name(None, &json!({ "text": "plain" })),
+            "message"
+        );
     }
 }

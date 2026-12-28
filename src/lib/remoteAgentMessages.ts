@@ -98,9 +98,20 @@ function looksLikeRawJsonBlob(text: string): boolean {
   return false;
 }
 
+export interface CoalescedFeedMessage {
+  /** Representative conversation message (either prose/user/agent or the last technical message in a trailing batch). */
+  message: ConversationMessage;
+  /** Cleaned human-readable prose text (empty for a trailing technical-only batch). */
+  cleanText: string;
+  /** Extracted tool/activity steps from this message AND any immediately preceding technical-only messages. */
+  steps: ActivityGroupEntry[];
+  /** True when the coalesced item carries only technical steps and no prose. */
+  technicalOnly: boolean;
+}
+
 export function cleanRemoteAgentMessage(
   msg: ConversationMessage,
-  isObservedRemote: boolean
+  _isObservedRemote = true
 ): CleanedRemoteMessage {
   const rawContent = String(msg.content || '');
   const role = String(msg.role || 'assistant');
@@ -110,7 +121,7 @@ export function cleanRemoteAgentMessage(
     /^\[tool_(?:use|result)\b/im.test(rawContent);
   TOOL_RESULT_XML_RE.lastIndex = 0;
 
-  if (!isObservedRemote && !isPureTechnicalRole(role) && !hasEmbeddedToolMarkers && !looksLikeRawJsonBlob(rawContent)) {
+  if (!isPureTechnicalRole(role) && !hasEmbeddedToolMarkers && !looksLikeRawJsonBlob(rawContent)) {
     return { cleanText: rawContent, steps: [], technicalOnly: false };
   }
 
@@ -212,4 +223,71 @@ export function cleanRemoteAgentMessage(
     steps,
     technicalOnly: cleanText.length === 0 && steps.length > 0,
   };
+}
+
+/**
+ * Coalesces consecutive `technicalOnly` non-user messages into a single unified
+ * `ActivityGroupEntry[]` attached to the following assistant message (or rendered
+ * once as a collapsed tail group if no assistant prose follows yet).
+ *
+ * Synced 1:1 with Webbee Desktop `coalesceConversationFeedMessages`.
+ */
+export function coalesceConversationFeedMessages(
+  messages: ConversationMessage[]
+): CoalescedFeedMessage[] {
+  const result: CoalescedFeedMessage[] = [];
+  let pendingSteps: ActivityGroupEntry[] = [];
+  let pendingAnchor: ConversationMessage | null = null;
+
+  const flushPendingAsTail = () => {
+    if (pendingSteps.length > 0 && pendingAnchor) {
+      result.push({
+        message: pendingAnchor,
+        cleanText: '',
+        steps: pendingSteps,
+        technicalOnly: true,
+      });
+    }
+    pendingSteps = [];
+    pendingAnchor = null;
+  };
+
+  for (const msg of messages) {
+    const isUser = String(msg.role || '').trim().toLowerCase() === 'user';
+    if (isUser) {
+      flushPendingAsTail();
+      result.push({
+        message: msg,
+        cleanText: String(msg.content || ''),
+        steps: [],
+        technicalOnly: false,
+      });
+      continue;
+    }
+
+    const cleaned = cleanRemoteAgentMessage(msg, true);
+    const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+    const hasGuide = Array.isArray(msg.guide) && msg.guide.length > 0;
+
+    if (cleaned.technicalOnly && !hasAttachments && !hasGuide) {
+      pendingSteps = [...pendingSteps, ...cleaned.steps];
+      pendingAnchor = msg;
+      continue;
+    }
+
+    const combinedSteps =
+      pendingSteps.length > 0 ? [...pendingSteps, ...cleaned.steps] : cleaned.steps;
+    pendingSteps = [];
+    pendingAnchor = null;
+
+    result.push({
+      message: msg,
+      cleanText: cleaned.cleanText,
+      steps: combinedSteps,
+      technicalOnly: cleaned.technicalOnly && combinedSteps.length > 0 && !hasAttachments && !hasGuide,
+    });
+  }
+
+  flushPendingAsTail();
+  return result;
 }

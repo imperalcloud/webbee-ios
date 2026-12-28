@@ -132,6 +132,7 @@
 		94D21D6539AA57E66AC49296 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		9873CEA922F34112FB38EF97 /* WebbeeIsland.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = WebbeeIsland.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		9986327280111B9F9C89AB2A /* webbee-ios_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "webbee-ios_iOS.entitlements"; sourceTree = "<group>"; };
+		A001813EA0F396D2FFCAD459 /* local_store.rs */ = {isa = PBXFileReference; path = local_store.rs; sourceTree = "<group>"; };
 		A29D464069A393861777D59F /* WebbeeIslandBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebbeeIslandBundle.swift; sourceTree = "<group>"; };
 		A371C8C89B801FD7D94539FA /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		A7605505A6ABED7E3B23B5C8 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
@@ -309,6 +310,7 @@
 				A9499D1A5F40CC6ECCC062C0 /* hub_events.rs */,
 				1F61BFA5824027020F81EBB1 /* keychain.rs */,
 				A7605505A6ABED7E3B23B5C8 /* lib.rs */,
+				A001813EA0F396D2FFCAD459 /* local_store.rs */,
 				DDFF77C396DFE9EA978809E0 /* mobile_bridge.rs */,
 				8422B23AF172B8DB832B12B5 /* rooms.rs */,
 				FD72662B66F393AD11E99857 /* settings_store.rs */,
@@ -345,18 +347,18 @@
 			path = WebbeeWatch;
 			sourceTree = "<group>";
 		};
-		"TEMP_BE9E2FAD-D79E-40F1-98AA-CCFDEF37C9FC" /* arm64 */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = arm64;
-			sourceTree = "<group>";
-		};
-		"TEMP_DBC42EF4-4403-40D1-B6C6-ADD0C46C0383" /* x86_64 */ = {
+		"TEMP_41C72B79-442B-42EB-B53A-6BE76A50E1E6" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
+			sourceTree = "<group>";
+		};
+		"TEMP_8443703A-4FC2-4CD6-BD69-E537199F32DE" /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = arm64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -691,7 +693,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WebbeeIsland/Info.plist;
@@ -721,7 +723,7 @@
 				CODE_SIGN_ENTITLEMENTS = "webbee-ios_iOS/webbee-ios_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
@@ -751,7 +753,7 @@
 			buildSettings = {
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WebbeeIsland/Info.plist;
@@ -775,7 +777,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WebbeeWatch/Info.plist;
@@ -801,7 +803,7 @@
 				CODE_SIGN_ENTITLEMENTS = "webbee-ios_iOS/webbee-ios_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
@@ -831,7 +833,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEVELOPMENT_TEAM = LU466GBQ98;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = WebbeeWatch/Info.plist;

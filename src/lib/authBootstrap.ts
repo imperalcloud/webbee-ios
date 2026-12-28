@@ -46,55 +46,90 @@ export function isAuthRejectionError(err: unknown): boolean {
   return err instanceof ApiRequestError && err.status === 401;
 }
 
-export async function resolveBootAuthSession(
-  client: AuthBootstrapClient
-): Promise<BootAuthResult> {
-  const creds = await client.getStoredCredentials();
+/**
+ * Builds an instant 0 ms local-first UserAccount directly from sealed local credentials
+ * so the UI mounts and hydrates SQLite (chats, messages, live agents, projects) immediately
+ * without waiting on network round-trips (Telegram-style instant startup).
+ */
+export function buildInstantUserFromStoredCredentials(
+  creds: StoredBootCredentials | null
+): UserAccount | null {
   if (!creds || (!creds.token && !creds.signed_in)) {
-    return { user: null, wallet: null };
+    return null;
   }
+  const uid = (creds.user_id || '').trim();
+  const email = (creds.email || '').trim();
+  return {
+    signed_in: true,
+    user_id: uid,
+    imperal_id: uid || undefined,
+    id: uid || undefined,
+    email,
+    nickname: creds.nickname || (email ? email.split('@')[0] : 'User'),
+    plan: creds.plan || 'pro',
+    plan_status: creds.plan_status || 'active',
+  };
+}
 
+/**
+ * Background revalidation of an already-hydrated local session.
+ * Runs `getMe()` and `getWallet()` in parallel:
+ * - On success: returns updated `user` + `wallet`.
+ * - On terminal 401: returns `{ revoked: true, user: null, wallet: null }` so caller clears local store.
+ * - On transient network/5xx error: returns `{ revoked: false, user: null, wallet: null }` (keeps offline session intact).
+ */
+export async function revalidateBootAuthSession(
+  client: AuthBootstrapClient
+): Promise<{ revoked: boolean; user: UserAccount | null; wallet: DesktopWalletSummary | null }> {
   try {
-    const me = await client.getMe();
-    let balance: number | undefined;
-    let wallet: DesktopWalletSummary | null = null;
-    try {
-      const w = await client.getWallet();
-      balance = w.balance_tokens ?? w.balance;
-      wallet = {
-        balance: w.balance,
-        plan: w.plan,
-        status: w.status,
-        cap: w.cap ?? 0,
-        included_tokens: w.included_tokens ?? 0,
-      };
-    } catch {
-      // Wallet fetch is optional on startup
-    }
+    const [me, w] = await Promise.all([
+      client.getMe(),
+      client.getWallet().catch(() => null),
+    ]);
+    const balance = w ? (w.balance_tokens ?? w.balance) : undefined;
+    const wallet: DesktopWalletSummary | null = w
+      ? {
+          balance: w.balance,
+          plan: w.plan,
+          status: w.status,
+          cap: w.cap ?? 0,
+          included_tokens: w.included_tokens ?? 0,
+        }
+      : null;
     return {
+      revoked: false,
       user: { ...me, balance, balance_tokens: balance },
       wallet,
     };
   } catch (err) {
-    // If the gateway explicitly returned HTTP 401 even after Rust's automatic
-    // proactive + reactive refresh, the session is genuinely invalid/revoked:
-    // do NOT fall back to a fake signed-in local user (which would spam 401s).
     if (isAuthRejectionError(err)) {
       client.setToken(null);
-      return { user: null, wallet: null };
+      return { revoked: true, user: null, wallet: null };
     }
-
-    // Preserve offline fallback for transient network / 5xx errors (never fabricate a fake email)
-    return {
-      user: {
-        signed_in: true,
-        user_id: creds.user_id || '',
-        email: creds.email || '',
-        nickname: creds.nickname || (creds.email ? creds.email.split('@')[0] : 'User'),
-        plan: creds.plan || 'pro',
-        plan_status: creds.plan_status || 'active',
-      },
-      wallet: null,
-    };
+    return { revoked: false, user: null, wallet: null };
   }
+}
+
+export async function resolveBootAuthSession(
+  client: AuthBootstrapClient
+): Promise<BootAuthResult> {
+  const creds = await client.getStoredCredentials();
+  const localUser = buildInstantUserFromStoredCredentials(creds);
+  if (!localUser) {
+    return { user: null, wallet: null };
+  }
+
+  const reval = await revalidateBootAuthSession(client);
+  if (reval.revoked) {
+    return { user: null, wallet: null };
+  }
+  if (reval.user) {
+    return { user: reval.user, wallet: reval.wallet };
+  }
+
+  // Preserve offline fallback for transient network / 5xx errors (never fabricate a fake email)
+  return {
+    user: localUser,
+    wallet: null,
+  };
 }

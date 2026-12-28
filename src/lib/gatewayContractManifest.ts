@@ -1,8 +1,8 @@
 /**
  * Canonical Imperal Gateway API contract manifest for `webbee-ios` (TS, Rust, Watch Swift).
  *
- * SSoT snapshot audited strictly against the local OpenAPI dump (`/tmp/imperal-gateway-openapi-live.json`,
- * `sha256=24d93225b7ab`, 439 paths / 522 routes, Realtime Chat Sync v1 + Coworking & Sharing v2).
+ * SSoT snapshot synchronized strictly with Master's final Variant B OpenAPI contract
+ * (`sha256=e0d40510dd16`, 439 paths / 522 routes, Realtime Chat Sync v1 + Coworking & Sharing v2 + Variant B + Blocks 1–7).
  *
  * Every `/v1/*` endpoint invoked anywhere in `src/`, `src-tauri/src/`, or
  * `src-tauri/gen/apple/` MUST exist in `GATEWAY_CONTRACT_ROUTES` with a matching
@@ -34,7 +34,7 @@ export const GATEWAY_CONTRACT_SNAPSHOT = {
   host: 'https://auth.imperal.io',
   release: '2026-12-26_realtime-chat-sync-v1',
   auditedAt: '2026-12-26',
-  openApiSha256: '24d93225b7ab58c09b08c6365a8a61719c52247e8111385236b85f9d0f8b43da',
+  openApiSha256: 'e0d40510dd166fdd30500a9bc66399261d156aa19a11104a30081e4cde777c5c',
   pathCount: 439,
   routeCount: 522,
 } as const;
@@ -115,7 +115,7 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
     methods: ['GET', 'POST'],
     gatewayModule: 'app/conversations/router.py',
     queryParams: ['limit', 'include_archived', 'project_id', 'owner_id'],
-    strictBodyAllowed: ['primary_surface', 'project_id', 'title'],
+    strictBodyAllowed: ['owner_id', 'primary_surface', 'project_id', 'title'],
   },
   { path: '/v1/conversations/shared', methods: ['GET'], gatewayModule: 'app/conversations/router.py', queryParams: ['limit'] },
   { path: '/v1/conversations/{param}', methods: ['PATCH', 'DELETE'], gatewayModule: 'app/conversations/router.py' },
@@ -126,7 +126,7 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
     gatewayModule: 'app/conversations/router.py',
     queryParams: ['owner_id'],
     bodyRequired: ['action'],
-    strictBodyAllowed: ['action', 'mode', 'owner_id', 'surface', 'text', 'turn_id'],
+    strictBodyAllowed: ['action', 'client_msg_id', 'mode', 'owner_id', 'surface', 'text', 'turn_id'],
   },
   {
     path: '/v1/conversations/{param}/steer',
@@ -134,6 +134,7 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
     gatewayModule: 'app/conversations/router.py',
     queryParams: ['owner_id'],
     bodyRequired: ['text'],
+    bodyAllowed: ['client_msg_id', 'owner_id', 'surface', 'text'],
   },
   {
     path: '/v1/conversations/{param}/events',
@@ -278,21 +279,21 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   },
 
   // ─── 2-Step Confirmations & Live Hub Events ────────────────────────────────
-  { path: '/v1/confirmations/active', methods: ['GET'], gatewayModule: 'app/confirmations/router.py' },
+  { path: '/v1/confirmations/active', methods: ['GET'], gatewayModule: 'app/confirmations/router.py', queryParams: ['owner_id', 'include_shared'] },
   { path: '/v1/confirmations/{param}', methods: ['GET'], gatewayModule: 'app/confirmations/router.py' },
   {
     path: '/v1/confirmations/{param}/decide',
     methods: ['POST'],
     gatewayModule: 'app/confirmations/router.py',
     bodyRequired: ['decision'],
-    bodyAllowed: ['action_id', 'decision', 'device_assertion', 'device_key_kind', 'device_nonce', 'device_ts', 'text'],
+    bodyAllowed: ['action_id', 'decision', 'device_assertion', 'device_key_kind', 'device_nonce', 'device_ts', 'owner_id', 'text'],
   },
   { path: '/v1/confirmations/{param}/confirm', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
   { path: '/v1/confirmations/{param}/reject', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
   { path: '/v1/confirmations/{param}/accept', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
   { path: '/v1/confirmations/{param}/cancel', methods: ['POST'], gatewayModule: 'app/confirmations/router.py' },
   { path: '/v1/events/contract', methods: ['GET'], gatewayModule: 'app/events/router.py' },
-  { path: '/v1/events/stream', methods: ['GET'], gatewayModule: 'app/events/router.py', queryParams: ['tenant_id', 'token', 'user_id', 'source_types'] },
+  { path: '/v1/events/stream', methods: ['GET'], gatewayModule: 'app/events/router.py', queryParams: ['tenant_id', 'token', 'user_id', 'source_types', 'scopes'] },
 
   // ─── Settings, Notifications & APNs Push Devices ───────────────────────────
   { path: '/v1/me/settings', methods: ['GET', 'PATCH'], gatewayModule: 'app/settings/router.py' },

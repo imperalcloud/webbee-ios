@@ -3,12 +3,15 @@ import {
   VerificationApiClient,
   VerificationApiError,
   buildPreviewVerificationSnapshot,
+  canApproveConfirmationGate,
   isPersonalWebbeeChat,
   isRealLiveAgent,
   isSharedLiveAgent,
   normalizeActiveSession,
+  normalizeConfirmationGate,
   normalizeDeviceUserCode,
   normalizeLiveSessionsPayload,
+  resolveConfirmationOwnerId,
   resolveDesktopAgentName,
   withLiveState,
 } from '../verificationApi';
@@ -71,7 +74,7 @@ describe('VerificationApiClient', () => {
 
     expect(captured).toEqual([
       {
-        url: 'https://auth.imperal.io/v1/confirmations/active',
+        url: 'https://auth.imperal.io/v1/confirmations/active?include_shared=true',
         auth: 'Bearer jwt-token-123',
       },
     ]);
@@ -807,5 +810,113 @@ describe('VerificationApiClient', () => {
     expect(isSharedLiveAgent(sharedAgent)).toBe(true);
     expect(isPersonalWebbeeChat(sharedAgent)).toBe(false);
     expect(isRealLiveAgent(sharedAgent)).toBe(true);
+  });
+
+  it('Variant B: normalizes shared confirmations, enforces canApproveConfirmationGate, sends owner_id on decide, and classifies acting_as=member agents', async () => {
+    const sharedDecideGate = normalizeConfirmationGate({
+      confirmation_id: 'cnf_shared_ok',
+      action: 'shell.run',
+      app_id: 'coding-remote',
+      owner_id: 'imp_u_owner',
+      owner_label: 'Alice',
+      status: 'pending',
+      requires_panel_release: false,
+      access: {
+        kind: 'shared_in',
+        owner_id: 'imp_u_owner',
+        owner_label: 'Alice',
+        right: 'decide',
+        via: 'project',
+        share_id: 'shr_p1',
+        capabilities: ['read', 'write', 'run', 'steer', 'poke', 'approve'],
+      },
+    });
+    expect(sharedDecideGate).not.toBeNull();
+    expect(sharedDecideGate?.owner_id).toBe('imp_u_owner');
+    expect(sharedDecideGate?.owner_label).toBe('Alice');
+    expect(sharedDecideGate?.access?.kind).toBe('shared_in');
+    expect(canApproveConfirmationGate(sharedDecideGate)).toBe(true);
+    expect(resolveConfirmationOwnerId(sharedDecideGate)).toBe('imp_u_owner');
+
+    const sharedReadOnlyGate = normalizeConfirmationGate({
+      confirmation_id: 'cnf_shared_ro',
+      action: 'shell.run',
+      owner_id: 'imp_u_owner',
+      status: 'pending',
+      access: {
+        kind: 'shared_in',
+        owner_id: 'imp_u_owner',
+        right: 'view',
+        via: 'project',
+        share_id: 'shr_p2',
+        capabilities: ['read'],
+      },
+    });
+    expect(canApproveConfirmationGate(sharedReadOnlyGate)).toBe(false);
+
+    const sharedMoneyGate = normalizeConfirmationGate({
+      confirmation_id: 'cnf_shared_money',
+      action: 'billing.topup',
+      kind: 'money',
+      owner_id: 'imp_u_owner',
+      status: 'pending',
+      requires_panel_release: true,
+      access: {
+        kind: 'shared_in',
+        owner_id: 'imp_u_owner',
+        right: 'decide',
+        via: 'account',
+        share_id: 'shr_a1',
+        capabilities: ['read', 'approve'],
+      },
+    });
+    expect(canApproveConfirmationGate(sharedMoneyGate)).toBe(false);
+
+    const memberAgents = normalizeLiveSessionsPayload({
+      sessions: [
+        {
+          session_id: 'sess_member_1',
+          label: 'Shared Member Agent',
+          surface: 'terminal',
+          acting_as: 'member',
+          owner_id: 'imp_u_owner',
+          project_id: 'proj_shared',
+          activity_state: 'working',
+          busy: true,
+        },
+      ],
+    });
+    expect(memberAgents).toHaveLength(1);
+    expect(memberAgents[0].category).toBe('shared');
+    expect(memberAgents[0].shared).toBe(true);
+    expect(memberAgents[0].access_kind).toBe('shared_in');
+    expect(isSharedLiveAgent(memberAgents[0])).toBe(true);
+    expect(isRealLiveAgent(memberAgents[0])).toBe(true);
+
+    let seenBody: Record<string, unknown> = {};
+    const customFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seenBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          confirmation_id: 'cnf_shared_ok',
+          status: 'confirmed',
+          owner_id: 'imp_u_owner',
+          decided_by: 'imp_u_member',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+    const client = new VerificationApiClient(
+      'https://auth.imperal.io',
+      'jwt-token-123',
+      customFetch as unknown as typeof fetch
+    );
+    const res = await client.decideConfirmation('cnf_shared_ok', 'approve', {
+      ownerId: 'imp_u_owner',
+    });
+    expect(seenBody).toEqual({ decision: 'approve', owner_id: 'imp_u_owner' });
+    expect(res.owner_id).toBe('imp_u_owner');
+    expect(res.decided_by).toBe('imp_u_member');
   });
 });

@@ -46,8 +46,60 @@ import { normalizeDeviceUserCode } from '@imperal/ui-kit/work';
 export { DEFAULT_PANEL_URL, normalizeDeviceUserCode, normalizeDeviceCode, formatDeviceCodeInput } from '@imperal/ui-kit/work';
 
 import { DEFAULT_GATEWAY_URL } from '../../lib/imperalConfig';
-import { normalizeResourceAccess } from '../../lib/access';
+import { hasCapability, normalizeResourceAccess } from '../../lib/access';
 import type { ResourceAccess, ResourceCapability } from '../../types';
+
+/**
+ * ConfirmationGate enriched with Variant B shared-confirmation metadata
+ * (`owner_id`, `owner_label`, `access`) returned by `GET /v1/confirmations/active?include_shared=true`
+ * and `GET /v1/confirmations/{id}`.
+ */
+export interface SharedConfirmationGate extends ConfirmationGate {
+  owner_id?: string;
+  owner_label?: string;
+  access?: ResourceAccess | null;
+}
+
+export interface ExtendedDecisionRequestOptions extends DecisionRequestOptions {
+  /** Required/recommended for shared confirmations (`POST /v1/confirmations/{id}/decide`). */
+  ownerId?: string | null;
+}
+
+/**
+ * Capability gate for approving/deciding a confirmation card (Variant B):
+ * - Own confirmations (no shared_in access) are approvable by owner.
+ * - Shared confirmations (`access.kind === 'shared_in'`) require `approve` capability
+ *   AND are never approvable when high-risk / money-release (`requires_panel_release`, `human_only`, `kind === 'money'`).
+ */
+export function canApproveConfirmationGate(
+  gate: (ConfirmationGate & { owner_id?: string; access?: ResourceAccess | null }) | null | undefined
+): boolean {
+  if (!gate) return false;
+  const access = gate.access;
+  if (!access) return true;
+  if (access.kind === 'shared_in') {
+    if (gate.requires_panel_release || gate.human_only || gate.kind === 'money') {
+      return false;
+    }
+    return hasCapability(access, 'approve');
+  }
+  return hasCapability(access, 'approve');
+}
+
+/** Returns owner_id to include in `POST /v1/confirmations/{id}/decide` for shared confirmations. */
+export function resolveConfirmationOwnerId(
+  gate: (ConfirmationGate & { owner_id?: string; access?: ResourceAccess | null }) | null | undefined
+): string | null {
+  if (!gate) return null;
+  if (gate.access?.kind === 'shared_in') {
+    const id = gate.access.owner_id || gate.owner_id || gate.user_id || '';
+    return id.trim() || null;
+  }
+  if (gate.owner_id && gate.owner_id.trim()) {
+    return gate.owner_id.trim();
+  }
+  return null;
+}
 
 export const DEFAULT_VERIFICATION_GATEWAY_URL = DEFAULT_GATEWAY_URL;
 
@@ -253,7 +305,7 @@ export function resolveDesktopAgentName(agent: {
   return agent.id ? agent.id.slice(0, 16) : 'Agent';
 }
 
-export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null {
+export function normalizeConfirmationGate(raw: unknown): SharedConfirmationGate | null {
   const obj = asRecord(raw);
   const confirmationId =
     asString(obj.confirmation_id) ?? asString(obj.id);
@@ -275,6 +327,27 @@ export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null
       ? (paramsRaw as Record<string, unknown>)
       : undefined;
 
+  const accessObj =
+    obj.access && typeof obj.access === 'object' && !Array.isArray(obj.access)
+      ? (obj.access as Record<string, unknown>)
+      : null;
+  const ownerId =
+    asString(obj.owner_id) ??
+    asString(accessObj?.owner_id);
+  const ownerLabel =
+    asString(obj.owner_label) ??
+    asString(accessObj?.owner_label);
+  const access = normalizeResourceAccess(accessObj, {
+    owner_id: ownerId ?? null,
+    owner_label: ownerLabel ?? null,
+    share_id: asString(obj.share_id) ?? asString(accessObj?.share_id) ?? null,
+    via: asString(accessObj?.via) ?? asString(obj.via) ?? null,
+    shared:
+      asString(accessObj?.kind)?.toLowerCase() === 'shared_in' ||
+      asString(accessObj?.kind)?.toLowerCase() === 'shared' ||
+      Boolean(ownerId && accessObj),
+  });
+
   return {
     confirmation_id: confirmationId,
     action_id: asString(obj.action_id),
@@ -284,7 +357,10 @@ export function normalizeConfirmationGate(raw: unknown): ConfirmationGate | null
     code_gate: codeGate || undefined,
     app_id: asString(obj.app_id),
     params,
-    user_id: asString(obj.user_id) ?? '',
+    user_id: asString(obj.user_id) ?? ownerId ?? '',
+    owner_id: ownerId,
+    owner_label: ownerLabel,
+    access,
     status: asString(obj.status) ?? 'pending',
     created_at:
       typeof obj.created_at === 'number' || typeof obj.created_at === 'string'
@@ -782,7 +858,15 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const updatedAt = when(obj.moved_at) ?? when(obj.updated_at) ?? when(obj.last_activity_at);
     const kind = asString(obj.kind);
     const surface = asString(obj.surface) ?? (kind === 'mcp' ? 'mcp' : undefined);
-    const category = normalizeAgentCategory(obj.category, surface, kind, id, obj.shared);
+    const actingAs = asString(obj.acting_as)?.toLowerCase();
+    const isMemberActing = actingAs === 'member';
+    const category = normalizeAgentCategory(
+      isMemberActing ? 'shared' : obj.category,
+      surface,
+      kind,
+      id,
+      isMemberActing ? true : obj.shared
+    );
     const summary = asString(obj.summary);
     const statusStr = asString(obj.status);
     const activityStateStr = asString(obj.activity_state);
@@ -800,7 +884,10 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       obj.access && typeof obj.access === 'object' && !Array.isArray(obj.access)
         ? (obj.access as Record<string, unknown>)
         : null;
-    const rawAccessKind = asString(accessObj?.kind) ?? asString(obj.access_kind);
+    const rawAccessKind =
+      asString(accessObj?.kind) ??
+      asString(obj.access_kind) ??
+      (isMemberActing ? 'shared_in' : undefined);
     const rawAccessRight =
       asString(accessObj?.right) ?? asString(accessObj?.role) ?? asString(obj.access_right);
     const shareId = asString(obj.share_id) ?? asString(accessObj?.share_id);
@@ -824,13 +911,16 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       shared:
         typeof obj.shared === 'boolean'
           ? obj.shared
-          : rawAccessKind?.toLowerCase() === 'shared_in' ||
+          : isMemberActing ||
+            rawAccessKind?.toLowerCase() === 'shared_in' ||
             rawAccessKind?.toLowerCase() === 'shared' ||
             Boolean(shareId),
       direction:
         rawAccessKind?.toLowerCase() === 'shared_out'
           ? 'outgoing'
-          : rawAccessKind?.toLowerCase() === 'shared_in' || rawAccessKind?.toLowerCase() === 'shared'
+          : isMemberActing ||
+              rawAccessKind?.toLowerCase() === 'shared_in' ||
+              rawAccessKind?.toLowerCase() === 'shared'
             ? 'incoming'
             : null,
     });
@@ -842,7 +932,8 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const sharedFlag =
       typeof obj.shared === 'boolean'
         ? obj.shared
-        : accessKind === 'shared_in' ||
+        : isMemberActing ||
+          accessKind === 'shared_in' ||
           rawAccessKind?.toLowerCase() === 'shared' ||
           Boolean(shareId);
     const pendingConsent =
@@ -1195,8 +1286,24 @@ export class VerificationApiClient {
   }
 
   /** GET /v1/confirmations/active */
-  async listActiveConfirmations(): Promise<ConfirmationGate[]> {
-    const raw = await this.request<unknown>('/v1/confirmations/active', { method: 'GET' });
+  async listActiveConfirmations(options?: {
+    includeShared?: boolean;
+    ownerId?: string | null;
+  }): Promise<SharedConfirmationGate[]> {
+    const includeShared = options?.includeShared ?? true;
+    const params = new URLSearchParams();
+    if (includeShared) {
+      params.set('include_shared', 'true');
+    }
+    const cleanOwner = options?.ownerId?.trim();
+    if (cleanOwner) {
+      params.set('owner_id', cleanOwner);
+    }
+    const qs = params.toString();
+    const raw = await this.request<unknown>(
+      `/v1/confirmations/active${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
     const root = asRecord(raw);
     const list = Array.isArray(raw)
       ? raw
@@ -1207,7 +1314,7 @@ export class VerificationApiClient {
           : [];
     return list
       .map(normalizeConfirmationGate)
-      .filter((item): item is ConfirmationGate => item !== null);
+      .filter((item): item is SharedConfirmationGate => item !== null);
   }
 
   /** GET /v1/confirmations/{confirmation_id} */
@@ -1232,8 +1339,8 @@ export class VerificationApiClient {
   async decideConfirmation(
     confirmationId: string,
     decision: GateDecision,
-    options?: DecisionRequestOptions
-  ): Promise<ConfirmationDecideResponse> {
+    options?: ExtendedDecisionRequestOptions
+  ): Promise<ConfirmationDecideResponse & { owner_id?: string; decided_by?: string }> {
     const id = confirmationId.trim();
     const canonicalDecision: 'approve' | 'reject' | 'answer' =
       decision === 'answer'
@@ -1247,6 +1354,9 @@ export class VerificationApiClient {
     };
     if (options?.actionId?.trim()) {
       payload.action_id = options.actionId.trim();
+    }
+    if (options?.ownerId?.trim()) {
+      payload.owner_id = options.ownerId.trim();
     }
     if (options?.answer?.trim()) {
       payload.text = options.answer.trim();
@@ -1303,6 +1413,8 @@ export class VerificationApiClient {
         typeof obj.released_at === 'number' || typeof obj.released_at === 'string'
           ? obj.released_at
           : undefined,
+      owner_id: asString(obj.owner_id),
+      decided_by: asString(obj.decided_by),
     };
   }
 
@@ -1600,14 +1712,17 @@ export class VerificationApiClient {
 
   /**
    * Canonical wake / poke / reply for a live agent session (live gateway `auth.imperal.io` / Desktop AgentReplyBox):
-   * `POST /v1/agents/{session_id}/poke` with `{ reason: "user_poke", iid, text?, owner_id? }`.
-   * Passes `owner_id` for cross-account shared agents so gateway verifies `run` capability.
-   * Falls back to `POST /v1/agent/sessions/{session_id}/inject` (when text is given) on 404/405.
+   * 1. `POST /v1/agents/{session_id}/poke` with `{ reason: "user_poke", iid, text?, owner_id? }`.
+   * 2. On 404/405 with text, falls back to `POST /v1/agent/sessions/{session_id}/inject`.
+   * 3. If `/inject` also returns 404/405 (e.g. `chat not found` for conversation-backed remote agents),
+   *    falls back to `POST /v1/conversations/{conversation_id || session_id}/steer`.
+   * Passes `owner_id` for cross-account shared agents so gateway verifies `run`/`steer` capability.
    */
   async pokeAgentSession(
     sessionId: string,
     prompt?: string,
-    ownerId?: string | null
+    ownerId?: string | null,
+    conversationId?: string | null
   ): Promise<AgentPokeResponse> {
     const id = sessionId.trim();
     if (!id) {
@@ -1619,6 +1734,9 @@ export class VerificationApiClient {
         : `p_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const trimmed = prompt?.trim() || '';
     const cleanOwner = typeof ownerId === 'string' ? ownerId.trim() : '';
+    const validOwner = cleanOwner && /^[A-Za-z0-9_-]{1,128}$/.test(cleanOwner) ? cleanOwner : '';
+    const cleanConvId = typeof conversationId === 'string' ? conversationId.trim() : '';
+    const steerTargetId = cleanConvId || id;
     const payload: Record<string, unknown> = {
       reason: 'user_poke',
       iid,
@@ -1626,36 +1744,109 @@ export class VerificationApiClient {
     if (trimmed) {
       payload.text = trimmed;
     }
-    if (cleanOwner && /^[A-Za-z0-9_-]{1,128}$/.test(cleanOwner)) {
-      payload.owner_id = cleanOwner;
+    if (validOwner) {
+      payload.owner_id = validOwner;
     }
-    let raw: unknown;
-    try {
-      raw = await this.request<unknown>(`/v1/agents/${encodeURIComponent(id)}/poke`, {
+    const isRouteOrNotFound = (err: unknown): boolean =>
+      err instanceof VerificationApiError &&
+      (err.status === 404 || err.status === 405 || /not\s*found/i.test(err.message));
+
+    const tryPoke = (targetId: string) =>
+      this.request<unknown>(`/v1/agents/${encodeURIComponent(targetId)}/poke`, {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-    } catch (err) {
-      if (trimmed && err instanceof VerificationApiError && (err.status === 404 || err.status === 405)) {
-        raw = await this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(id)}/inject`, {
-          method: 'POST',
-          body: JSON.stringify({
-            text: trimmed,
-            steer_iid: iid,
-            ...(cleanOwner && /^[A-Za-z0-9_-]{1,128}$/.test(cleanOwner)
-              ? { owner_id: cleanOwner }
-              : {}),
-          }),
-        });
-      } else {
-        throw err;
+
+    const tryInject = (targetId: string) =>
+      this.request<unknown>(`/v1/agent/sessions/${encodeURIComponent(targetId)}/inject`, {
+        method: 'POST',
+        body: JSON.stringify({
+          text: trimmed,
+          steer_iid: iid,
+          ...(validOwner ? { owner_id: validOwner } : {}),
+        }),
+      });
+
+    let raw: unknown;
+    try {
+      raw = await tryPoke(id);
+    } catch (pokeErr) {
+      if (!isRouteOrNotFound(pokeErr)) {
+        throw pokeErr;
+      }
+      let resolvedViaConvPoke = false;
+      if (cleanConvId && cleanConvId !== id) {
+        try {
+          raw = await tryPoke(cleanConvId);
+          resolvedViaConvPoke = true;
+        } catch (convPokeErr) {
+          if (!isRouteOrNotFound(convPokeErr)) {
+            throw convPokeErr;
+          }
+        }
+      }
+      if (!resolvedViaConvPoke) {
+        if (trimmed) {
+          let resolvedViaInject = false;
+          try {
+            raw = await tryInject(id);
+            resolvedViaInject = true;
+          } catch (injectErr) {
+            if (!isRouteOrNotFound(injectErr)) {
+              throw injectErr;
+            }
+            if (cleanConvId && cleanConvId !== id) {
+              try {
+                raw = await tryInject(cleanConvId);
+                resolvedViaInject = true;
+              } catch (convInjectErr) {
+                if (!isRouteOrNotFound(convInjectErr)) {
+                  throw convInjectErr;
+                }
+              }
+            }
+          }
+          if (!resolvedViaInject) {
+            const qs = validOwner ? `?owner_id=${encodeURIComponent(validOwner)}` : '';
+            try {
+              raw = await this.request<unknown>(
+                `/v1/conversations/${encodeURIComponent(steerTargetId)}/steer${qs}`,
+                {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    text: trimmed,
+                    ...(validOwner ? { owner_id: validOwner } : {}),
+                  }),
+                }
+              );
+            } catch (steerErr) {
+              const canFallbackToChatSend =
+                Boolean(cleanConvId) &&
+                steerErr instanceof VerificationApiError &&
+                (steerErr.status === 404 || steerErr.status === 405 || steerErr.status === 409);
+              if (!canFallbackToChatSend) {
+                throw steerErr;
+              }
+              raw = await this.request<unknown>('/v1/chat/send', {
+                method: 'POST',
+                body: JSON.stringify({
+                  text: trimmed,
+                  conversation_id: cleanConvId,
+                  ...(validOwner ? { owner_id: validOwner } : {}),
+                }),
+              });
+            }
+          }
+        } else {
+          throw pokeErr;
+        }
       }
     }
     const obj = asRecord(raw);
     return {
       ok: obj.ok !== false,
-      session_id: asString(obj.session_id) ?? id,
-      status: asString(obj.status),
+      session_id: asString(obj.session_id) ?? asString(obj.conversation_id) ?? id,
+      status: asString(obj.status) ?? (asString(obj.action) === 'steer' ? 'steered' : undefined),
       attach_hint: asString(obj.attach_hint) ?? asString(obj.hint),
     };
   }

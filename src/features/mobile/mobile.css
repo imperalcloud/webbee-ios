@@ -1167,9 +1167,59 @@ html[data-theme='light'] .imp-login-scrim {
   box-shadow: var(--imp-shadow-sm);
 }
 
+.imp-remote-agent-bar--home {
+  border-radius: var(--imp-radius-xl, 16px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-card);
+  box-shadow: var(--imp-shadow-sm);
+  transition: border-color 160ms ease, background 160ms ease;
+}
+
+.imp-remote-agent-bar--home:active {
+  border-color: color-mix(in srgb, var(--imp-color-primary) 55%, var(--imp-color-border-subtle));
+}
+
 .imp-remote-agent-detail {
   border-radius: var(--imp-radius-lg, 12px);
   background: color-mix(in srgb, var(--imp-color-surface-0) 70%, transparent);
+}
+
+.imp-remote-agent-stream {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 22%, var(--imp-color-border-subtle));
+  background: color-mix(in srgb, var(--imp-color-surface-0) 82%, transparent);
+}
+
+.imp-remote-agent-stream-dot {
+  border-radius: var(--imp-radius-full, 9999px);
+  background: var(--imp-color-text-muted);
+}
+
+.imp-remote-agent-stream-dot--primary {
+  background: var(--imp-color-primary);
+}
+
+.imp-remote-agent-stream-dot--danger {
+  background: var(--imp-color-danger);
+}
+
+.imp-remote-agent-open-btn {
+  border-radius: var(--imp-radius-md, 8px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 30%, var(--imp-color-border-subtle));
+  background: color-mix(in srgb, var(--imp-color-primary) 10%, transparent);
+  color: var(--imp-color-primary);
+}
+
+.imp-home-live-agents {
+  max-width: 680px;
+}
+
+.imp-home-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--imp-color-text-muted);
 }
 
 .imp-remote-agent-progress-track {

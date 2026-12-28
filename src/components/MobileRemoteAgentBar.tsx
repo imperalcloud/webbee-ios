@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertCircle,
+  ChevronRight,
   Clock,
   Cloud,
   Cpu,
@@ -30,16 +31,29 @@ import {
 import { canReleaseOnThisDevice } from '../lib/deviceRelease';
 import { formatSurfaceBadge } from '../lib/channelGroups';
 import {
+  canApproveConfirmationGate,
   resolveDesktopAgentName,
   type LiveAgentSession,
 } from '../features/verification/verificationApi';
 
+export interface LiveAgentStreamLine {
+  id: string;
+  kind: 'guide' | 'tool' | 'step' | 'thinking' | 'text';
+  text: string;
+  ok?: boolean;
+}
+
 export interface MobileRemoteAgentBarProps {
   agent: LiveAgentSession;
   isRu: boolean;
+  /** 'bar' = compact banner above composer; 'home-card' = live card on Home (Hub). */
+  variant?: 'bar' | 'home-card';
+  /** Latest live stream steps/guide beats for this agent (mirror/Channel B). */
+  liveLines?: LiveAgentStreamLine[];
   pendingGate?: ConfirmationGate | null;
   poking?: boolean;
   decidingGate?: boolean;
+  onOpenThread?: (agent: LiveAgentSession) => void;
   onWake?: (sessionId: string, ownerId?: string | null) => Promise<void> | void;
   onRefresh?: () => void;
   onShareAgent?: (agent: LiveAgentSession) => void;
@@ -113,9 +127,12 @@ function getAgentMachineLabel(agent: LiveAgentSession, isRu: boolean): string {
 export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   agent,
   isRu,
+  variant = 'bar',
+  liveLines = [],
   pendingGate = null,
   poking = false,
   decidingGate = false,
+  onOpenThread,
   onWake,
   onRefresh,
   onShareAgent,
@@ -123,6 +140,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   onDecideGate,
   onOpenSecurityCenter,
 }) => {
+  const isHomeCard = variant === 'home-card';
   const title = resolveDesktopAgentName(agent);
   const kindMeta = getAgentKindMeta(agent, isRu);
   const machineLabel = getAgentMachineLabel(agent, isRu);
@@ -134,7 +152,9 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   const sharedRoleLabel = formatAccessRoleLabel(agentAccess.role, isRu);
   const canPokeAgent = hasCapability(agentAccess, 'poke') && agent.can_poke !== false;
   const canShareAgent = hasCapability(agentAccess, 'manage_shares');
-  const canApproveGate = hasCapability(agentAccess, 'approve');
+  const canApproveGate =
+    hasCapability(agentAccess, 'approve') &&
+    (!pendingGate || canApproveConfirmationGate(pendingGate));
   const gateChoices = pendingGate ? gateOptions(pendingGate).slice(0, 6) : [];
   const agentChoices = Array.isArray(agent.options) ? agent.options.slice(0, 6) : [];
   const choices = gateChoices.length > 0 ? gateChoices : agentChoices;
@@ -157,6 +177,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
     agent.summary ||
     agent.task ||
     '';
+  const recentLiveLines = liveLines.slice(-3);
   const progressPct =
     typeof agent.progress === 'number' && Number.isFinite(agent.progress)
       ? Math.max(0, Math.min(100, Math.round(agent.progress)))
@@ -184,12 +205,31 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
 
   return (
     <section
-      data-testid="mobile-remote-agent-bar"
+      data-testid={isHomeCard ? `home-live-agent-card-${agent.id}` : 'mobile-remote-agent-bar'}
       aria-label={title}
-      className="imp-remote-agent-bar mx-3 mt-2 mb-1 p-2.5 shrink-0"
+      className={
+        isHomeCard
+          ? 'imp-remote-agent-bar--home p-3 text-left'
+          : 'imp-remote-agent-bar mx-3 mt-2 mb-1 p-2.5 shrink-0'
+      }
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 flex-1">
+        <div
+          className={`min-w-0 flex-1 ${onOpenThread ? 'cursor-pointer' : ''}`}
+          onClick={onOpenThread ? () => onOpenThread(agent) : undefined}
+          role={onOpenThread ? 'button' : undefined}
+          tabIndex={onOpenThread ? 0 : undefined}
+          onKeyDown={
+            onOpenThread
+              ? (e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onOpenThread(agent);
+                  }
+                }
+              : undefined
+          }
+        >
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <span className={`${statusDotClass} shrink-0`} aria-hidden="true" />
             <span className="truncate text-xs font-semibold text-body">{title}</span>
@@ -304,6 +344,42 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
       )}
 
+      {recentLiveLines.length > 0 && (
+        <div
+          data-testid="remote-agent-live-stream"
+          className="imp-remote-agent-stream mt-1.5 px-2.5 py-1.5 space-y-1"
+        >
+          {recentLiveLines.map((line) => (
+            <div
+              key={line.id}
+              className="flex items-start gap-1.5 text-2xs leading-snug min-w-0"
+            >
+              <span
+                aria-hidden="true"
+                className={`mt-1 h-1.5 w-1.5 shrink-0 imp-remote-agent-stream-dot ${
+                  line.ok === false
+                    ? 'imp-remote-agent-stream-dot--danger'
+                    : line.kind === 'guide'
+                      ? 'imp-remote-agent-stream-dot--primary'
+                      : ''
+                }`}
+              />
+              <span
+                className={`min-w-0 flex-1 truncate ${
+                  line.kind === 'guide'
+                    ? 'text-body font-medium'
+                    : line.kind === 'tool'
+                      ? 'font-mono text-muted'
+                      : 'text-muted'
+                }`}
+              >
+                {line.text}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {progressPct !== null && agent.state === 'work' && (
         <div className="mt-1.5 flex items-center gap-2">
           <div className="imp-remote-agent-progress-track h-1.5 flex-1 overflow-hidden">
@@ -316,48 +392,65 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
       )}
 
-      {(pendingGate || choices.length > 0) && (
+      {(pendingGate || choices.length > 0 || (isHomeCard && onOpenThread)) && (
         <div
-          data-testid="remote-agent-pending-gate"
-          className="imp-remote-agent-gate mt-2 p-2 space-y-1.5"
+          data-testid={pendingGate || choices.length > 0 ? 'remote-agent-pending-gate' : undefined}
+          className={
+            pendingGate || choices.length > 0
+              ? 'imp-remote-agent-gate mt-2 p-2 space-y-1.5'
+              : 'mt-2 flex items-center justify-end'
+          }
         >
-          <div className="flex flex-wrap items-center gap-1.5">
-            {pendingGate && onDecideGate && canApproveGate && choices.length > 0 ? (
-              choices.map((choice) => (
-                <Button
-                  key={choice}
-                  size="xs"
-                  variant="primary"
-                  disabled={decidingGate}
-                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'answer', choice)}
-                >
-                  {choice}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 w-full">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pendingGate && onDecideGate && canApproveGate && choices.length > 0 ? (
+                choices.map((choice) => (
+                  <Button
+                    key={choice}
+                    size="xs"
+                    variant="primary"
+                    disabled={decidingGate}
+                    onClick={() => void onDecideGate(pendingGate.confirmation_id, 'answer', choice)}
+                  >
+                    {choice}
+                  </Button>
+                ))
+              ) : pendingGate && onDecideGate && canApproveGate ? (
+                <>
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    disabled={decidingGate || (isPersonOnlyGate && !canReleaseHere)}
+                    onClick={() => void onDecideGate(pendingGate.confirmation_id, 'approve')}
+                  >
+                    {isRu ? 'Подтвердить' : 'Approve'}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="danger"
+                    disabled={decidingGate}
+                    onClick={() => void onDecideGate(pendingGate.confirmation_id, 'reject')}
+                  >
+                    {isRu ? 'Отклонить' : 'Reject'}
+                  </Button>
+                </>
+              ) : null}
+              {onOpenSecurityCenter && pendingGate && (
+                <Button size="xs" variant="ghost" onClick={onOpenSecurityCenter}>
+                  Security Center
                 </Button>
-              ))
-            ) : pendingGate && onDecideGate && canApproveGate ? (
-              <>
-                <Button
-                  size="xs"
-                  variant="primary"
-                  disabled={decidingGate || (isPersonOnlyGate && !canReleaseHere)}
-                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'approve')}
-                >
-                  {isRu ? 'Подтвердить' : 'Approve'}
-                </Button>
-                <Button
-                  size="xs"
-                  variant="danger"
-                  disabled={decidingGate}
-                  onClick={() => void onDecideGate(pendingGate.confirmation_id, 'reject')}
-                >
-                  {isRu ? 'Отклонить' : 'Reject'}
-                </Button>
-              </>
-            ) : null}
-            {onOpenSecurityCenter && pendingGate && (
-              <Button size="xs" variant="ghost" onClick={onOpenSecurityCenter}>
-                Security Center
-              </Button>
+              )}
+            </div>
+            {isHomeCard && onOpenThread && (
+              <button
+                type="button"
+                data-testid={`home-open-agent-thread-${agent.id}`}
+                onClick={() => onOpenThread(agent)}
+                className="imp-remote-agent-open-btn inline-flex items-center gap-1 px-2.5 py-1 text-2xs font-medium transition-opacity active:opacity-80 shrink-0"
+              >
+                <span>{isRu ? 'Открыть тред' : 'Open thread'}</span>
+                <ChevronRight className="h-3 w-3 shrink-0" />
+              </button>
             )}
           </div>
         </div>

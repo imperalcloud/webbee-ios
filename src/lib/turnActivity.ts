@@ -19,6 +19,7 @@ export interface ParsedTurnEvent {
   guideText?: string;
   guidePhase?: string;
   thinkingText?: string;
+  thinkingDelta?: string;
   progressText?: string;
   toolUpdate?: {
     id?: string;
@@ -38,6 +39,24 @@ export interface ParsedTurnEvent {
     summary?: string;
     durationMs?: number;
   };
+}
+
+/**
+ * Resolves the canonical event name for Channel B (`/v1/conversations/{id}/events`),
+ * supporting both named SSE frames (`event: token`) and unnamed `terminal_events`
+ * `data:` frames where the event type lives inside the JSON payload (`data.type`).
+ */
+export function resolveChannelBEventName(
+  eventName: string | undefined,
+  rawData: Record<string, unknown> | undefined
+): string {
+  const explicit = (eventName || '').trim().toLowerCase();
+  if (explicit && explicit !== 'message') {
+    return explicit;
+  }
+  const data = rawData || {};
+  const fromPayload = firstNonEmptyString(data.type, data.event, data.kind).toLowerCase();
+  return fromPayload || explicit || 'message';
 }
 
 function firstNonEmptyString(...values: unknown[]): string {
@@ -133,7 +152,23 @@ export function parseTurnStreamEvent(
     }
   }
 
-  // 2. Thinking / reasoning frames (`event: thinking`)
+  // 2. Thinking / reasoning frames (`event: thinking` or terminal_events `thinking_delta`)
+  if (ev === 'thinking_delta') {
+    const rawDelta =
+      typeof data.delta === 'string'
+        ? data.delta
+        : typeof data.text === 'string'
+          ? data.text
+          : typeof data.thought === 'string'
+            ? data.thought
+            : '';
+    if (rawDelta.length > 0) {
+      result.thinkingDelta = rawDelta;
+      if (!result.phase) result.phase = 'thinking';
+    }
+    return result;
+  }
+
   if (ev === 'thinking' || ev === 'thought' || ev === 'reasoning') {
     const thought = cleanHumanCommentary(
       firstNonEmptyString(data.text, data.thought, data.reasoning, data.message, data.content)
@@ -188,35 +223,46 @@ export function parseTurnStreamEvent(
     return result;
   }
 
-  // 5. Tool call / result frames (`event: tool_call`, `event: tool_result`, or `status` with `tool`)
+  // 5. Tool call / result frames (`event: tool_call`, `tool_use`, `tool_result`, or `status` with `tool`)
   const toolName = firstNonEmptyString(
     data.tool,
     data.tool_name,
     data.function,
     data.name,
-    ev === 'tool_call' || ev === 'tool_result' ? data.action : ''
+    ev === 'tool_call' || ev === 'tool_use' || ev === 'tool_result' ? data.action : ''
   );
-  if (
-    toolName &&
-    (ev === 'tool_call' ||
-      ev === 'tool_result' ||
-      ev === 'tool' ||
-      ev === 'action' ||
-      ev === 'status')
-  ) {
+  const callId = firstNonEmptyString(
+    data.call_id,
+    data.tool_call_id,
+    data.tool_use_id,
+    data.id
+  );
+  const isToolEvent =
+    ev === 'tool_call' ||
+    ev === 'tool_use' ||
+    ev === 'tool_result' ||
+    ev === 'tool' ||
+    ev === 'action';
+  if ((toolName && (isToolEvent || ev === 'status')) || (ev === 'tool_result' && Boolean(callId))) {
     const ok =
       typeof data.ok === 'boolean'
         ? data.ok
         : ev === 'tool_result'
-          ? !data.error
+          ? !data.error && data.is_error !== true
           : undefined;
     const rawReasoning = firstNonEmptyString(data.reasoning, data.thought);
     const reasoning = rawReasoning ? cleanHumanCommentary(rawReasoning) : undefined;
-    const summary = firstNonEmptyString(data.summary, data.detail, data.message, data.error);
-    const output = firstNonEmptyString(data.output, data.result, data.stdout);
+    const rawSummary = firstNonEmptyString(data.summary, data.detail, data.message, data.error);
+    const output = firstNonEmptyString(data.output, data.result, data.stdout, data.content);
+    const summary =
+      rawSummary ||
+      (ev === 'tool_result' && output
+        ? output.length > 240
+          ? `${output.slice(0, 237)}…`
+          : output
+        : '');
     const diff = firstNonEmptyString(data.diff);
     const args = extractRecord(data.args ?? data.arguments ?? data.params ?? data.input);
-    const callId = firstNonEmptyString(data.call_id, data.tool_call_id, data.id);
 
     result.toolUpdate = {
       id: callId || undefined,
@@ -278,6 +324,26 @@ export function applyParsedTurnEvent(
     }
   }
 
+  if (parsed.thinkingDelta) {
+    const last = next[next.length - 1];
+    if (last && last.kind === 'thinking') {
+      next = [...next];
+      next[next.length - 1] = {
+        ...last,
+        text: `${last.text || ''}${parsed.thinkingDelta}`,
+      };
+    } else {
+      next = [
+        ...next,
+        {
+          id: `think_${nowMs}_${next.length}`,
+          kind: 'thinking',
+          text: parsed.thinkingDelta,
+        },
+      ];
+    }
+  }
+
   if (parsed.thinkingText) {
     const last = next[next.length - 1];
     if (!(last && last.kind === 'thinking' && (last.text || '').trim() === parsed.thinkingText)) {
@@ -334,13 +400,14 @@ export function applyParsedTurnEvent(
       (e) =>
         e.kind === 'tool' &&
         ((tu.id && e.id === tu.id) ||
-          (e.tool === tu.tool && e.ok === undefined && tu.ok !== undefined))
+          (Boolean(tu.tool) && e.tool === tu.tool && e.ok === undefined && tu.ok !== undefined))
     );
     if (matchIdx >= 0) {
       const prev = next[matchIdx];
       next = [...next];
       next[matchIdx] = {
         ...prev,
+        tool: prev.tool || tu.tool,
         args: tu.args ?? prev.args,
         ok: tu.ok ?? prev.ok,
         summary: tu.summary ?? prev.summary,
@@ -349,7 +416,7 @@ export function applyParsedTurnEvent(
         reasoning: tu.reasoning ?? prev.reasoning,
         durationMs: tu.durationMs ?? prev.durationMs,
       };
-    } else {
+    } else if (tu.tool) {
       next = [
         ...next,
         {
@@ -496,27 +563,128 @@ export function extractPersistedMessageActivity(msg: {
       ? meta._functions_called
       : Array.isArray(meta.functions_called)
         ? meta.functions_called
-        : [];
+        : Array.isArray(meta.tool_calls)
+          ? meta.tool_calls
+          : Array.isArray(meta.tools)
+            ? meta.tools
+            : [];
     fnList.forEach((fn, idx) => {
+      const fnObj = fn && typeof fn === 'object' ? (fn as Record<string, unknown>) : null;
       const name =
         typeof fn === 'string'
           ? fn.trim()
-          : fn && typeof fn === 'object'
-            ? firstNonEmptyString(
-                (fn as Record<string, unknown>).name,
-                (fn as Record<string, unknown>).tool
-              )
+          : fnObj
+            ? firstNonEmptyString(fnObj.name, fnObj.tool, fnObj.tool_name, fnObj.function)
             : '';
       if (!name) return;
-      if (!entries.some((e) => e.kind === 'tool' && e.tool === name)) {
+      const summary = fnObj
+        ? firstNonEmptyString(fnObj.summary, fnObj.detail, fnObj.message, fnObj.error)
+        : '';
+      const okVal = fnObj && typeof fnObj.ok === 'boolean' ? fnObj.ok : !fnObj?.error;
+      if (!entries.some((e) => e.kind === 'tool' && e.tool === name && (!summary || e.summary === summary))) {
         entries.push({
           id: `hist_tool_${msg.id || 'm'}_${idx}`,
           kind: 'tool',
           tool: name,
-          ok: true,
+          args: fnObj ? extractRecord(fnObj.args ?? fnObj.arguments ?? fnObj.params) : undefined,
+          summary: summary || undefined,
+          output: fnObj ? firstNonEmptyString(fnObj.output, fnObj.result) || undefined : undefined,
+          diff: fnObj ? firstNonEmptyString(fnObj.diff) || undefined : undefined,
+          reasoning: fnObj
+            ? cleanHumanCommentary(firstNonEmptyString(fnObj.reasoning, fnObj.thought)) || undefined
+            : undefined,
+          durationMs: fnObj ? extractDurationMs(fnObj) : undefined,
+          ok: okVal,
         });
       }
     });
+
+    const rawSteps = Array.isArray(meta.steps)
+      ? meta.steps
+      : Array.isArray(meta.activity)
+        ? meta.activity
+        : Array.isArray(meta.turn_steps)
+          ? meta.turn_steps
+          : [];
+    rawSteps.forEach((st, idx) => {
+      if (typeof st === 'string') {
+        const cleaned = cleanHumanCommentary(st);
+        if (cleaned && !entries.some((e) => e.kind === 'step' && e.text === cleaned)) {
+          entries.push({
+            id: `hist_step_${msg.id || 'm'}_${idx}`,
+            kind: 'step',
+            text: cleaned,
+            ok: true,
+          });
+        }
+        return;
+      }
+      const stObj = extractRecord(st);
+      if (!stObj) return;
+      const stKind = firstNonEmptyString(stObj.kind, stObj.type).toLowerCase();
+      if (stKind === 'guide') {
+        pushGuide(stObj, entries.length + idx);
+        return;
+      }
+      if (stKind === 'thinking' || stKind === 'thought' || stKind === 'reasoning') {
+        const thought = cleanHumanCommentary(
+          firstNonEmptyString(stObj.text, stObj.thought, stObj.reasoning, stObj.content)
+        );
+        if (thought && !entries.some((e) => e.kind === 'thinking' && e.text === thought)) {
+          entries.push({
+            id: `hist_think_${msg.id || 'm'}_${idx}`,
+            kind: 'thinking',
+            text: thought,
+          });
+        }
+        return;
+      }
+      const toolName = firstNonEmptyString(stObj.tool, stObj.tool_name, stObj.function);
+      if (toolName || stKind === 'tool') {
+        const tName = toolName || firstNonEmptyString(stObj.name, stObj.label) || 'tool';
+        const summary = firstNonEmptyString(stObj.summary, stObj.detail, stObj.message, stObj.error);
+        if (!entries.some((e) => e.kind === 'tool' && e.tool === tName && (!summary || e.summary === summary))) {
+          entries.push({
+            id: firstNonEmptyString(stObj.id, stObj.call_id) || `hist_step_tool_${msg.id || 'm'}_${idx}`,
+            kind: 'tool',
+            tool: tName,
+            args: extractRecord(stObj.args ?? stObj.arguments ?? stObj.params),
+            summary: summary || undefined,
+            output: firstNonEmptyString(stObj.output, stObj.result) || undefined,
+            diff: firstNonEmptyString(stObj.diff) || undefined,
+            reasoning: cleanHumanCommentary(firstNonEmptyString(stObj.reasoning, stObj.thought)) || undefined,
+            durationMs: extractDurationMs(stObj),
+            ok: typeof stObj.ok === 'boolean' ? stObj.ok : !stObj.error,
+          });
+        }
+        return;
+      }
+      const label = cleanHumanCommentary(
+        firstNonEmptyString(stObj.text, stObj.title, stObj.label, stObj.summary, stObj.message)
+      );
+      if (label && !entries.some((e) => e.kind === 'step' && e.text === label)) {
+        entries.push({
+          id: firstNonEmptyString(stObj.id, stObj.step_id) || `hist_step_${msg.id || 'm'}_${idx}`,
+          kind: 'step',
+          text: label,
+          summary: firstNonEmptyString(stObj.summary, stObj.detail) || undefined,
+          durationMs: extractDurationMs(stObj),
+          ok: typeof stObj.ok === 'boolean' ? stObj.ok : !stObj.error,
+          phase: firstNonEmptyString(stObj.phase) || undefined,
+        });
+      }
+    });
+
+    const rawThinking = cleanHumanCommentary(
+      firstNonEmptyString(meta.thinking, meta.thought, meta.reasoning)
+    );
+    if (rawThinking && !entries.some((e) => e.kind === 'thinking' && e.text === rawThinking)) {
+      entries.push({
+        id: `hist_think_${msg.id || 'm'}_meta`,
+        kind: 'thinking',
+        text: rawThinking,
+      });
+    }
   }
 
   return entries;

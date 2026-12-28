@@ -98,11 +98,10 @@ function agentDisplayName(agent: LiveAgentSession): string {
 }
 
 /**
- * Canonical Mobile Workspace Sidebar (1:1 parity with Webbee Desktop's DesktopWorkspaceSidebar
- * Vlad v4 using `@imperal/ui-kit/workspace` primitives):
+ * Canonical Mobile Workspace Sidebar (1:1 parity with Webbee Desktop):
  *   Header: Start new + Search (opens WorkspaceSearchModal)
- *   3 Core Mobile Sections: Chats, Agents (strictly unassigned), Projects (with nested agent & chat subgroups)
- *   (Routines/Automations and Orchestra intentionally hidden on mobile until mobile rollout)
+ *   2 Core Mobile Sections: Projects (on top, with nested chats & agents) -> Unified Chats
+ *   (regular chats + unassigned agents distinguished by icon & live status, zero duplicates).
  */
 export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   open,
@@ -140,10 +139,9 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
   sharedWithMeCount = 0,
   onOpenSecurityCenter,
 }) => {
-  const [sectionsOpen, setSectionsOpen] = useState<Record<'chats' | 'agents' | 'projects', boolean>>({
-    chats: true,
-    agents: true,
+  const [sectionsOpen, setSectionsOpen] = useState<Record<'chats' | 'projects', boolean>>({
     projects: true,
+    chats: true,
   });
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
@@ -245,9 +243,10 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
         matchedProjectId = ag.project_id;
       }
 
-      // 3. Conversation project assignment
+      // 3. Conversation project assignment (local convProjectMap OR server conv.project_id)
       if (!matchedProjectId && ag.conversation_id) {
-        const mapped = convProjectMap[ag.conversation_id];
+        const matchedConv = conversations.find((c) => c.id === ag.conversation_id);
+        const mapped = convProjectMap[ag.conversation_id] || matchedConv?.project_id || null;
         if (mapped && validProjectIds.has(mapped)) {
           matchedProjectId = mapped;
         }
@@ -277,7 +276,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
       }
     }
     return { agentsByProject: byProject, agentAssignedProjectById: assignedMap };
-  }, [uniqueLiveAgents, projects, convProjectMap, agentProjectMap, validProjectIds]);
+  }, [uniqueLiveAgents, projects, conversations, convProjectMap, agentProjectMap, validProjectIds]);
 
   // Strictly ONLY unassigned agents appear in the top-level Agents section (zero duplicates with Projects)
   const unassignedAgents = useMemo(() => {
@@ -320,7 +319,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           id: `agent:${ag.id}`,
           name,
           kind: 'agent',
-          source: projName || tx('workspace.sidebar.section.agents'),
+          source: projName || tx('workspace.sidebar.section.chats'),
           subtitle: sub || undefined,
         });
       }
@@ -328,7 +327,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     return out;
   }, [searchQuery, projects, sortedConversations, convProjectMap, uniqueLiveAgents, agentAssignedProjectById, isRu]);
 
-  const toggleSection = (key: 'chats' | 'agents' | 'projects') => {
+  const toggleSection = (key: 'chats' | 'projects') => {
     setSectionsOpen((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
@@ -514,22 +513,59 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     );
   };
 
-  const ownUnassignedConvs = useMemo(
-    () => unassignedConversations.filter((c) => !isSharedInResource(c)),
-    [unassignedConversations]
-  );
-  const sharedUnassignedConvs = useMemo(
-    () => unassignedConversations.filter((c) => isSharedInResource(c)),
-    [unassignedConversations]
-  );
-  const ownUnassignedAgents = useMemo(
-    () => unassignedAgents.filter((ag) => !isSharedInResource(ag)),
-    [unassignedAgents]
-  );
-  const sharedUnassignedAgents = useMemo(
-    () => unassignedAgents.filter((ag) => isSharedInResource(ag)),
-    [unassignedAgents]
-  );
+  type UnifiedChatRowItem =
+    | { kind: 'chat'; sortKey: number; pinned: boolean; conv: ConversationSummary }
+    | { kind: 'agent'; sortKey: number; pinned: boolean; agent: LiveAgentSession };
+
+  const mergeUnifiedChatItems = (
+    convs: ConversationSummary[],
+    agents: LiveAgentSession[],
+    pinSet: Set<string>
+  ): UnifiedChatRowItem[] => {
+    const items: UnifiedChatRowItem[] = [];
+    for (const conv of convs) {
+      const ts = Date.parse(conv.updated_at || '') || 0;
+      items.push({
+        kind: 'chat',
+        sortKey: ts,
+        pinned: Boolean(conv.pinned) || pinSet.has(conv.id),
+        conv,
+      });
+    }
+    for (const agent of agents) {
+      const rawSec = agent.moved_at ?? agent.updatedAt ?? 0;
+      const ts = rawSec > 1e12 ? rawSec : rawSec * 1000;
+      const isUrgent = agent.state === 'work' || agent.state === 'wait';
+      items.push({
+        kind: 'agent',
+        sortKey: ts,
+        pinned: isUrgent,
+        agent,
+      });
+    }
+    return items.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return b.sortKey - a.sortKey;
+    });
+  };
+
+  const ownUnifiedChats = useMemo(() => {
+    const pinSet = new Set(pinnedIds);
+    return mergeUnifiedChatItems(
+      unassignedConversations.filter((c) => !isSharedInResource(c)),
+      unassignedAgents.filter((ag) => !isSharedInResource(ag)),
+      pinSet
+    );
+  }, [unassignedConversations, unassignedAgents, pinnedIds]);
+
+  const sharedUnifiedChats = useMemo(() => {
+    const pinSet = new Set(pinnedIds);
+    return mergeUnifiedChatItems(
+      unassignedConversations.filter((c) => isSharedInResource(c)),
+      unassignedAgents.filter((ag) => isSharedInResource(ag)),
+      pinSet
+    );
+  }, [unassignedConversations, unassignedAgents, pinnedIds]);
   const ownProjects = useMemo(
     () => projects.filter((p) => !isSharedInResource(p)),
     [projects]
@@ -634,21 +670,15 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               <span>{isRu ? 'Файлы проекта' : 'Project files'}</span>
             </button>
           )}
-          {projAgents.length > 0 && (
-            <>
-              <WorkspaceSubgroupHeader label={tx('workspace.sidebar.subgroup.agent')} />
-              {projAgents.map((ag) => renderAgentRow(ag))}
-            </>
-          )}
-          {projConvs.length > 0 && (
-            <>
-              <WorkspaceSubgroupHeader label={tx('workspace.sidebar.subgroup.chat')} />
-              {projConvs.map((conv) => renderChatRow(conv))}
-            </>
-          )}
-          {projAgents.length === 0 && projConvs.length === 0 && (
-            <div className="imp-ws-empty">{tx('workspace.sidebar.empty_section')}</div>
-          )}
+          {(() => {
+            const projItems = mergeUnifiedChatItems(projConvs, projAgents, new Set(pinnedIds));
+            if (projItems.length === 0) {
+              return <div className="imp-ws-empty">{tx('workspace.sidebar.empty_section')}</div>;
+            }
+            return projItems.map((item) =>
+              item.kind === 'agent' ? renderAgentRow(item.agent) : renderChatRow(item.conv)
+            );
+          })()}
         </WorkspaceProjectRow>
       </div>
     );
@@ -711,53 +741,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               </div>
             )}
 
-            {/* 1. Chats */}
-            <WorkspaceSidebarSection
-              id="chats"
-              title={tx('workspace.sidebar.section.chats')}
-              open={sectionsOpen.chats}
-              onToggle={() => toggleSection('chats')}
-              onAdd={() => {
-                onNewChat(null);
-                onClose();
-              }}
-              addLabel={tx('workspace.sidebar.add_chat')}
-              emptyLabel={tx('workspace.sidebar.empty_section')}
-              data-testid="chat-history-section"
-            >
-              {ownUnassignedConvs.map((conv) => renderChatRow(conv))}
-              {sharedUnassignedConvs.length > 0 && (
-                <>
-                  <WorkspaceSubgroupHeader
-                    label={isRu ? 'Расшарены мне' : 'Shared with me'}
-                  />
-                  {sharedUnassignedConvs.map((conv) => renderChatRow(conv))}
-                </>
-              )}
-            </WorkspaceSidebarSection>
-
-            {/* 2. Agents */}
-            <WorkspaceSidebarSection
-              id="agents"
-              title={tx('workspace.sidebar.section.agents')}
-              open={sectionsOpen.agents}
-              onToggle={() => toggleSection('agents')}
-              divider
-              emptyLabel={tx('workspace.sidebar.empty_section')}
-              data-testid="sidebar-live-agents-section"
-            >
-              {ownUnassignedAgents.map((ag) => renderAgentRow(ag))}
-              {sharedUnassignedAgents.length > 0 && (
-                <>
-                  <WorkspaceSubgroupHeader
-                    label={isRu ? 'Общие агенты' : 'Shared agents'}
-                  />
-                  {sharedUnassignedAgents.map((ag) => renderAgentRow(ag))}
-                </>
-              )}
-            </WorkspaceSidebarSection>
-
-            {/* 3. Projects */}
+            {/* 1. Projects (always on top, canonical parity with Webbee Desktop) */}
             <WorkspaceSidebarSection
               id="projects"
               title={tx('workspace.sidebar.section.projects')}
@@ -765,7 +749,6 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
               onToggle={() => toggleSection('projects')}
               onAdd={onCreateProject}
               addLabel={tx('workspace.sidebar.add_project')}
-              divider
               emptyLabel={tx('workspace.sidebar.empty_projects')}
               data-testid="chat-projects-bar"
             >
@@ -776,6 +759,36 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                     label={isRu ? 'Общие проекты' : 'Shared projects'}
                   />
                   {sharedProjects.map((proj) => renderProjectRow(proj))}
+                </>
+              )}
+            </WorkspaceSidebarSection>
+
+            {/* 2. Unified Chats (regular chats + unassigned agents distinguished by icon & live status) */}
+            <WorkspaceSidebarSection
+              id="chats"
+              title={tx('workspace.sidebar.section.chats')}
+              open={sectionsOpen.chats}
+              onToggle={() => toggleSection('chats')}
+              onAdd={() => {
+                onNewChat(null);
+                onClose();
+              }}
+              addLabel={tx('workspace.sidebar.add_chat')}
+              divider
+              emptyLabel={tx('workspace.sidebar.empty_section')}
+              data-testid="chat-history-section"
+            >
+              {ownUnifiedChats.map((item) =>
+                item.kind === 'agent' ? renderAgentRow(item.agent) : renderChatRow(item.conv)
+              )}
+              {sharedUnifiedChats.length > 0 && (
+                <>
+                  <WorkspaceSubgroupHeader
+                    label={isRu ? 'Расшарены мне' : 'Shared with me'}
+                  />
+                  {sharedUnifiedChats.map((item) =>
+                    item.kind === 'agent' ? renderAgentRow(item.agent) : renderChatRow(item.conv)
+                  )}
                 </>
               )}
             </WorkspaceSidebarSection>
@@ -1124,7 +1137,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
                       void onAssignAgentProject(ag, null);
                     }}
                   >
-                    <span>{isRu ? 'Без проекта (в Agents)' : 'Unassigned (in Agents)'}</span>
+                    <span>{isRu ? 'Без проекта (в Чатах)' : 'Unassigned (in Chats)'}</span>
                   </button>
                   {writableProjects.map((p) => (
                     <button

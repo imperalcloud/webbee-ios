@@ -358,11 +358,14 @@ export interface ConversationControlPayload {
   turn_id?: string | null;
   surface?: string;
   owner_id?: string | null;
+  client_msg_id?: string | null;
 }
 
 export interface ConversationSteerPayload {
   text: string;
   owner_id?: string | null;
+  surface?: string;
+  client_msg_id?: string | null;
 }
 
 export interface ConversationControlResponse {

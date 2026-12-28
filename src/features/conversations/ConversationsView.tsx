@@ -80,7 +80,7 @@ import {
 import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
 import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel } from '../../components/MobileComposerIsland';
 import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar';
-import { MobileRemoteAgentBar } from '../../components/MobileRemoteAgentBar';
+import { MobileRemoteAgentBar, type LiveAgentStreamLine } from '../../components/MobileRemoteAgentBar';
 import { MobileShareAccessSheet, type MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
 import { MobileSharedWithMeSheet } from '../../components/MobileSharedWithMeSheet';
 import { MobileProjectFilesSheet } from '../../components/MobileProjectFilesSheet';
@@ -92,7 +92,7 @@ import {
   resolveCrossAccountOwnerId,
   resolveResourceAccess,
 } from '../../lib/access';
-import { cleanRemoteAgentMessage } from '../../lib/remoteAgentMessages';
+import { coalesceConversationFeedMessages } from '../../lib/remoteAgentMessages';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
 import { chargedLineOf } from '../../lib/turnUsage';
@@ -102,6 +102,7 @@ import {
   formatTurnPhaseLabel,
   mergeActivityEntries,
   parseTurnStreamEvent,
+  resolveChannelBEventName,
   type ActivityGroupEntry,
 } from '../../lib/turnActivity';
 import {
@@ -147,6 +148,7 @@ import type {
 } from '../../types';
 
 export interface ConversationsViewProps {
+  currentUserId?: string | null;
   userName?: string;
   userBalance?: number;
   settings?: DesktopSettings;
@@ -417,6 +419,7 @@ function blobToBase64(blob: Blob): Promise<string> {
 }
 
 export const ConversationsView: React.FC<ConversationsViewProps> = ({
+  currentUserId = null,
   userName = '',
   userBalance,
   settings: propSettings,
@@ -469,12 +472,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const selectedConvRef = useRef<ConversationSummary | null>(null);
   selectedConvRef.current = selectedConv;
+  const observedAgentRef = useRef<LiveAgentSession | null>(null);
+  const handlePokeSidebarAgentRef = useRef<
+    ((agentId: string, prompt?: string, explicitOwnerId?: string | null) => Promise<void>) | null
+  >(null);
   const messagesRef = useRef<ConversationMessage[]>([]);
   messagesRef.current = messages;
   const sendingRef = useRef(false);
   const activeAssistantMsgIdRef = useRef<string | null>(null);
   const outboxDrainingRef = useRef(false);
   const remoteStreamAccumRef = useRef<string>('');
+  const remoteActivityRef = useRef<ActivityGroupEntry[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(initialSidebarOpen);
   const [composerMode, setComposerMode] = useState<MobileComposerMode>('default');
   const [composerModel, setComposerModel] = useState<MobileComposerModel>('auto');
@@ -483,9 +491,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Live streaming turn state
+  // Live streaming turn state (local sending + cross-device/remote Channel B live stream)
   const [sending, setSending] = useState(false);
   sendingRef.current = sending;
+  const [remoteStreaming, setRemoteStreaming] = useState(false);
   const [chatQueue, setChatQueue] = useState<Array<{ id: string; text: string; createdAt: number }>>([]);
   const drainingChatQueueRef = useRef(false);
   const [typingPhase, setTypingPhase] = useState<string | null>(null);
@@ -496,6 +505,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [liveActions, setLiveActions] = useState<TurnActionItem[]>([]);
   const [liveActivityEntries, setLiveActivityEntries] = useState<ActivityGroupEntry[]>([]);
   const [turnActivityByMsgId, setTurnActivityByMsgId] = useState<Record<string, ActivityGroupEntry[]>>({});
+  const [agentLiveStreams, setAgentLiveStreams] = useState<Record<string, LiveAgentStreamLine[]>>({});
   const [lastTurnActions, setLastTurnActions] = useState<TurnActionItem[]>([]);
   const [lastTurnChips, setLastTurnChips] = useState<NextStepChip[]>([]);
   const [turnCreditsUsed, setTurnCreditsUsed] = useState<number | null>(null);
@@ -664,14 +674,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setLoadingList(false);
       return;
     }
-    setLoadingList(true);
     setError(null);
     try {
       const raw = await invokeCommand<RoomGroup[] | RoomsSnapshot>('list_rooms_and_conversations');
       const ownList = Array.isArray(raw)
         ? raw.flatMap((r) => r.conversations || [])
         : raw?.conversations || [];
-      const sharedList = await api.listSharedConversations(100).catch(() => []);
+      // In Tauri, Rust list_rooms_and_conversations already fetches /v1/conversations and /v1/conversations/shared in parallel.
+      const sharedList = isTauriEnvironment()
+        ? []
+        : await api.listSharedConversations(100).catch(() => []);
       const list = [...ownList, ...sharedList];
 
       const dedup = new Map<string, ConversationSummary>();
@@ -680,8 +692,21 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         const prev = dedup.get(item.id);
         if (!prev) {
           dedup.set(item.id, item);
-        } else if (!prev.owner_id && item.owner_id) {
-          dedup.set(item.id, { ...prev, ...item });
+        } else {
+          dedup.set(item.id, {
+            ...prev,
+            ...item,
+            owner_id: item.owner_id || prev.owner_id || null,
+            owner_label: item.owner_label || prev.owner_label || null,
+            access: item.access ?? prev.access ?? null,
+            my_role: item.my_role || prev.my_role || null,
+            my_right: item.my_right || prev.my_right || null,
+            direction: item.direction || prev.direction || null,
+            via: item.via || prev.via || null,
+            share_id: item.share_id || prev.share_id || null,
+            project_id: item.project_id || prev.project_id || null,
+            shared: Boolean(item.shared || prev.shared),
+          });
         }
       }
       const sorted = sortConversationsCanonical(Array.from(dedup.values()));
@@ -781,9 +806,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         api.listSharedWithMe(),
       ]);
       if (res.ok) {
-        setCloudShares(
-          res.shares.filter((s) => !s.revoked && s.status !== 'revoked' && s.status !== 'expired')
+        const activeShares = res.shares.filter(
+          (s) => !s.revoked && s.status !== 'revoked' && s.status !== 'expired'
         );
+        setCloudShares(activeShares);
+        void localStore.replaceEntityCache('cloud_shares', activeShares);
       }
       if (swm.ok) {
         setSharedWithMeCount(swm.items.length);
@@ -846,8 +873,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               ? `Агент назначен в «${targetProj?.name || 'проект'}»`
               : `Agent assigned to “${targetProj?.name || 'project'}”`
             : isRu
-              ? 'Агент перенесён в Agents'
-              : 'Agent moved to Agents'
+              ? 'Агент перенесён в Чаты'
+              : 'Agent moved to Chats'
         );
         return;
       }
@@ -882,8 +909,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               ? `Агент назначен в «${targetProj?.name || 'проект'}»`
               : `Agent assigned to “${targetProj?.name || 'project'}”`
             : isRu
-              ? 'Агент перенесён в Agents'
-              : 'Agent moved to Agents'
+              ? 'Агент перенесён в Чаты'
+              : 'Agent moved to Chats'
         );
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -969,6 +996,58 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return counts;
   }, [cloudShares, projectMemberCounts]);
 
+  /**
+   * Resolves the canonical cross-account `owner_id` for a conversation or agent,
+   * inheriting from its parent shared project or active incoming share when the
+   * child conversation row lacks an explicit owner_id.
+   */
+  const resolveThreadOwnerId = useCallback(
+    (conv?: ConversationSummary | null, agent?: LiveAgentSession | null): string | null => {
+      const fromConv = resolveCrossAccountOwnerId(conv);
+      if (fromConv) return fromConv;
+      const fromAgent = resolveCrossAccountOwnerId(agent);
+      if (fromAgent) return fromAgent;
+      const pid =
+        conv?.project_id ||
+        (conv?.id ? projectsStateRef.current.convProjectMap[conv.id] : undefined) ||
+        agent?.project_id ||
+        null;
+      if (pid) {
+        const proj = projectsStateRef.current.projects.find((p) => p.id === pid);
+        const fromProj = resolveCrossAccountOwnerId(proj);
+        if (fromProj) return fromProj;
+        if (proj?.shared && typeof proj.owner_id === 'string' && proj.owner_id.trim()) {
+          return proj.owner_id.trim();
+        }
+      }
+      // Fallback to active incoming share grants (covers chats inside shared projects before backend attaches access.owner_id)
+      const matchingShare = cloudShares.find((s) => {
+        if (s.revoked || s.status === 'revoked' || s.status === 'expired') return false;
+        if (s.direction === 'outgoing') return false;
+        if (conv?.id && s.resource_type === 'conversation' && s.resource_id === conv.id) return true;
+        if (pid && s.resource_type === 'project' && s.resource_id === pid) return true;
+        if (agent?.id && s.resource_type === 'agent' && s.resource_id === agent.id) return true;
+        return false;
+      });
+      if (matchingShare) {
+        const shareOwner =
+          (typeof matchingShare.owner_id === 'string' && matchingShare.owner_id.trim()) ||
+          (typeof matchingShare.granted_by === 'string' && matchingShare.granted_by.trim()) ||
+          (typeof matchingShare.access?.owner_id === 'string' && matchingShare.access.owner_id.trim()) ||
+          '';
+        if (shareOwner) return shareOwner;
+      }
+      if (conv?.shared && typeof conv.owner_id === 'string' && conv.owner_id.trim()) {
+        return conv.owner_id.trim();
+      }
+      if (agent?.shared && typeof agent.owner_id === 'string' && agent.owner_id.trim()) {
+        return agent.owner_id.trim();
+      }
+      return null;
+    },
+    [cloudShares]
+  );
+
   const loadMessages = useCallback(async (convId: string, ownerId?: string | null, silent = false) => {
     if (isPreviewRuntime()) {
       const now = Date.now();
@@ -1037,24 +1116,42 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       setError(null);
     }
     try {
-      // 2. Channel C incremental delta catch-up (`after_seq`) when local SQLite already has history
-      const afterSeqParam = localMaxSeq > 0 ? localMaxSeq : null;
-      const list = isTauriEnvironment()
-        ? await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
-            conversation_id: convId,
-            limit: 100,
-            owner_id: cleanOwner,
-            ...(afterSeqParam ? { after_seq: afterSeqParam } : {}),
-          })
-        : await api.getConversationMessages(
-            convId,
-            100,
-            cleanOwner,
-            afterSeqParam ? { after_seq: afterSeqParam } : undefined
-          );
+      // 2. Channel C incremental delta catch-up (`after_seq`) ONLY when local SQLite actually hydrated messages
+      const afterSeqParam = hydratedFromCache && localMaxSeq > 0 ? localMaxSeq : null;
+      const fetchMessagesWithOwner = async (targetOwner: string | null) =>
+        isTauriEnvironment()
+          ? await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
+              conversation_id: convId,
+              limit: 100,
+              owner_id: targetOwner,
+              ...(afterSeqParam ? { after_seq: afterSeqParam } : {}),
+            })
+          : await api.getConversationMessages(
+              convId,
+              100,
+              targetOwner,
+              afterSeqParam ? { after_seq: afterSeqParam } : undefined
+            );
+
+      let effectiveOwner = cleanOwner;
+      let list: ConversationMessage[];
+      try {
+        list = await fetchMessagesWithOwner(effectiveOwner);
+      } catch (primaryErr) {
+        const errText = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        const isNotFoundOrForbidden = /\b(403|404)\b|not\s*found|forbidden/i.test(errText);
+        if (!isNotFoundOrForbidden) throw primaryErr;
+        // Fallback for shared-project chats: if owner_id was missing or mismatched, retry with alternate owner scope
+        const fallbackOwner = effectiveOwner
+          ? null
+          : resolveThreadOwnerId(selectedConvRef.current, null);
+        if (fallbackOwner === effectiveOwner) throw primaryErr;
+        effectiveOwner = fallbackOwner;
+        list = await fetchMessagesWithOwner(effectiveOwner);
+      }
       const incoming = Array.isArray(list) ? list : [];
       if (incoming.length > 0) {
-        void localStore.upsertMessages(convId, incoming, cleanOwner);
+        void localStore.upsertMessages(convId, incoming, effectiveOwner);
       }
       if (afterSeqParam) {
         if (incoming.length > 0) {
@@ -1071,7 +1168,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         if (typeof m.seq === 'number' && m.seq > nextMaxSeq) nextMaxSeq = m.seq;
       }
       if (nextMaxSeq > 0) {
-        void localStore.markRead(convId, cleanOwner, nextMaxSeq);
+        void localStore.markRead(convId, effectiveOwner, nextMaxSeq);
       }
     } catch (err) {
       if (silent || hydratedFromCache) return;
@@ -1088,17 +1185,18 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setLoadingMessages(false);
       }
     }
-  }, [isRu]);
+  }, [isRu, resolveThreadOwnerId]);
 
   // 0 ms Cold-Start Hydration from Local-First SQLite before network completes
   useEffect(() => {
     if (isPreviewRuntime() || !isTauriEnvironment()) return;
     let cancelled = false;
     void (async () => {
-      const [cachedConvs, cachedProjects, cachedSwm] = await Promise.all([
-        localStore.listConversations(false),
+      const [cachedConvs, cachedProjects, cachedSwm, cachedShares] = await Promise.all([
+        localStore.listConversations(false, currentUserId),
         localStore.getEntityCache<ChatProject>('projects'),
         localStore.getEntityCache<SharedWithMeItem>('shared_with_me'),
+        localStore.getEntityCache<CentralShareGrant>('cloud_shares'),
       ]);
       if (cancelled) return;
       if (cachedConvs.length > 0) {
@@ -1123,6 +1221,9 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       }
       if (cachedSwm.length > 0) {
         setSharedWithMeCount((prev) => (prev > 0 ? prev : cachedSwm.length));
+      }
+      if (cachedShares.length > 0) {
+        setCloudShares((prev) => (prev.length > 0 ? prev : cachedShares));
       }
     })();
     return () => {
@@ -1187,17 +1288,13 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         skipNextLoadForConvIdRef.current = null;
         return;
       }
-      if (selectedConv.room_id === 'agent' && selectedConv.surface === 'agent') {
-        setMessages([]);
-        setError(null);
-        return;
-      }
-      void loadMessages(selectedConv.id, selectedConv.owner_id ?? null);
+      const effectiveOwner = resolveThreadOwnerId(selectedConv);
+      void loadMessages(selectedConv.id, effectiveOwner);
     } else {
       setMessages([]);
       setError(null);
     }
-  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.room_id, selectedConv?.surface, loadMessages]);
+  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.project_id, loadMessages, resolveThreadOwnerId]);
 
   useEffect(() => {
     if (newChatSignal > 0) {
@@ -1276,12 +1373,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, []);
 
   // Channel B — Active Thread Live SSE: GET /v1/conversations/{id}/events
+  // + Live coding-remote mirror stream (`hub_coding_remote_mirror`) for active coding/terminal/cloud agents
   useEffect(() => {
     if (isPreviewRuntime() || !isTauriEnvironment()) return;
     const convId = selectedConv?.id?.trim();
     if (!convId || isDraftConversationId(convId)) return;
-    if (selectedConv?.room_id === 'agent' && selectedConv?.surface === 'agent') return;
-    const cleanOwner = selectedConv?.owner_id?.trim() || null;
+    const cleanOwner = resolveThreadOwnerId(selectedConv);
 
     let disposed = false;
     let sawDisconnect = false;
@@ -1291,8 +1388,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     void (async () => {
       const offFrame = await listenEvent<ConversationStreamFrame>('conversation_events_frame', (frame) => {
         if (disposed || !frame || frame.conversation_id !== convId) return;
-        const ev = (frame.event || '').trim();
         const data = (frame.data && typeof frame.data === 'object' ? frame.data : {}) as Record<string, unknown>;
+        const ev = resolveChannelBEventName(frame.event, data);
+
+        if (ev === 'session_revoked' || ev === 'stream_revoked') {
+          void localStore.stopConversationEventsStream(convId);
+          setRemoteStreaming(false);
+          setStreamingText('');
+          setLiveActivityEntries([]);
+          setTypingPhase(null);
+          return;
+        }
 
         if (ev === 'access_revoked') {
           void localStore.purgeRevoked('conversation', convId, cleanOwner);
@@ -1316,7 +1422,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           return;
         }
 
-        if (ev === 'user_message') {
+        if (ev === 'user_message' || ev === 'user') {
           const parsed = parseChannelBUserMessage(data);
           if (parsed) {
             setMessages((prev) => mergeMessagesCanonical(prev, [parsed]));
@@ -1337,18 +1443,81 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           (!frameAsstId || !activeAssistantMsgIdRef.current || frameAsstId === activeAssistantMsgIdRef.current);
         if (ownedLocally) return;
 
-        if (ev === 'token') {
+        if (ev === 'token' || ev === 'text_delta' || ev === 'delta' || ev === 'assistant_delta') {
           const delta = String(data.delta ?? data.text ?? '');
           if (delta) {
+            setRemoteStreaming(true);
             remoteStreamAccumRef.current += delta;
             setStreamingText(remoteStreamAccumRef.current);
           }
-        } else if (ev === 'status' || ev === 'thinking') {
-          const phase = typeof data.phase === 'string' ? data.phase : ev;
-          setTypingPhase(phase);
-        } else if (ev === 'done' || ev === 'error') {
+        } else if (
+          ev === 'status' ||
+          ev === 'thinking' ||
+          ev === 'thinking_delta' ||
+          ev === 'guide' ||
+          ev === 'progress' ||
+          ev === 'tool_call' ||
+          ev === 'tool_use' ||
+          ev === 'tool_result' ||
+          ev === 'step' ||
+          ev === 'step_started' ||
+          ev === 'step_finished'
+        ) {
+          setRemoteStreaming(true);
+          const parsedAct = parseTurnStreamEvent(ev, data);
+          if (parsedAct.phase) {
+            setTypingPhase(parsedAct.phase);
+          } else if (ev === 'status' || ev === 'thinking' || ev === 'thinking_delta') {
+            setTypingPhase(typeof data.phase === 'string' ? data.phase : ev === 'thinking_delta' ? 'thinking' : ev);
+          }
+          const { next: nextEntries } = applyParsedTurnEvent(remoteActivityRef.current, parsedAct);
+          if (nextEntries !== remoteActivityRef.current) {
+            remoteActivityRef.current = nextEntries;
+            setLiveActivityEntries(nextEntries);
+          }
+        } else if (ev === 'done' || ev === 'turn_done' || ev === 'error') {
+          const finalText = (
+            typeof data.content === 'string'
+              ? data.content
+              : typeof data.text === 'string'
+                ? data.text
+                : remoteStreamAccumRef.current
+          ).trim();
+          const finalAsstId =
+            frameAsstId ||
+            (typeof data.message_id === 'string' ? data.message_id : null) ||
+            (typeof data.id === 'string' ? data.id : null) ||
+            (frame.id ? `turn_${frame.id}` : null);
+          const completedSteps = remoteActivityRef.current;
+          const isSuccessDone = ev === 'done' || ev === 'turn_done';
+          if (isSuccessDone && finalAsstId && completedSteps.length > 0) {
+            setTurnActivityByMsgId((prev) => ({ ...prev, [finalAsstId]: completedSteps }));
+          }
+          if (isSuccessDone && finalText) {
+            const msgId = finalAsstId || `turn_${Date.now()}`;
+            const doneMsg: ConversationMessage = {
+              id: msgId,
+              role: 'assistant',
+              content: finalText,
+              created_at:
+                typeof data.ts === 'string' && data.ts.trim() ? data.ts : new Date().toISOString(),
+              surface: typeof data.surface === 'string' ? data.surface : undefined,
+              seq:
+                typeof data.seq === 'number'
+                  ? data.seq
+                  : typeof data.assistant_seq === 'number'
+                    ? data.assistant_seq
+                    : null,
+              optimistic_state: 'sent',
+            };
+            setMessages((prev) => mergeMessagesCanonical(prev, [doneMsg]));
+            void localStore.upsertMessages(convId, [doneMsg], cleanOwner);
+          }
           remoteStreamAccumRef.current = '';
+          remoteActivityRef.current = [];
+          setRemoteStreaming(false);
           setStreamingText('');
+          setLiveActivityEntries([]);
           setTypingPhase(null);
           void loadMessages(convId, cleanOwner, true);
         }
@@ -1358,6 +1527,128 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         return;
       }
       offs.push(offFrame);
+
+      // Live coding-remote mirror stream (terminal/desktop/cloud coding agent real-time full thread + guide & steps)
+      const offMirror = await listenEvent<{ session_id?: string | null; data?: Record<string, unknown> }>(
+        'hub_coding_remote_mirror',
+        (payload) => {
+          if (disposed || !payload) return;
+          const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<string, unknown>;
+          const sid =
+            (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
+            (typeof data.session_id === 'string' && data.session_id.trim()) ||
+            (typeof data.conversation_id === 'string' && data.conversation_id.trim()) ||
+            '';
+          const matchesActive =
+            Boolean(sid) &&
+            (sid === convId ||
+              (selectedAgentId && sid === selectedAgentId));
+          if (!matchesActive) return;
+
+          const rawKind = String(data.kind ?? data.event ?? data.type ?? '').trim().toLowerCase();
+
+          // Mirror user message injected from another surface / owner terminal
+          if (rawKind === 'user' || rawKind === 'user_message') {
+            const parsedUser = parseChannelBUserMessage(data);
+            if (parsedUser) {
+              setMessages((prev) => mergeMessagesCanonical(prev, [parsedUser]));
+              void localStore.upsertMessages(convId, [parsedUser], cleanOwner);
+            }
+            return;
+          }
+
+          // Mirror streaming assistant token deltas directly into the main ChatFeed
+          if (rawKind === 'token' || rawKind === 'delta' || rawKind === 'assistant_delta') {
+            const delta = String(data.delta ?? data.text ?? '');
+            if (delta) {
+              setRemoteStreaming(true);
+              remoteStreamAccumRef.current += delta;
+              setStreamingText(remoteStreamAccumRef.current);
+            }
+            return;
+          }
+
+          // Mirror completed assistant turn: finalize bubble + attach steps + refresh full thread
+          if (rawKind === 'done' || rawKind === 'assistant' || rawKind === 'assistant_message' || rawKind === 'final' || rawKind === 'error') {
+            const finalText = (
+              typeof data.content === 'string'
+                ? data.content
+                : typeof data.text === 'string'
+                  ? data.text
+                  : remoteStreamAccumRef.current
+            ).trim();
+            const finalMsgId =
+              (typeof data.assistant_message_id === 'string' && data.assistant_message_id.trim()) ||
+              (typeof data.message_id === 'string' && data.message_id.trim()) ||
+              (typeof data.id === 'string' && data.id.trim()) ||
+              `mirror_${Date.now()}`;
+            const completedSteps = remoteActivityRef.current;
+            if (rawKind !== 'error' && completedSteps.length > 0) {
+              setTurnActivityByMsgId((prev) => ({ ...prev, [finalMsgId]: completedSteps }));
+            }
+            if (rawKind !== 'error' && finalText) {
+              const doneMsg: ConversationMessage = {
+                id: finalMsgId,
+                role: 'assistant',
+                content: finalText,
+                created_at:
+                  typeof data.ts === 'string' && data.ts.trim() ? data.ts : new Date().toISOString(),
+                surface: typeof data.surface === 'string' ? data.surface : 'agent',
+                seq: typeof data.seq === 'number' ? data.seq : null,
+                optimistic_state: 'sent',
+              };
+              setMessages((prev) => mergeMessagesCanonical(prev, [doneMsg]));
+              void localStore.upsertMessages(convId, [doneMsg], cleanOwner);
+            }
+            remoteStreamAccumRef.current = '';
+            remoteActivityRef.current = [];
+            setRemoteStreaming(false);
+            setStreamingText('');
+            setLiveActivityEntries([]);
+            setTypingPhase(null);
+            void loadMessages(convId, cleanOwner, true);
+            return;
+          }
+
+          const text =
+            (typeof data.text === 'string' && data.text.trim()) ||
+            (typeof data.line === 'string' && data.line.trim()) ||
+            (typeof data.summary === 'string' && data.summary.trim()) ||
+            (typeof data.message === 'string' && data.message.trim()) ||
+            '';
+          if (!text) return;
+
+          const isGuide = data.guide === true || rawKind === 'guide';
+          const mirrorEventName = isGuide
+            ? 'guide'
+            : rawKind === 'tool' || rawKind === 'tool_call'
+              ? 'tool_call'
+              : rawKind === 'tool_result'
+                ? 'tool_result'
+                : rawKind === 'thinking'
+                  ? 'thinking'
+                  : 'progress';
+
+          setRemoteStreaming(true);
+          const parsedMirror = parseTurnStreamEvent(mirrorEventName, {
+            ...data,
+            text,
+            summary: text,
+            phase: typeof data.phase === 'string' ? data.phase : isGuide ? 'guide' : 'tools',
+          });
+          if (parsedMirror.phase) setTypingPhase(parsedMirror.phase);
+          const { next: nextEntries } = applyParsedTurnEvent(remoteActivityRef.current, parsedMirror);
+          if (nextEntries !== remoteActivityRef.current) {
+            remoteActivityRef.current = nextEntries;
+            setLiveActivityEntries(nextEntries);
+          }
+        }
+      );
+      if (disposed) {
+        offMirror();
+        return;
+      }
+      offs.push(offMirror);
 
       const offStatus = await listenEvent<{ conversation_id?: string; connected?: boolean }>(
         'conversation_events_status',
@@ -1383,10 +1674,12 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     return () => {
       disposed = true;
       remoteStreamAccumRef.current = '';
+      remoteActivityRef.current = [];
+      setRemoteStreaming(false);
       offs.forEach((u) => u());
       void localStore.stopConversationEventsStream(convId);
     };
-  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.room_id, selectedConv?.surface, isRu, loadMessages, updateProjectsState]);
+  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.project_id, selectedAgentId, isRu, loadMessages, resolveThreadOwnerId, updateProjectsState]);
 
   useEffect(() => {
     if (isPreviewRuntime() || typeof window === 'undefined') return;
@@ -1457,8 +1750,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       void loadCloudShares();
       void drainPendingOutbox();
       const active = selectedConvRef.current;
-      if (active?.id && !isDraftConversationId(active.id) && !(active.room_id === 'agent' && active.surface === 'agent')) {
-        void loadMessages(active.id, active.owner_id ?? null, true);
+      if (active?.id && !isDraftConversationId(active.id)) {
+        void loadMessages(active.id, resolveThreadOwnerId(active), true);
       }
     };
 
@@ -1485,7 +1778,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         const activeId = selectedConvRef.current?.id ?? null;
         let deletedId: string | null = null;
         setConversations((prev) => {
-          const applied = applyChannelAConversationDelta(prev, evt.action, data, activeId);
+          const applied = applyChannelAConversationDelta(prev, evt.action, data, activeId, currentUserId);
           deletedId = applied.deletedId ?? null;
           return applied.next;
         });
@@ -1534,7 +1827,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           cid === activeId &&
           !sendingRef.current
         ) {
-          void loadMessages(cid, selectedConvRef.current?.owner_id ?? null, true);
+          void loadMessages(cid, resolveThreadOwnerId(selectedConvRef.current), true);
         }
       }).then((unlisten) => {
         if (gone) unlisten();
@@ -1580,15 +1873,88 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         else offs.push(unlisten);
       });
 
-      for (const evName of ['hub_presence_updated', 'hub_agents_poke']) {
-        void listenEvent(evName, () => {
-          void loadConversations();
-          void loadCloudShares();
-        }).then((unlisten) => {
-          if (gone) unlisten();
-          else offs.push(unlisten);
+      // Channel A already carries O(1) conversation deltas; avoid full list reload storms on presence heartbeats.
+      void listenEvent('hub_presence_updated', () => {
+        // Presence updates are handled by useVerificationCenter without reloading all conversations
+      }).then((unlisten) => {
+        if (gone) unlisten();
+        else offs.push(unlisten);
+      });
+
+      // Global live agent stream collector for Home (Hub) live agent cards & active agent bar
+      const pushAgentStreamLine = (sid: string, line: LiveAgentStreamLine) => {
+        if (!sid || !line.text.trim()) return;
+        setAgentLiveStreams((prev) => {
+          const cur = prev[sid] ?? [];
+          if (cur.length > 0 && cur[cur.length - 1].text === line.text) return prev;
+          const next = [...cur, line].slice(-8);
+          return { ...prev, [sid]: next };
         });
-      }
+      };
+
+      void listenEvent<{ session_id?: string | null; data?: Record<string, unknown> }>(
+        'hub_coding_remote_mirror',
+        (payload) => {
+          if (gone || !payload) return;
+          const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<string, unknown>;
+          const sid =
+            (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
+            (typeof data.session_id === 'string' && data.session_id.trim()) ||
+            (typeof data.conversation_id === 'string' && data.conversation_id.trim()) ||
+            '';
+          if (!sid) return;
+          const rawKind = String(data.kind ?? data.event ?? data.type ?? '').trim().toLowerCase();
+          if (rawKind === 'token' || rawKind === 'delta') return;
+          const text =
+            (typeof data.text === 'string' && data.text.trim()) ||
+            (typeof data.line === 'string' && data.line.trim()) ||
+            (typeof data.summary === 'string' && data.summary.trim()) ||
+            (typeof data.message === 'string' && data.message.trim()) ||
+            (typeof data.tool === 'string' && data.tool.trim()) ||
+            '';
+          if (!text) return;
+          const lineKind: LiveAgentStreamLine['kind'] =
+            data.guide === true || rawKind === 'guide'
+              ? 'guide'
+              : rawKind === 'tool' || rawKind === 'tool_call' || rawKind === 'tool_result'
+                ? 'tool'
+                : 'step';
+          const okVal = typeof data.ok === 'boolean' ? data.ok : rawKind === 'error' ? false : undefined;
+          pushAgentStreamLine(sid, {
+            id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: lineKind,
+            text: text.slice(0, 140),
+            ok: okVal,
+          });
+        }
+      ).then((unlisten) => {
+        if (gone) unlisten();
+        else offs.push(unlisten);
+      });
+
+      void listenEvent<{ action?: string; data?: Record<string, unknown> }>(
+        'hub_agents_poke',
+        (evt) => {
+          if (gone || !evt) return;
+          const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
+          const sid = String(data.session_id ?? data.agent_id ?? data.id ?? '').trim();
+          const text =
+            (typeof data.current_action === 'string' && data.current_action.trim()) ||
+            (typeof data.step === 'string' && data.step.trim()) ||
+            (typeof data.summary === 'string' && data.summary.trim()) ||
+            (typeof data.task === 'string' && data.task.trim()) ||
+            '';
+          if (!sid || !text) return;
+          pushAgentStreamLine(sid, {
+            id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'step',
+            text: text.slice(0, 140),
+          });
+        }
+      ).then((unlisten) => {
+        if (gone) unlisten();
+        else offs.push(unlisten);
+      });
     }
     return () => {
       gone = true;
@@ -2084,7 +2450,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
         const sendAttachments = readyAttachments.length > 0 ? readyAttachments.slice(0, 20) : undefined;
         const voiceModeParam = usedVoiceInput ? ('live' as const) : undefined;
-        const crossAccountOwnerId = resolveCrossAccountOwnerId(conv);
+        const crossAccountOwnerId = resolveThreadOwnerId(conv);
         resolvedOwnerId = crossAccountOwnerId ?? null;
 
         // Write-through optimistic bubble + outbox entry to Local-First SQLite before network send
@@ -2626,7 +2992,26 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         if (finalSpoken) {
           if (forceAutoSend || voiceAutoSend) {
             setDraftText(dictationBaseDraftRef.current);
-            await handleSendText(finalSpoken, undefined, true);
+            const activeAgent = observedAgentRef.current;
+            if (activeAgent && handlePokeSidebarAgentRef.current) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  id: `local_steer_${Date.now()}`,
+                  role: 'user',
+                  content: finalSpoken,
+                  created_at: new Date().toISOString(),
+                  surface: clientSurface,
+                },
+              ]);
+              await handlePokeSidebarAgentRef.current(
+                activeAgent.id,
+                finalSpoken,
+                resolveCrossAccountOwnerId(activeAgent)
+              );
+            } else {
+              await handleSendText(finalSpoken, undefined, true);
+            }
           } else {
             const base = dictationBaseDraftRef.current.trim();
             setDraftText(base ? `${base} ${finalSpoken}` : finalSpoken);
@@ -3363,8 +3748,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         );
         _onRefreshLiveAgents?.();
         const curConv = selectedConvRef.current;
-        if (curConv?.id && !(curConv.room_id === 'agent' && curConv.surface === 'agent')) {
-          void loadMessages(curConv.id, curConv.owner_id ?? null, true);
+        if (curConv?.id && !isDraftConversationId(curConv.id)) {
+          void loadMessages(curConv.id, resolveThreadOwnerId(curConv, matched), true);
         }
       } else if (res?.error) {
         setError(res.error);
@@ -3372,6 +3757,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     },
     [onPokeAgent, realLiveAgents, showShareToast, isRu, _onRefreshLiveAgents, loadMessages]
   );
+
+  handlePokeSidebarAgentRef.current = handlePokeSidebarAgent;
 
   const handleSelectSidebarAgent = useCallback(
     (agent: LiveAgentSession) => {
@@ -3382,9 +3769,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         (c) => c.id === targetConvId || (agent.conversation_id && c.id === agent.conversation_id)
       );
       if (existing) {
-        setSelectedConv(
-          agent.owner_id && !existing.owner_id ? { ...existing, owner_id: agent.owner_id } : existing
-        );
+        setSelectedConv({
+          ...existing,
+          owner_id: existing.owner_id || agent.owner_id || null,
+          owner_label: existing.owner_label || agent.owner_label || null,
+          access: existing.access ?? agent.resource_access ?? null,
+          shared: Boolean(existing.shared || agent.shared),
+          project_id: existing.project_id || agent.project_id || null,
+        });
       } else if (agent.conversation_id) {
         const agentIso = agent.updatedAt
           ? new Date(agent.updatedAt * 1000).toISOString()
@@ -3398,6 +3790,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           updated_at: agentIso,
           message_count: 0,
           owner_id: agent.owner_id ?? null,
+          owner_label: agent.owner_label ?? null,
+          access: agent.resource_access ?? null,
+          shared: Boolean(agent.shared),
+          project_id: agent.project_id ?? null,
         });
         void loadConversations(agent.conversation_id);
       } else {
@@ -3413,6 +3809,10 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           updated_at: agentIso,
           message_count: 0,
           owner_id: agent.owner_id ?? null,
+          owner_label: agent.owner_label ?? null,
+          access: agent.resource_access ?? null,
+          shared: Boolean(agent.shared),
+          project_id: agent.project_id ?? null,
         });
       }
     },
@@ -3434,6 +3834,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
     return null;
   }, [selectedAgentId, selectedConv?.id, realLiveAgents]);
+
+  observedAgentRef.current = observedAgent;
 
   useEffect(() => {
     const title = observedAgent
@@ -3554,18 +3956,78 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     };
   }, [observedAgent, selectedConv, activeThreadAccess?.kind]);
 
-  const observedAgentGate = useMemo(() => {
-    if (!observedAgent || !pendingConfirmations.length) return null;
-    const aid = observedAgent.id;
-    const cid = observedAgent.conversation_id || '';
-    return (
-      pendingConfirmations.find((g) => {
-        const p = (g.params || {}) as Record<string, unknown>;
-        const vals = [p.session_id, p.conversation_id, p.agent_id, p.agent_session_id, p.run_id];
-        return vals.some((v) => typeof v === 'string' && (v === aid || (cid && v === cid)));
-      }) ?? null
-    );
-  }, [observedAgent, pendingConfirmations]);
+  const findGateForAgent = useCallback(
+    (agent: LiveAgentSession | null) => {
+      if (!agent || !pendingConfirmations.length) return null;
+      const aid = agent.id;
+      const cid = agent.conversation_id || '';
+      return (
+        pendingConfirmations.find((g) => {
+          const p = (g.params || {}) as Record<string, unknown>;
+          const vals = [p.session_id, p.conversation_id, p.agent_id, p.agent_session_id, p.run_id];
+          return vals.some((v) => typeof v === 'string' && (v === aid || (cid && v === cid)));
+        }) ?? null
+      );
+    },
+    [pendingConfirmations]
+  );
+
+  const observedAgentGate = useMemo(
+    () => findGateForAgent(observedAgent),
+    [observedAgent, findGateForAgent]
+  );
+
+  const homeLiveAgents = useMemo<LiveAgentSession[]>(() => {
+    const rank = (state?: string) =>
+      state === 'wait' ? 0 : state === 'fail' ? 1 : state === 'work' ? 2 : 3;
+    return realLiveAgents
+      .filter((a) => a.state === 'work' || a.state === 'wait' || a.state === 'fail' || a.busy === true)
+      .sort((a, b) => {
+        const diff = rank(a.state) - rank(b.state);
+        if (diff !== 0) return diff;
+        return (b.moved_at ?? b.updatedAt ?? 0) - (a.moved_at ?? a.updatedAt ?? 0);
+      });
+  }, [realLiveAgents]);
+
+  const coalescedFeed = useMemo(
+    () => coalesceConversationFeedMessages(messages),
+    [messages]
+  );
+
+  const coalescedMessages = useMemo(
+    () => coalescedFeed.map((item) => item.message),
+    [coalescedFeed]
+  );
+
+  const getAgentStreamLines = useCallback(
+    (agent: LiveAgentSession | null): LiveAgentStreamLine[] => {
+      if (!agent) return [];
+      const fromId = agentLiveStreams[agent.id];
+      if (fromId && fromId.length > 0) return fromId;
+      if (agent.conversation_id && agentLiveStreams[agent.conversation_id]?.length) {
+        return agentLiveStreams[agent.conversation_id];
+      }
+      if (isPreviewRuntime() && (agent.state === 'work' || agent.state === 'wait')) {
+        return [
+          {
+            id: `prev_l1_${agent.id}`,
+            kind: 'guide',
+            text: isRu
+              ? 'Проверяю единый контракт и синхронизирую live-события'
+              : 'Verifying unified contract and syncing live events',
+          },
+          {
+            id: `prev_l2_${agent.id}`,
+            kind: 'tool',
+            text: 'pnpm typecheck && pnpm test',
+            ok: true,
+          },
+        ];
+      }
+      return [];
+    },
+    [agentLiveStreams, isRu]
+  );
 
   const hiveResidents = useMemo<Resident[]>(
     () =>
@@ -3875,21 +4337,22 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
         {/* Canonical Adaptive Chat Feed (@imperal/ui-kit v0.19.0) — zero horizontal overflow down to 375px */}
         {(() => {
-          const liveGuideEntries = sending
+          const isLiveStreaming = sending || remoteStreaming;
+          const liveGuideEntries = isLiveStreaming
             ? liveActivityEntries.filter((e) => e.kind === 'guide' && e.text?.trim())
             : [];
-          const liveStepEntries = sending
+          const liveStepEntries = isLiveStreaming
             ? liveActivityEntries.filter((e) => e.kind !== 'guide')
             : [];
           const hasFeedNodes =
             messages.length > 0 ||
-            sending ||
+            isLiveStreaming ||
             liveGuideEntries.length > 0 ||
             liveStepEntries.length > 0;
           const isSharedThread =
             activeThreadAccess?.kind === 'shared_in' || activeThreadAccess?.kind === 'shared_out';
           const showStreamingPill =
-            sending && !streamingText.trim() && liveStepEntries.length === 0;
+            isLiveStreaming && !streamingText.trim() && liveStepEntries.length === 0;
           const feedResetKey =
             selectedConv?.id || (observedAgent ? `agent:${observedAgent.id}` : 'new');
 
@@ -3900,8 +4363,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               safeArea
               scrollRef={feedScrollRef}
               resetKey={feedResetKey}
-              stickToBottom
-              showJumpToBottom
+              stickToBottom={hasFeedNodes}
+              showJumpToBottom={hasFeedNodes}
               jumpToBottomLabel={isRu ? 'В самый низ' : 'Jump to latest'}
               loading={loadingMessages && messages.length === 0 && !sending}
               streaming={
@@ -3924,15 +4387,81 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     busyGateId={pendingGateId}
                     onDecide={onDecideConfirmation}
                   />
+                  {homeLiveAgents.length > 0 && (
+                    <div
+                      data-testid="home-live-agents-section"
+                      className="imp-home-live-agents w-full mx-auto mt-5 px-3 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 px-0.5">
+                        <span className="imp-home-section-label">
+                          {isRu
+                            ? `Работают сейчас · ${homeLiveAgents.length}`
+                            : `Live agents · ${homeLiveAgents.length}`}
+                        </span>
+                      </div>
+                      <div className="space-y-2.5">
+                        {homeLiveAgents.map((agent) => {
+                          const agentGate = findGateForAgent(agent);
+                          return (
+                            <MobileRemoteAgentBar
+                              key={agent.id}
+                              variant="home-card"
+                              agent={agent}
+                              isRu={isRu}
+                              liveLines={getAgentStreamLines(agent)}
+                              pendingGate={agentGate}
+                              poking={pokingAgentId === agent.id}
+                              decidingGate={Boolean(
+                                agentGate && pendingGateId === agentGate.confirmation_id
+                              )}
+                              onOpenThread={handleSelectSidebarAgent}
+                              onWake={(sessionId) =>
+                                handlePokeSidebarAgent(
+                                  sessionId,
+                                  undefined,
+                                  resolveCrossAccountOwnerId(agent)
+                                )
+                              }
+                              onShareAgent={(ag) =>
+                                setShareAccessTarget({
+                                  resourceType: 'agent',
+                                  resourceId: ag.id,
+                                  title: resolveDesktopAgentName(ag),
+                                  access: ag.resource_access ?? null,
+                                  ownerId: ag.owner_id ?? null,
+                                  ownerLabel: ag.owner_label ?? null,
+                                  myRight: ag.access_right ?? null,
+                                  shared: Boolean(ag.shared),
+                                })
+                              }
+                              onDecideGate={
+                                onDecideConfirmation
+                                  ? async (confirmationId, decision, answerText) => {
+                                      await onDecideConfirmation(
+                                        confirmationId,
+                                        decision,
+                                        answerText ? { answer: answerText } : undefined
+                                      );
+                                    }
+                                  : undefined
+                              }
+                              onOpenSecurityCenter={onOpenSecurityCenter}
+                            />
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               }
             >
               {hasFeedNodes ? (
                 <>
-                  {messages.map((m, idx) => {
+                  {coalescedFeed.map((coalesced, idx) => {
+                    const m = coalesced.message;
                     const isUser = m.role === 'user';
                     const isAssistant = !isUser;
-                    const pos = getGroupPosition(messages, idx);
+                    const pos = getGroupPosition(coalescedMessages, idx);
                     const showAvatar = isAssistant && (pos === 'last' || pos === 'single');
                     const showTimestamp = pos === 'last' || pos === 'single';
                     const radius = getBubbleRadius(isUser ? 'user' : 'assistant', pos);
@@ -3955,17 +4484,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                           persistedEntries
                         )
                       : [];
-                    const cleanedRemote = isAssistant
-                      ? cleanRemoteAgentMessage(m, Boolean(observedAgent))
-                      : null;
-                    const displayContent = cleanedRemote ? cleanedRemote.cleanText : m.content || '';
+                    const displayContent = isAssistant ? coalesced.cleanText : m.content || '';
                     const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
                     const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
                     const stepEntries =
-                      cleanedRemote && cleanedRemote.steps.length > 0
-                        ? [...baseSteps, ...cleanedRemote.steps]
+                      isAssistant && coalesced.steps.length > 0
+                        ? mergeActivityEntries(baseSteps, coalesced.steps)
                         : baseSteps;
-                    if (cleanedRemote?.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
+                    if (coalesced.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
                       return null;
                     }
                     if (
@@ -4179,8 +4705,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     );
                   })}
 
-                  {/* Live Guide Dialogue Replies + Streaming Assistant Bubble */}
-                  {sending && liveGuideEntries.length > 0 && (
+                  {/* Live Guide Dialogue Replies + Streaming Assistant Bubble (local & cross-device Channel B) */}
+                  {isLiveStreaming && liveGuideEntries.length > 0 && (
                     <ChatFeedItemWrapper testId="hub-live-guide-stream">
                       <div className="flex flex-col gap-1.5">
                         {liveGuideEntries.map((g, gIdx) => (
@@ -4196,7 +4722,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     </ChatFeedItemWrapper>
                   )}
 
-                  {sending && (streamingText.trim() || liveStepEntries.length > 0 || liveActions.length > 0) && (
+                  {isLiveStreaming && (streamingText.trim() || liveStepEntries.length > 0 || liveActions.length > 0) && (
                     <ChatFeedItemWrapper>
                       <ChatBubble
                         role="assistant"
@@ -4243,6 +4769,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           <MobileRemoteAgentBar
             agent={observedAgent}
             isRu={isRu}
+            liveLines={getAgentStreamLines(observedAgent)}
             pendingGate={observedAgentGate}
             poking={pokingAgentId === observedAgent.id}
             decidingGate={Boolean(observedAgentGate && pendingGateId === observedAgentGate.confirmation_id)}

@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 const LOCAL_STORE_SUBDIR: &str = "local_store";
 const DB_FILENAME: &str = "webbee.sqlite";
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_DB: OnceLock<Mutex<Option<OpenUserDb>>> = OnceLock::new();
@@ -117,7 +117,8 @@ pub fn sanitize_user_id(raw: &str) -> Result<String, String> {
 }
 
 /// Resolves the active authenticated user's `imperal_id` from the sealed session store.
-/// Returns `None` when not signed in so unauthenticated code never touches user data.
+/// Falls back to JWT `imperal_id`/`user_id`/`sub` claim if `user_id` wasn't saved explicitly
+/// in an older sealed session, then `email`. Returns `None` when not signed in.
 pub fn active_user_id() -> Option<String> {
     let creds = crate::keychain::load_stored_credentials_sync()?;
     let raw = creds
@@ -125,14 +126,17 @@ pub fn active_user_id() -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| crate::keychain::jwt_user_id(&creds.access_token))
         .or_else(|| {
             creds
                 .email
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(String::from)
         })?;
-    sanitize_user_id(raw).ok()
+    sanitize_user_id(&raw).ok()
 }
 
 pub fn now_iso_rfc3339() -> String {
@@ -362,9 +366,35 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
 
         conn.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![1i64, now_iso_rfc3339()],
+        )
+        .map_err(|e| format!("SQLite migration v1 record failed: {}", e))?;
+
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .map_err(|e| format!("SQLite PRAGMA user_version v1 update failed: {}", e))?;
+    }
+
+    if current < 2 {
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS entity_blobs (
+                entity TEXT NOT NULL,
+                id TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (entity, id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_entity_blobs_entity
+                ON entity_blobs (entity, updated_at DESC);
+            ",
+        )
+        .map_err(|e| format!("SQLite migration v2 failed: {}", e))?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![CURRENT_SCHEMA_VERSION, now_iso_rfc3339()],
         )
-        .map_err(|e| format!("SQLite migration record failed: {}", e))?;
+        .map_err(|e| format!("SQLite migration v2 record failed: {}", e))?;
 
         conn.execute_batch(&format!("PRAGMA user_version = {};", CURRENT_SCHEMA_VERSION))
             .map_err(|e| format!("SQLite PRAGMA user_version update failed: {}", e))?;
@@ -842,10 +872,16 @@ pub fn patch_conversation_in(
         return Ok(false);
     }
     let oid = owner_id.trim();
-    let existing: Option<(String, i64, i64, i64, Option<String>, String)> = conn
-        .query_row(
-            "SELECT title, title_generated, pinned, archived, project_id, updated_at
-             FROM conversations WHERE id = ?1 AND (owner_id = ?2 OR ?2 = '') LIMIT 1",
+    let is_active_owner = !oid.is_empty()
+        && active_user_id()
+            .map(|u| u.trim() == oid)
+            .unwrap_or(false);
+    let existing: Option<(String, String, i64, i64, i64, Option<String>, String, Option<String>)> =
+        conn.query_row(
+            "SELECT owner_id, title, title_generated, pinned, archived, project_id, updated_at, access_json
+             FROM conversations
+             WHERE id = ?1 AND (owner_id = ?2 OR ?2 = '')
+             LIMIT 1",
             params![cid, oid],
             |r| {
                 Ok((
@@ -855,14 +891,52 @@ pub fn patch_conversation_in(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()
-        .map_err(|e| format!("Lookup conversation for patch failed: {}", e))?;
+        .map_err(|e| format!("Lookup conversation for patch failed: {}", e))?
+        .or_else(|| {
+            if is_active_owner {
+                conn.query_row(
+                    "SELECT owner_id, title, title_generated, pinned, archived, project_id, updated_at, access_json
+                     FROM conversations
+                     WHERE id = ?1 AND owner_id = ''
+                     LIMIT 1",
+                    params![cid],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
+        });
 
-    let Some((mut title, mut title_gen, mut pinned, mut archived, mut project_id, mut updated_at)) =
-        existing
+    let Some((
+        matched_owner_id,
+        mut title,
+        mut title_gen,
+        mut pinned,
+        mut archived,
+        mut project_id,
+        mut updated_at,
+        mut access_json,
+    )) = existing
     else {
         return Ok(false);
     };
@@ -894,6 +968,11 @@ pub fn patch_conversation_in(
             };
         }
     }
+    if let Some(acc_val) = patch.get("access").filter(|v| v.is_object()) {
+        if let Some(serialized) = serialize_safe_json(&Some(acc_val.clone())) {
+            access_json = Some(serialized);
+        }
+    }
     if let Some(ua) = patch
         .get("updated_at")
         .and_then(Value::as_str)
@@ -908,9 +987,19 @@ pub fn patch_conversation_in(
         .execute(
             "UPDATE conversations
              SET title = ?1, title_generated = ?2, pinned = ?3, archived = ?4,
-                 project_id = ?5, updated_at = ?6
-             WHERE id = ?7 AND (owner_id = ?8 OR ?8 = '')",
-            params![title, title_gen, pinned, archived, project_id, updated_at, cid, oid],
+                 project_id = ?5, updated_at = ?6, access_json = ?7
+             WHERE id = ?8 AND owner_id = ?9",
+            params![
+                title,
+                title_gen,
+                pinned,
+                archived,
+                project_id,
+                updated_at,
+                access_json,
+                cid,
+                matched_owner_id
+            ],
         )
         .map_err(|e| format!("Patch conversation {} failed: {}", cid, e))?;
     Ok(changed > 0)
@@ -1743,6 +1832,72 @@ pub fn list_agents_in(conn: &Connection) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
+pub fn replace_entity_blobs_in(
+    conn: &mut Connection,
+    entity: &str,
+    items: &[Value],
+) -> Result<usize, String> {
+    let clean_entity = entity.trim().to_ascii_lowercase();
+    if clean_entity.is_empty() {
+        return Err("Empty entity name".to_string());
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("SQLite tx start failed: {}", e))?;
+    tx.execute(
+        "DELETE FROM entity_blobs WHERE entity = ?1",
+        params![clean_entity],
+    )
+    .map_err(|e| format!("Clear entity_blobs({}) failed: {}", clean_entity, e))?;
+    let mut count = 0usize;
+    let now = now_iso_rfc3339();
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT OR REPLACE INTO entity_blobs (entity, id, raw_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| format!("Prepare entity_blobs upsert failed: {}", e))?;
+        for (idx, item) in items.iter().enumerate() {
+            let id = extract_str(item, &["id", "confirmation_id", "room_id", "share_id"])
+                .unwrap_or_else(|| format!("{}_{}", clean_entity, idx));
+            let Some(raw_json) = serialize_safe_json(&Some(item.clone())) else {
+                continue;
+            };
+            let updated_at = extract_str(item, &["updated_at", "created_at", "last_activity"])
+                .unwrap_or_else(|| now.clone());
+            stmt.execute(params![clean_entity, id, raw_json, updated_at])
+                .map_err(|e| format!("Upsert entity_blobs({}/{}) failed: {}", clean_entity, id, e))?;
+            count += 1;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("SQLite entity_blobs tx commit failed: {}", e))?;
+    Ok(count)
+}
+
+pub fn list_entity_blobs_in(conn: &Connection, entity: &str) -> Result<Vec<Value>, String> {
+    let clean_entity = entity.trim().to_ascii_lowercase();
+    let mut stmt = conn
+        .prepare(
+            "SELECT raw_json FROM entity_blobs
+             WHERE entity = ?1
+             ORDER BY updated_at DESC, rowid ASC",
+        )
+        .map_err(|e| format!("Prepare list_entity_blobs failed: {}", e))?;
+    let iter = stmt
+        .query_map(params![clean_entity], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("Query list_entity_blobs failed: {}", e))?;
+    let mut out = Vec::new();
+    for row in iter {
+        let raw = row.map_err(|e| e.to_string())?;
+        if let Some(val) = deserialize_json_opt(Some(raw)) {
+            out.push(val);
+        }
+    }
+    Ok(out)
+}
+
 pub fn upsert_files_meta_in(
     conn: &mut Connection,
     items: &[Value],
@@ -2111,6 +2266,10 @@ pub fn purge_revoked_resource_in(
         total_deleted += conn
             .execute("DELETE FROM shared_with_me WHERE id = ?1", params![s])
             .map_err(|e| format!("Purge share_id failed: {}", e))?;
+        let _ = conn.execute(
+            "DELETE FROM entity_blobs WHERE entity = 'cloud_shares' AND id = ?1",
+            params![s],
+        );
     }
     if !rid.is_empty() {
         if let Some(o) = oid {
@@ -2439,6 +2598,9 @@ pub async fn local_store_replace_entity_cache(
         "projects" => replace_projects_in(conn, &items),
         "shared_with_me" => replace_shared_with_me_in(conn, &items),
         "agents" => replace_agents_in(conn, &items),
+        "rooms" | "confirmations" | "cloud_shares" => {
+            replace_entity_blobs_in(conn, key.as_str(), &items)
+        }
         "files_meta" => upsert_files_meta_in(
             conn,
             &items,
@@ -2472,6 +2634,7 @@ pub async fn local_store_get_entity_cache(
         "projects" => list_projects_in(conn),
         "shared_with_me" => list_shared_with_me_in(conn),
         "agents" => list_agents_in(conn),
+        "rooms" | "confirmations" | "cloud_shares" => list_entity_blobs_in(conn, key.as_str()),
         "files_meta" => list_files_meta_in(
             conn,
             project_id.as_deref(),

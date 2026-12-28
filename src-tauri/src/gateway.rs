@@ -186,6 +186,8 @@ pub fn user_agent() -> String {
 fn build_pooled_client(timeout: Option<Duration>) -> Result<Client, String> {
     let mut b = Client::builder()
         .user_agent(user_agent())
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(12));
