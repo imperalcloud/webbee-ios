@@ -24,9 +24,11 @@ import {
   type CommandResult,
   type OnExecuteViewCommandFn,
   type OnFetchViewSourceFn,
+  type OnViewFileOpenFn,
   type ViewAction,
   type ViewSpec,
 } from '@imperal/ui-kit/view-spec';
+import { MobileModularBillingSection } from './MobileModularBillingSection';
 import { api } from '../../lib/api';
 import { DEFAULT_PANEL_URL } from '../../lib/imperalConfig';
 import { invokeCommand, isTauriRuntime, listenEvent, openExternalUrl } from '../../lib/bridge';
@@ -402,21 +404,54 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
 
     if (isPreviewRuntime()) {
       setLeftUi(null);
-      setCenterUi({
-        id: `preview-${appId}`,
-        type: 'Card',
-        props: {
-          title: titleRef.current,
-          subtitle: appId,
-          content: {
-            id: 'preview-text',
-            type: 'Text',
-            props: {
-              text: tx('extAppView.native_desktop_screen_for_rendered', { title: titleRef.current }),
+      if (appId === 'billing') {
+        setCenterUi(null);
+        setCenterViewSpec({
+          schema_version: 1,
+          view_id: 'preview-billing-invoices',
+          title: locale === 'ru' ? 'Недавние списания и инвойсы' : 'Recent Invoices & Ledger',
+          layout: 'dashboard',
+          blocks: [
+            {
+              id: 'billing-invoices-table',
+              kind: 'table',
+              title: locale === 'ru' ? 'История операций' : 'Billing Activity',
+              source: {
+                kind: 'static',
+                data: [
+                  { id: 'INV-2027-01', date: '2027-01-01', provider: 'Stripe', amount: '$29.00', status: 'paid' },
+                  { id: 'INV-2026-12', date: '2026-12-18', provider: 'PayPal', amount: '$10.00', status: 'paid' },
+                  { id: 'INV-2026-11', date: '2026-11-30', provider: 'Cryptomus', amount: '$45.00', status: 'paid' },
+                ],
+              },
+              columns: [
+                { key: 'id', label: 'Invoice', kind: 'text' },
+                { key: 'date', label: 'Date', kind: 'text' },
+                { key: 'provider', label: 'Provider', kind: 'badge' },
+                { key: 'amount', label: 'Amount', kind: 'text', align: 'right' },
+                { key: 'status', label: 'Status', kind: 'badge' },
+              ],
+            },
+          ],
+        });
+      } else {
+        setCenterViewSpec(null);
+        setCenterUi({
+          id: `preview-${appId}`,
+          type: 'Card',
+          props: {
+            title: titleRef.current,
+            subtitle: appId,
+            content: {
+              id: 'preview-text',
+              type: 'Text',
+              props: {
+                text: tx('extAppView.native_desktop_screen_for_rendered', { title: titleRef.current }),
+              },
             },
           },
-        },
-      } as UINode);
+        } as UINode);
+      }
       setLoading(false);
       return;
     }
@@ -1122,6 +1157,23 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
     [shell?.settings?.panel_url]
   );
 
+  const handleViewFileOpen = useCallback<OnViewFileOpenFn>(
+    (fileId) => {
+      const cleanId = fileId.trim();
+      if (!cleanId) return;
+      const panelBase = (shell?.settings?.panel_url || DEFAULT_PANEL_URL).replace(/\/+$/, '');
+      const candidate =
+        cleanId.startsWith('https://') || cleanId.startsWith('http://') || cleanId.startsWith('/')
+          ? cleanId
+          : `${panelBase}/files?file=${encodeURIComponent(cleanId)}`;
+      const safeUrl = resolveSafeExternalActionUrl(candidate, panelBase);
+      if (safeUrl) {
+        void openExternalUrl(safeUrl);
+      }
+    },
+    [shell?.settings?.panel_url]
+  );
+
   const handleViewRefresh = useCallback(() => {
     void loadInitialView({ bypassCache: true });
   }, [loadInitialView]);
@@ -1313,11 +1365,13 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
                 onFetchSource={handleFetchViewSource}
                 onExecuteCommand={handleExecuteViewCommand}
                 onNavigate={handleViewNavigate}
+                onFileOpen={handleViewFileOpen}
                 onRefreshViews={handleViewRefresh}
                 onEmitSignals={handleViewEmitSignals}
                 onUploadFiles={handleUploadFiles}
                 onConfirm={handleViewConfirm}
                 signalValues={viewSignalValues}
+                responsiveTables="auto"
               />
             ) : leftUi ? (
               <DeclarativeRenderer
@@ -1345,6 +1399,18 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
               />
             )}
 
+            {appId === 'billing' && billingSection === 'account' && (
+              <MobileModularBillingSection
+                walletBalance={walletBalance}
+                walletPlan={walletPlan}
+                panelUrl={shell?.settings?.panel_url || DEFAULT_PANEL_URL}
+                onBalanceChanged={() => void refreshBillingWallet()}
+                onNotice={(msg) => setNotice(msg)}
+                onError={(msg) => setError(msg)}
+                onOpenCloudPanel={onOpenCloudPanel}
+              />
+            )}
+
             {loading ? (
               <div className="surface border p-5" data-testid="ext-center-loading-skeleton">
                 <ViewSkeleton
@@ -1363,11 +1429,13 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
                   onFetchSource={handleFetchViewSource}
                   onExecuteCommand={handleExecuteViewCommand}
                   onNavigate={handleViewNavigate}
+                  onFileOpen={handleViewFileOpen}
                   onRefreshViews={handleViewRefresh}
                   onEmitSignals={handleViewEmitSignals}
                   onUploadFiles={handleUploadFiles}
                   onConfirm={handleViewConfirm}
                   signalValues={viewSignalValues}
+                  responsiveTables="auto"
                 />
               </div>
             ) : centerUi ? (
@@ -1462,11 +1530,13 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
                   onFetchSource={handleFetchViewSource}
                   onExecuteCommand={handleExecuteViewCommand}
                   onNavigate={handleViewNavigate}
+                  onFileOpen={handleViewFileOpen}
                   onRefreshViews={handleViewRefresh}
                   onEmitSignals={handleViewEmitSignals}
                   onUploadFiles={handleUploadFiles}
                   onConfirm={handleViewConfirm}
                   signalValues={viewSignalValues}
+                  responsiveTables="auto"
                 />
               ) : rightUi ? (
                 <DeclarativeRenderer

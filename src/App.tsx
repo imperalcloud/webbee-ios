@@ -86,11 +86,19 @@ function getInitialQueryParams(): {
   preview: string;
   themeOverride: 'dark' | 'light' | null;
   sheetOverride: MobileSheetKind;
+  extAppId: string | null;
   sidebarOpen: boolean;
   emptyChat: boolean;
 } {
   if (typeof window === 'undefined') {
-    return { preview: '', themeOverride: null, sheetOverride: null, sidebarOpen: false, emptyChat: false };
+    return {
+      preview: '',
+      themeOverride: null,
+      sheetOverride: null,
+      extAppId: null,
+      sidebarOpen: false,
+      emptyChat: false,
+    };
   }
   const params = new URLSearchParams(window.location.search);
   const rawPreview = isLoopbackPreviewAllowed() ? (params.get('preview') || '').trim().toLowerCase() : '';
@@ -100,9 +108,11 @@ function getInitialQueryParams(): {
   const sheetOverride: MobileSheetKind = PREVIEW_SHEETS.has(rawSheet)
     ? (rawSheet as MobileSheetKind)
     : null;
+  const rawExtApp = rawPreview ? (params.get('app') || '').trim().toLowerCase() : '';
+  const extAppId = rawExtApp && /^[a-z0-9_-]{1,64}$/.test(rawExtApp) ? rawExtApp : null;
   const sidebarOpen = Boolean(rawPreview && params.get('sidebar') === '1');
   const emptyChat = Boolean(rawPreview && params.get('empty') === '1');
-  return { preview: rawPreview, themeOverride, sheetOverride, sidebarOpen, emptyChat };
+  return { preview: rawPreview, themeOverride, sheetOverride, extAppId, sidebarOpen, emptyChat };
 }
 
 function MarketplaceAppIcon({ appId, displayName, className }: AppIconRenderProps) {
@@ -148,7 +158,7 @@ export function App() {
       ? { ...DEFAULT_DESKTOP_SETTINGS, theme: initialQuery.themeOverride }
       : DEFAULT_DESKTOP_SETTINGS
   );
-  const [activeExtAppId, setActiveExtAppId] = useState<string | null>(null);
+  const [activeExtAppId, setActiveExtAppId] = useState<string | null>(() => initialQuery.extAppId);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [newChatSignal, setNewChatSignal] = useState(0);
   const [mobileVoiceOpen, setMobileVoiceOpen] = useState(false);
@@ -1000,6 +1010,7 @@ export function App() {
             userBalance={user.balance_tokens ?? user.balance}
             settings={settings}
             resolvedTheme={resolvedTheme}
+            disableEffects={effectiveEffectsMode === 'off' || (effectiveEffectsMode === 'auto' && iosLowPowerMode)}
             onUpdateSettings={handlePatchSettings}
             onActiveSessionChange={setActiveSessionId}
             newChatSignal={newChatSignal}

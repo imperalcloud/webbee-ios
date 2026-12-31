@@ -697,21 +697,41 @@ class ApiClient {
 
   async createBillingCheckoutSession(
     plan: string,
-    period: string = 'monthly'
-  ): Promise<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }> {
+    period: string = 'monthly',
+    provider?: string
+  ): Promise<{
+    checkout_url?: string;
+    redirect_url?: string;
+    url?: string;
+    client_secret?: string;
+    publishable_key?: string;
+    session_id?: string;
+    payment_intent_id?: string;
+    provider?: string;
+    mode?: string;
+    crypto_address?: string;
+    crypto_network?: string;
+    currency?: string;
+    succeeded?: boolean;
+    requires_action?: boolean;
+  }> {
     const cleanPlan = plan.trim().toLowerCase();
     const cleanPeriod = period.trim().toLowerCase() || 'monthly';
+    const body: Record<string, unknown> = { plan: cleanPlan, period: cleanPeriod };
+    if (provider && provider.trim()) {
+      body.provider = provider.trim();
+    }
     try {
-      return await this.request<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }>(
+      return await this.request(
         '/v1/billing/checkout',
         {
           method: 'POST',
-          body: JSON.stringify({ plan: cleanPlan, period: cleanPeriod }),
+          body: JSON.stringify(body),
         }
       );
     } catch (err) {
       if (err instanceof ApiRequestError && (err.status === 404 || err.status === 405)) {
-        return await this.request<{ checkout_url?: string; url?: string; client_secret?: string; session_id?: string }>(
+        return await this.request(
           '/v1/billing/subscribe',
           {
             method: 'POST',
@@ -721,6 +741,84 @@ class ApiClient {
       }
       throw err;
     }
+  }
+
+  async getBillingPaymentProviders(opts?: { silent?: boolean }): Promise<Record<string, unknown>> {
+    return await this.request<Record<string, unknown>>('/v1/billing/payment-providers', {
+      method: 'GET',
+      silent: opts?.silent,
+    });
+  }
+
+  async getBillingPaymentMethods(opts?: { silent?: boolean }): Promise<unknown> {
+    return await this.request<unknown>('/v1/billing/payment-methods', {
+      method: 'GET',
+      silent: opts?.silent,
+    });
+  }
+
+  async setupBillingPaymentMethod(provider?: string): Promise<{
+    client_secret?: string;
+    provider?: string;
+    publishable_key?: string;
+    redirect_url?: string;
+  }> {
+    const body = provider && provider.trim() ? { provider: provider.trim() } : {};
+    return await this.request('/v1/billing/payment-methods/setup', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async setDefaultBillingPaymentMethod(methodId: string): Promise<{ status?: string }> {
+    const cleanId = encodeURIComponent(methodId.trim());
+    return await this.request<{ status?: string }>(`/v1/billing/payment-methods/${cleanId}/default`, {
+      method: 'PUT',
+    });
+  }
+
+  async deleteBillingPaymentMethod(methodId: string): Promise<{ status?: string }> {
+    const cleanId = encodeURIComponent(methodId.trim());
+    return await this.request<{ status?: string }>(`/v1/billing/payment-methods/${cleanId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getBillingTopUpConfig(opts?: { silent?: boolean }): Promise<Record<string, unknown>> {
+    return await this.request<Record<string, unknown>>('/v1/billing/topup-config', {
+      method: 'GET',
+      silent: opts?.silent,
+    });
+  }
+
+  async createBillingTopUp(req: {
+    tokens: number;
+    price_cents: number;
+    provider?: string;
+    off_session?: boolean;
+    save_payment_method?: boolean;
+    purchase_key?: string;
+  }): Promise<Record<string, unknown>> {
+    const body: Record<string, unknown> = {
+      tokens: Math.round(req.tokens),
+      price_cents: Math.round(req.price_cents),
+    };
+    if (req.provider && req.provider.trim()) body.provider = req.provider.trim();
+    if (typeof req.off_session === 'boolean') body.off_session = req.off_session;
+    if (typeof req.save_payment_method === 'boolean') body.save_payment_method = req.save_payment_method;
+    if (req.purchase_key && req.purchase_key.trim()) body.purchase_key = req.purchase_key.trim();
+    return await this.request<Record<string, unknown>>('/v1/billing/topup', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async createBillingPortalSession(provider?: string): Promise<{ url?: string }> {
+    const body = provider && provider.trim() ? { provider: provider.trim() } : {};
+    return await this.request<{ url?: string }>('/v1/billing/portal', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   }
 
   async listSharedConversations(limit = 100): Promise<import('../types').ConversationSummary[]> {

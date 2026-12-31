@@ -55,7 +55,6 @@ import {
   AgentMessageCard,
   ChatAttachmentChips,
   ChatBubble,
-  ChatFeed,
   ChatFeedItemWrapper,
   DEFAULT_VOICE_SPEED,
   HiveHome,
@@ -70,6 +69,7 @@ import {
   type UnifiedTtsReplyMode,
   type VoicePlaybackSpeed,
 } from '@imperal/ui-kit/work';
+import { VirtualizedChatFeed } from '@imperal/ui-kit/workspace';
 import {
   MAX_UNIFIED_FILE_UPLOAD_BYTES,
   createAttachmentPreviewUrl,
@@ -163,6 +163,8 @@ export interface ConversationsViewProps {
   userBalance?: number;
   settings?: DesktopSettings;
   resolvedTheme?: 'dark' | 'light';
+  /** Mirrors Low Power Mode / data-effects="off" into VirtualizedChatFeed. */
+  disableEffects?: boolean;
   activeProject?: WorkspaceProject | null;
   onSelectProject?: (project: WorkspaceProject | null) => void;
   onUpdateSettings?: (patch: Partial<DesktopSettings>) => void;
@@ -436,6 +438,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   userBalance,
   settings: propSettings,
   resolvedTheme: _propResolvedTheme,
+  disableEffects = false,
   activeProject: _activeProject,
   onSelectProject: _onSelectProject,
   onUpdateSettings: _propOnUpdateSettings,
@@ -482,6 +485,22 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [selectedConv, setSelectedConv] = useState<ConversationSummary | null>(null);
+
+  const handlePauseDataPlane = useCallback((paused: boolean) => {
+    void localStore.mediaCacheSetPaused(paused);
+  }, []);
+
+  const estimateFeedItemSize = useCallback(
+    (item: { cleanText?: string; message: ConversationMessage; steps?: unknown[] }) => {
+      const textLen = (item.cleanText || item.message.content || '').length;
+      const stepCount = Array.isArray(item.steps) ? item.steps.length : 0;
+      const attachmentCount = Array.isArray(item.message.attachments)
+        ? item.message.attachments.length
+        : 0;
+      return 78 + Math.min(360, Math.ceil(textLen / 40) * 20) + (stepCount > 0 ? 54 : 0) + (attachmentCount > 0 ? 42 : 0);
+    },
+    []
+  );
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const selectedConvRef = useRef<ConversationSummary | null>(null);
   selectedConvRef.current = selectedConv;
@@ -4412,7 +4431,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             </div>
           )}
 
-        {/* Canonical Adaptive Chat Feed (@imperal/ui-kit v0.19.0) — zero horizontal overflow down to 375px */}
+        {/* Canonical Virtualized Chat Feed (@imperal/ui-kit v0.24.0) — 60/120 FPS dynamic height + Data Plane pause */}
         {(() => {
           const isLiveStreaming = sending || remoteStreaming;
           const liveGuideEntries = isLiveStreaming
@@ -4421,388 +4440,290 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           const liveStepEntries = isLiveStreaming
             ? liveActivityEntries.filter((e) => e.kind !== 'guide')
             : [];
-          const hasFeedNodes =
-            messages.length > 0 ||
-            isLiveStreaming ||
-            liveGuideEntries.length > 0 ||
-            liveStepEntries.length > 0;
           const isSharedThread =
             activeThreadAccess?.kind === 'shared_in' || activeThreadAccess?.kind === 'shared_out';
           const showStreamingPill =
             isLiveStreaming && !streamingText.trim() && liveStepEntries.length === 0;
+          const showStreamingBubble =
+            isLiveStreaming &&
+            (Boolean(streamingText.trim()) || liveStepEntries.length > 0 || liveActions.length > 0);
           const feedResetKey =
             selectedConv?.id || (observedAgent ? `agent:${observedAgent.id}` : 'new');
 
-          return (
-            <ChatFeed
-              testId="hub-message-feed"
-              layout="standard"
-              safeArea
-              scrollRef={feedScrollRef}
-              resetKey={feedResetKey}
-              stickToBottom={hasFeedNodes}
-              showJumpToBottom={hasFeedNodes}
-              jumpToBottomLabel={isRu ? 'В самый низ' : 'Jump to latest'}
-              loading={loadingMessages && messages.length === 0 && !sending}
-              streaming={
-                showStreamingPill
-                  ? { label: formatTurnPhaseLabel(typingPhase, isRu) }
-                  : false
-              }
-              ariaLabel={selectedConv?.title || t('chat.title')}
-              emptyState={
-                <div
-                  data-testid="hub-chat-welcome"
-                  className="w-full flex-1 flex flex-col justify-center py-4 sm:py-8"
-                >
-                  <HiveHome
-                    canReleaseHere={canReleaseOnThisDevice()}
-                    userName={userName}
-                    greetingName={userName}
-                    residents={hiveResidents}
-                    gates={pendingConfirmations}
-                    busyGateId={pendingGateId}
-                    onDecide={onDecideConfirmation}
-                  />
-                  <MobileHubLiveSection
-                    feed={effectiveLiveFeed}
-                    agents={realLiveAgents}
-                    isRu={isRu}
-                    hideApprovalAlerts={pendingConfirmations.length > 0}
-                    pokingAgentId={pokingAgentId}
-                    pendingGateId={pendingGateId}
-                    findGateForAgent={findGateForAgent}
-                    getAgentStreamLines={getAgentStreamLines}
-                    onOpenWebbeeThread={(convId) => {
-                      if (!convId) return;
-                      const match = conversations.find((c) => c.id === convId);
-                      if (match) {
-                        setSelectedAgentId(null);
-                        setSelectedConv(match);
+          const liveFooterNode =
+            isLiveStreaming && (liveGuideEntries.length > 0 || showStreamingBubble || showStreamingPill) ? (
+              <div className="flex flex-col gap-1.5 pb-2">
+                {liveGuideEntries.length > 0 && (
+                  <ChatFeedItemWrapper testId="hub-live-guide-stream">
+                    <div className="flex flex-col gap-1.5">
+                      {liveGuideEntries.map((g, gIdx) => (
+                        <GuideMessageBubble
+                          key={g.id}
+                          text={g.text || ''}
+                          isRu={isRu}
+                          phase={g.phase || g.guideKind}
+                          live={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
+                        />
+                      ))}
+                    </div>
+                  </ChatFeedItemWrapper>
+                )}
+
+                {showStreamingBubble && (
+                  <ChatFeedItemWrapper>
+                    <ChatBubble
+                      role="assistant"
+                      content={streamingText.trim()}
+                      showAvatar
+                      isLast
+                      above={
+                        liveStepEntries.length > 0 ? (
+                          <TurnActivityBlock
+                            entries={liveStepEntries}
+                            isRu={isRu}
+                            live
+                            phase={typingPhase}
+                            defaultOpen
+                          />
+                        ) : undefined
                       }
-                    }}
-                    onOpenAgentThread={handleSelectSidebarAgent}
-                    onWakeAgent={async (sessionId, ownerId) => {
-                      await handlePokeSidebarAgent(sessionId, undefined, ownerId);
-                    }}
-                    onShareAgent={(ag) =>
-                      setShareAccessTarget({
-                        resourceType: 'agent',
-                        resourceId: ag.id,
-                        title: resolveDesktopAgentName(ag),
-                        access: ag.resource_access ?? null,
-                        ownerId: ag.owner_id ?? null,
-                        ownerLabel: ag.owner_label ?? null,
-                        myRight: ag.access_right ?? null,
-                        shared: Boolean(ag.shared),
-                      })
-                    }
-                    onDecideGate={
-                      onDecideConfirmation
-                        ? async (confirmationId, decision, answerText) => {
-                            await onDecideConfirmation(
-                              confirmationId,
-                              decision,
-                              answerText ? { answer: answerText } : undefined
-                            );
-                          }
-                        : undefined
-                    }
-                    onOpenSecurityCenter={onOpenSecurityCenter}
-                    onOpenVoice={onOpenLiveVoice}
-                  />
-                </div>
-              }
-            >
-              {hasFeedNodes ? (
-                <>
-                  {coalescedFeed.map((coalesced, idx) => {
-                    const m = coalesced.message;
-                    const isUser = m.role === 'user';
-                    const isAssistant = !isUser;
-                    const pos = getGroupPosition(coalescedMessages, idx);
-                    const showAvatar = isAssistant && (pos === 'last' || pos === 'single');
-                    const showTimestamp = pos === 'last' || pos === 'single';
-                    const radius = getBubbleRadius(isUser ? 'user' : 'assistant', pos);
-                    const gap = pos === 'first' || pos === 'single' ? 'mt-2' : 'mt-0.5';
-                    const time = m.created_at ? formatIsoShort(m.created_at) : '';
-                    const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
-
-                    if (isAgentMessage(m.content, m.surface)) {
-                      return (
-                        <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
-                          <AgentMessageCard content={m.content || ''} time={time} />
-                        </ChatFeedItemWrapper>
-                      );
-                    }
-
-                    const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
-                    const savedEntries = isAssistant
-                      ? mergeActivityEntries(
-                          m.id ? turnActivityByMsgId[m.id] : undefined,
-                          persistedEntries
-                        )
-                      : [];
-                    const displayContent = isAssistant ? coalesced.cleanText : m.content || '';
-                    const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
-                    const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
-                    const stepEntries =
-                      isAssistant && coalesced.steps.length > 0
-                        ? mergeActivityEntries(baseSteps, coalesced.steps)
-                        : baseSteps;
-                    if (coalesced.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
-                      return null;
-                    }
-                    if (
-                      isAssistant &&
-                      !displayContent.trim() &&
-                      stepEntries.length === 0 &&
-                      guideEntries.length === 0 &&
-                      !(Array.isArray(m.attachments) && m.attachments.length > 0)
-                    ) {
-                      return null;
-                    }
-
-                    const attachmentItems: ChatAttachmentChipItem[] = Array.isArray(m.attachments)
-                      ? m.attachments.map((att, aIdx) => ({
-                          id: `${att.file_id || att.name}_${aIdx}`,
-                          name: att.name,
-                          icon: <Paperclip className="h-3 w-3 shrink-0" />,
-                        }))
-                      : [];
-
-                    const userSplit = isUser ? splitLocalFolderNote(m.content || '') : null;
-                    const userCustomContent =
-                      isUser && userSplit?.folder ? (
-                        <div className="flex flex-col gap-1.5 min-w-0">
-                          <div className="imp-user-folder-chip">📁 {userSplit.folder}</div>
-                          {userSplit.text.trim().length > 0 && (
-                            <div className="imp-user-markdown">
-                              <UiMarkdown content={userSplit.text} />
-                            </div>
-                          )}
-                        </div>
-                      ) : undefined;
-
-                    const hasMergedActivity =
-                      isAssistant &&
-                      ((m.id && (turnActivityByMsgId[m.id]?.length ?? 0) > 0) ||
-                        persistedEntries.length > 0);
-                    const showLegacyActions =
-                      isAssistant && !hasMergedActivity && isLastMessage && lastTurnActions.length > 0;
-
-                    const extraNode =
-                      attachmentItems.length > 0 || showLegacyActions ? (
-                        <>
-                          {attachmentItems.length > 0 && (
-                            <ChatAttachmentChips
-                              items={attachmentItems}
-                              align={isUser ? 'end' : 'start'}
-                            />
-                          )}
-                          {showLegacyActions && (
-                            <div className="mt-1.5 pt-1 border-t border-hair">
-                              <button
-                                type="button"
-                                onClick={() => setActivityExpanded((v) => !v)}
-                                className="inline-flex items-center gap-1 text-xs text-muted hover:text-body transition-colors"
+                      extra={
+                        liveStepEntries.length === 0 && liveActions.length > 0 ? (
+                          <div className="mt-2 pt-1.5 border-t border-hair flex flex-wrap gap-1.5">
+                            {liveActions.map((act) => (
+                              <span
+                                key={act.id}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-mono text-muted imp-cowork-pill"
                               >
-                                <Zap className="h-3 w-3 text-warning" />
-                                <span>
-                                  {lastTurnActions.length}{' '}
-                                  {isRu
-                                    ? lastTurnActions.length === 1
-                                      ? 'действие'
-                                      : 'действия'
-                                    : lastTurnActions.length === 1
-                                      ? 'action'
-                                      : 'actions'}
-                                </span>
-                                <ChevronRight
-                                  className={`h-3 w-3 transition-transform ${
-                                    activityExpanded ? 'rotate-90' : ''
-                                  }`}
-                                />
-                              </button>
-                              {activityExpanded && (
-                                <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
-                                  {lastTurnActions.map((act) => (
-                                    <span
-                                      key={act.id}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-mono text-muted imp-cowork-pill"
-                                    >
-                                      <Wrench className="h-2.5 w-2.5 text-primary" />
-                                      <span>{act.tool}</span>
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </>
-                      ) : undefined;
-
-                    const usageLine = isAssistant
-                      ? chargedLineOf(m as unknown as Parameters<typeof chargedLineOf>[0], isRu)
-                      : null;
-                    const authorLabel = isSharedThread ? resolveMessageAuthorLabel(m) : undefined;
-                    const surfaceBadge = m.surface
-                      ? (m.surface as ChatMessageSurface)
-                      : undefined;
-
-                    const footerNode =
-                      showTimestamp || usageLine || isAssistant || (isLastMessage && latestChips.length > 0) ? (
-                        <div className="flex flex-col gap-1.5 min-w-0">
-                          {(showTimestamp || usageLine || isAssistant) && (
-                            <div
-                              className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-subtle ${
-                                isUser ? 'justify-end' : 'justify-start'
-                              }`}
-                            >
-                              {showTimestamp && m.surface && (
-                                <span>{getChannelLabel({ surface: m.surface }, isRu)}</span>
-                              )}
-                              {showTimestamp && m.surface && time && <span>·</span>}
-                              {showTimestamp && time && <span className="tabular-nums">{time}</span>}
-                              {usageLine && (
-                                <span
-                                  data-testid="turn-charged-usage"
-                                  className="tabular-nums text-subtle"
-                                  title={isRu ? 'Ход по записям списания' : 'This turn as charged'}
-                                >
-                                  · {usageLine}
-                                </span>
-                              )}
-                              {isAssistant && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleShareMessage(m)}
-                                  className="inline-flex items-center gap-1 text-muted hover:text-body transition-colors"
-                                  title={isRu ? 'Поделиться' : 'Share'}
-                                  aria-label={isRu ? 'Поделиться' : 'Share'}
-                                >
-                                  <Share2 className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
-                          )}
-                          {isLastMessage && latestChips.length > 0 && (
-                            <div
-                              data-testid="hub-suggested-chips"
-                              className="flex flex-wrap gap-1.5"
-                              role="group"
-                              aria-label={isRu ? 'Быстрые ответы' : 'Suggested replies'}
-                            >
-                              {latestChips.map((chip, cIdx) => (
-                                <button
-                                  key={`${chip.label}-${cIdx}`}
-                                  type="button"
-                                  onClick={() => void handleSendText(chip.send)}
-                                  className="chip inline-flex items-center gap-1.5 px-3 py-1 text-xs text-body transition-all active:scale-95"
-                                >
-                                  {chip.n !== null && (
-                                    <span
-                                      data-step-badge
-                                      aria-hidden="true"
-                                      className="badge badge-primary inline-flex items-center justify-center w-4 h-4 p-0 text-2xs font-semibold"
-                                    >
-                                      {chip.n}
-                                    </span>
-                                  )}
-                                  <span>{chip.label}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ) : undefined;
-
-                    return (
-                      <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
-                        {isAssistant && guideEntries.length > 0 && (
-                          <div className="flex flex-col gap-1.5 mb-1.5" data-testid="hub-guide-stream">
-                            {guideEntries.map((g) => (
-                              <GuideMessageBubble
-                                key={g.id}
-                                text={g.text || ''}
-                                isRu={isRu}
-                                phase={g.phase || g.guideKind}
-                              />
+                                <Wrench className="h-2.5 w-2.5 text-primary" />
+                                <span>{act.tool}</span>
+                              </span>
                             ))}
                           </div>
-                        )}
-                        <ChatBubble
-                          role={isUser ? 'user' : 'assistant'}
-                          content={isUser ? userSplit?.text || m.content || '' : displayContent}
-                          userContent={userCustomContent}
-                          radiusClass={radius}
-                          showAvatar={showAvatar}
-                          gapClass={isAssistant && guideEntries.length > 0 ? 'mt-1' : gap}
-                          speaking={isAssistant && speakingMsgId === m.id}
-                          onSpeak={
-                            isAssistant
-                              ? () => void handleSpeakMessage(m.id, displayContent || m.content || '')
-                              : undefined
-                          }
-                          speakLabel={t('chat.voice_speak')}
-                          authorLabel={authorLabel}
-                          surfaceBadge={isSharedThread ? surfaceBadge : undefined}
-                          above={
-                            isAssistant && stepEntries.length > 0 ? (
-                              <TurnActivityBlock
-                                entries={stepEntries}
-                                isRu={isRu}
-                                live={false}
-                              />
-                            ) : undefined
-                          }
-                          extra={extraNode}
-                          footer={footerNode}
-                          isLast={isLastMessage}
-                        />
-                      </ChatFeedItemWrapper>
-                    );
-                  })}
+                        ) : undefined
+                      }
+                    />
+                  </ChatFeedItemWrapper>
+                )}
 
-                  {/* Live Guide Dialogue Replies + Streaming Assistant Bubble (local & cross-device Channel B) */}
-                  {isLiveStreaming && liveGuideEntries.length > 0 && (
-                    <ChatFeedItemWrapper testId="hub-live-guide-stream">
-                      <div className="flex flex-col gap-1.5">
-                        {liveGuideEntries.map((g, gIdx) => (
-                          <GuideMessageBubble
-                            key={g.id}
-                            text={g.text || ''}
-                            isRu={isRu}
-                            phase={g.phase || g.guideKind}
-                            live={gIdx === liveGuideEntries.length - 1 && !streamingText.trim()}
-                          />
-                        ))}
-                      </div>
-                    </ChatFeedItemWrapper>
-                  )}
+                {showStreamingPill && (
+                  <ChatFeedItemWrapper testId="hub-streaming-pill">
+                    <div className="inline-flex items-center gap-2 px-3 py-1.5 text-xs text-muted imp-cowork-pill">
+                      <span className="inline-flex items-center gap-1" aria-hidden="true">
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                        <span className="typing-dot" />
+                      </span>
+                      <span>{formatTurnPhaseLabel(typingPhase, isRu)}</span>
+                    </div>
+                  </ChatFeedItemWrapper>
+                )}
+              </div>
+            ) : undefined;
 
-                  {isLiveStreaming && (streamingText.trim() || liveStepEntries.length > 0 || liveActions.length > 0) && (
-                    <ChatFeedItemWrapper>
-                      <ChatBubble
-                        role="assistant"
-                        content={streamingText.trim()}
-                        showAvatar
-                        isLast
-                        above={
-                          liveStepEntries.length > 0 ? (
-                            <TurnActivityBlock
-                              entries={liveStepEntries}
-                              isRu={isRu}
-                              live
-                              phase={typingPhase}
-                              defaultOpen
-                            />
-                          ) : undefined
+          const feedEmptyState =
+            loadingMessages && messages.length === 0 && !sending ? (
+              <div
+                data-testid="hub-feed-loading"
+                className="w-full flex-1 flex items-center justify-center py-12 text-xs text-muted"
+              >
+                {isRu ? 'Загружаем переписку…' : 'Loading conversation…'}
+              </div>
+            ) : (
+              <div
+                data-testid="hub-chat-welcome"
+                className="w-full flex-1 flex flex-col justify-center py-4 sm:py-8 px-3 sm:px-5"
+              >
+                <HiveHome
+                  canReleaseHere={canReleaseOnThisDevice()}
+                  userName={userName}
+                  greetingName={userName}
+                  residents={hiveResidents}
+                  gates={pendingConfirmations}
+                  busyGateId={pendingGateId}
+                  onDecide={onDecideConfirmation}
+                />
+                <MobileHubLiveSection
+                  feed={effectiveLiveFeed}
+                  agents={realLiveAgents}
+                  isRu={isRu}
+                  hideApprovalAlerts={pendingConfirmations.length > 0}
+                  pokingAgentId={pokingAgentId}
+                  pendingGateId={pendingGateId}
+                  findGateForAgent={findGateForAgent}
+                  getAgentStreamLines={getAgentStreamLines}
+                  onOpenWebbeeThread={(convId) => {
+                    if (!convId) return;
+                    const match = conversations.find((c) => c.id === convId);
+                    if (match) {
+                      setSelectedAgentId(null);
+                      setSelectedConv(match);
+                    }
+                  }}
+                  onOpenAgentThread={handleSelectSidebarAgent}
+                  onWakeAgent={async (sessionId, ownerId) => {
+                    await handlePokeSidebarAgent(sessionId, undefined, ownerId);
+                  }}
+                  onShareAgent={(ag) =>
+                    setShareAccessTarget({
+                      resourceType: 'agent',
+                      resourceId: ag.id,
+                      title: resolveDesktopAgentName(ag),
+                      access: ag.resource_access ?? null,
+                      ownerId: ag.owner_id ?? null,
+                      ownerLabel: ag.owner_label ?? null,
+                      myRight: ag.access_right ?? null,
+                      shared: Boolean(ag.shared),
+                    })
+                  }
+                  onDecideGate={
+                    onDecideConfirmation
+                      ? async (confirmationId, decision, answerText) => {
+                          await onDecideConfirmation(
+                            confirmationId,
+                            decision,
+                            answerText ? { answer: answerText } : undefined
+                          );
                         }
-                        extra={
-                          liveStepEntries.length === 0 && liveActions.length > 0 ? (
-                            <div className="mt-2 pt-1.5 border-t border-hair flex flex-wrap gap-1.5">
-                              {liveActions.map((act) => (
+                      : undefined
+                  }
+                  onOpenSecurityCenter={onOpenSecurityCenter}
+                  onOpenVoice={onOpenLiveVoice}
+                />
+              </div>
+            );
+
+          return (
+            <VirtualizedChatFeed
+              key={feedResetKey}
+              data-testid="hub-message-feed"
+              className="flex-1 min-h-0"
+              items={coalescedFeed}
+              getItemKey={(coalesced, idx) =>
+                coalesced.message.client_msg_id || coalesced.message.id || `msg_${idx}`
+              }
+              estimateItemSize={estimateFeedItemSize}
+              scrollContainerRef={feedScrollRef}
+              stickToBottom
+              showJumpToLatest={coalescedFeed.length > 0 || isLiveStreaming}
+              jumpToLatestLabel={isRu ? 'В самый низ' : 'Jump to latest'}
+              onPauseDataPlane={handlePauseDataPlane}
+              disableEffects={disableEffects}
+              elasticScroll={!disableEffects}
+              overscan={6}
+              emptyState={feedEmptyState}
+              footer={liveFooterNode}
+              renderItem={(coalesced, idx) => {
+                const m = coalesced.message;
+                const isUser = m.role === 'user';
+                const isAssistant = !isUser;
+                const pos = getGroupPosition(coalescedMessages, idx);
+                const showAvatar = isAssistant && (pos === 'last' || pos === 'single');
+                const showTimestamp = pos === 'last' || pos === 'single';
+                const radius = getBubbleRadius(isUser ? 'user' : 'assistant', pos);
+                const gap = pos === 'first' || pos === 'single' ? 'mt-2' : 'mt-0.5';
+                const time = m.created_at ? formatIsoShort(m.created_at) : '';
+                const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
+
+                if (isAgentMessage(m.content, m.surface)) {
+                  return (
+                    <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
+                      <AgentMessageCard content={m.content || ''} time={time} />
+                    </ChatFeedItemWrapper>
+                  );
+                }
+
+                const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
+                const savedEntries = isAssistant
+                  ? mergeActivityEntries(
+                      m.id ? turnActivityByMsgId[m.id] : undefined,
+                      persistedEntries
+                    )
+                  : [];
+                const displayContent = isAssistant ? coalesced.cleanText : m.content || '';
+                const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
+                const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
+                const stepEntries =
+                  isAssistant && coalesced.steps.length > 0
+                    ? mergeActivityEntries(baseSteps, coalesced.steps)
+                    : baseSteps;
+                if (coalesced.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
+                  return null;
+                }
+                if (
+                  isAssistant &&
+                  !displayContent.trim() &&
+                  stepEntries.length === 0 &&
+                  guideEntries.length === 0 &&
+                  !(Array.isArray(m.attachments) && m.attachments.length > 0)
+                ) {
+                  return null;
+                }
+
+                const attachmentItems: ChatAttachmentChipItem[] = Array.isArray(m.attachments)
+                  ? m.attachments.map((att, aIdx) => ({
+                      id: `${att.file_id || att.name}_${aIdx}`,
+                      name: att.name,
+                      icon: <Paperclip className="h-3 w-3 shrink-0" />,
+                    }))
+                  : [];
+
+                const userSplit = isUser ? splitLocalFolderNote(m.content || '') : null;
+                const userCustomContent =
+                  isUser && userSplit?.folder ? (
+                    <div className="flex flex-col gap-1.5 min-w-0">
+                      <div className="imp-user-folder-chip">📁 {userSplit.folder}</div>
+                      {userSplit.text.trim().length > 0 && (
+                        <div className="imp-user-markdown">
+                          <UiMarkdown content={userSplit.text} />
+                        </div>
+                      )}
+                    </div>
+                  ) : undefined;
+
+                const hasMergedActivity =
+                  isAssistant &&
+                  ((m.id && (turnActivityByMsgId[m.id]?.length ?? 0) > 0) ||
+                    persistedEntries.length > 0);
+                const showLegacyActions =
+                  isAssistant && !hasMergedActivity && isLastMessage && lastTurnActions.length > 0;
+
+                const extraNode =
+                  attachmentItems.length > 0 || showLegacyActions ? (
+                    <>
+                      {attachmentItems.length > 0 && (
+                        <ChatAttachmentChips
+                          items={attachmentItems}
+                          align={isUser ? 'end' : 'start'}
+                        />
+                      )}
+                      {showLegacyActions && (
+                        <div className="mt-1.5 pt-1 border-t border-hair">
+                          <button
+                            type="button"
+                            onClick={() => setActivityExpanded((v) => !v)}
+                            className="inline-flex items-center gap-1 text-xs text-muted hover:text-body transition-colors"
+                          >
+                            <Zap className="h-3 w-3 text-warning" />
+                            <span>
+                              {lastTurnActions.length}{' '}
+                              {isRu
+                                ? lastTurnActions.length === 1
+                                  ? 'действие'
+                                  : 'действия'
+                                : lastTurnActions.length === 1
+                                  ? 'action'
+                                  : 'actions'}
+                            </span>
+                            <ChevronRight
+                              className={`h-3 w-3 transition-transform ${
+                                activityExpanded ? 'rotate-90' : ''
+                              }`}
+                            />
+                          </button>
+                          {activityExpanded && (
+                            <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
+                              {lastTurnActions.map((act) => (
                                 <span
                                   key={act.id}
                                   className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-mono text-muted imp-cowork-pill"
@@ -4812,14 +4733,134 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                                 </span>
                               ))}
                             </div>
-                          ) : undefined
-                        }
-                      />
-                    </ChatFeedItemWrapper>
-                  )}
-                </>
-              ) : null}
-            </ChatFeed>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : undefined;
+
+                const usageLine = isAssistant
+                  ? chargedLineOf(m as unknown as Parameters<typeof chargedLineOf>[0], isRu)
+                  : null;
+                const authorLabel = isSharedThread ? resolveMessageAuthorLabel(m) : undefined;
+                const surfaceBadge = m.surface
+                  ? (m.surface as ChatMessageSurface)
+                  : undefined;
+
+                const footerNode =
+                  showTimestamp || usageLine || isAssistant || (isLastMessage && latestChips.length > 0) ? (
+                    <div className="flex flex-col gap-1.5 min-w-0">
+                      {(showTimestamp || usageLine || isAssistant) && (
+                        <div
+                          className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-subtle ${
+                            isUser ? 'justify-end' : 'justify-start'
+                          }`}
+                        >
+                          {showTimestamp && m.surface && (
+                            <span>{getChannelLabel({ surface: m.surface }, isRu)}</span>
+                          )}
+                          {showTimestamp && m.surface && time && <span>·</span>}
+                          {showTimestamp && time && <span className="tabular-nums">{time}</span>}
+                          {usageLine && (
+                            <span
+                              data-testid="turn-charged-usage"
+                              className="tabular-nums text-subtle"
+                              title={isRu ? 'Ход по записям списания' : 'This turn as charged'}
+                            >
+                              · {usageLine}
+                            </span>
+                          )}
+                          {isAssistant && (
+                            <button
+                              type="button"
+                              onClick={() => void handleShareMessage(m)}
+                              className="inline-flex items-center gap-1 text-muted hover:text-body transition-colors"
+                              title={isRu ? 'Поделиться' : 'Share'}
+                              aria-label={isRu ? 'Поделиться' : 'Share'}
+                            >
+                              <Share2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {isLastMessage && latestChips.length > 0 && (
+                        <div
+                          data-testid="hub-suggested-chips"
+                          className="flex flex-wrap gap-1.5"
+                          role="group"
+                          aria-label={isRu ? 'Быстрые ответы' : 'Suggested replies'}
+                        >
+                          {latestChips.map((chip, cIdx) => (
+                            <button
+                              key={`${chip.label}-${cIdx}`}
+                              type="button"
+                              onClick={() => void handleSendText(chip.send)}
+                              className="chip inline-flex items-center gap-1.5 px-3 py-1 text-xs text-body transition-all active:scale-95"
+                            >
+                              {chip.n !== null && (
+                                <span
+                                  data-step-badge
+                                  aria-hidden="true"
+                                  className="badge badge-primary inline-flex items-center justify-center w-4 h-4 p-0 text-2xs font-semibold"
+                                >
+                                  {chip.n}
+                                </span>
+                              )}
+                              <span>{chip.label}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : undefined;
+
+                return (
+                  <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
+                    {isAssistant && guideEntries.length > 0 && (
+                      <div className="flex flex-col gap-1.5 mb-1.5" data-testid="hub-guide-stream">
+                        {guideEntries.map((g) => (
+                          <GuideMessageBubble
+                            key={g.id}
+                            text={g.text || ''}
+                            isRu={isRu}
+                            phase={g.phase || g.guideKind}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <ChatBubble
+                      role={isUser ? 'user' : 'assistant'}
+                      content={isUser ? userSplit?.text || m.content || '' : displayContent}
+                      userContent={userCustomContent}
+                      radiusClass={radius}
+                      showAvatar={showAvatar}
+                      gapClass={isAssistant && guideEntries.length > 0 ? 'mt-1' : gap}
+                      speaking={isAssistant && speakingMsgId === m.id}
+                      onSpeak={
+                        isAssistant
+                          ? () => void handleSpeakMessage(m.id, displayContent || m.content || '')
+                          : undefined
+                      }
+                      speakLabel={t('chat.voice_speak')}
+                      authorLabel={authorLabel}
+                      surfaceBadge={isSharedThread ? surfaceBadge : undefined}
+                      above={
+                        isAssistant && stepEntries.length > 0 ? (
+                          <TurnActivityBlock
+                            entries={stepEntries}
+                            isRu={isRu}
+                            live={false}
+                          />
+                        ) : undefined
+                      }
+                      extra={extraNode}
+                      footer={footerNode}
+                      isLast={isLastMessage}
+                    />
+                  </ChatFeedItemWrapper>
+                );
+              }}
+            />
           );
         })()}
 
