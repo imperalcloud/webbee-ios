@@ -56,7 +56,8 @@ import {
   normalizeVoiceSpeed,
   type VoicePlaybackSpeed,
 } from '../mobile/mobileVoice';
-import type { AgentMode, DesktopSettings, ModelTier, ThemeMode, UserAccount, VoiceOption, VoiceReplyPref } from '@imperal/ui-kit/work';
+import type { DesktopSettings } from '../../types';
+import type { AgentMode, ModelTier, ThemeMode, UserAccount, VoiceOption, VoiceReplyPref } from '@imperal/ui-kit/work';
 import { Button, Checkbox, Input, ListRow, SegmentedControl, Select } from '@imperal/ui-kit/controls';
 
 export type SettingsSection =
@@ -79,6 +80,8 @@ export interface SettingsTabProps {
   onOpenWizard?: () => void;
   /** Hide desktop-only hardware/terminal sections on mobile (iOS/Android). */
   mobileCompact?: boolean;
+  /** True while iOS Low Power Mode is active (auto-disables heavy visual effects). */
+  iosLowPowerMode?: boolean;
 }
 
 interface CloudPanelSettings {
@@ -115,6 +118,7 @@ export function SettingsTab({
   onOpenCloudPanel,
   onOpenWizard,
   mobileCompact = false,
+  iosLowPowerMode = false,
 }: SettingsTabProps) {
   const { t, locale } = useI18n();
 
@@ -659,7 +663,7 @@ export function SettingsTab({
                         <div className="text-sm font-semibold text-body flex items-center gap-2">
                           <span>{user?.nickname || 'Imperal User'}</span>
                           <span className="badge badge-primary text-2xs py-0.5 font-mono font-semibold uppercase">
-                            {cloudInfo?.wallet?.plan || user?.plan || 'pro'}
+                            {cloudInfo?.wallet?.plan || user?.plan || 'free'}
                           </span>
                         </div>
                         <div className="text-xs text-muted font-mono mt-0.5">
@@ -1438,6 +1442,38 @@ export function SettingsTab({
                         key={id}
                         selected={draft.theme === id}
                         onClick={() => patchDraft('theme', id)}
+                        title={label}
+                        description={desc}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                <div className="surface border p-5 flex flex-col gap-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-body">{t('settings.effects_label')}</h3>
+                      <p className="text-xs text-muted mt-0.5">{t('settings.effects_desc')}</p>
+                    </div>
+                    {iosLowPowerMode && (
+                      <span data-testid="settings-low-power-badge">
+                        <UiBadge variant="warning" label={t('settings.low_power_active')} />
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {(
+                      [
+                        ['auto', t('settings.effects_auto'), t('settings.effects_auto_desc')],
+                        ['on', t('settings.effects_on'), t('settings.effects_on_desc')],
+                        ['off', t('settings.effects_off'), t('settings.effects_off_desc')],
+                      ] as Array<['auto' | 'on' | 'off', string, string]>
+                    ).map(([id, label, desc]) => (
+                      <ListRow
+                        key={id}
+                        selected={(draft.effects_mode ?? 'auto') === id}
+                        onClick={() => patchDraft('effects_mode', id)}
                         title={label}
                         description={desc}
                       />

@@ -4,8 +4,16 @@ import type {
   ExtensionUiManifest,
   MarketplaceToolInfo,
 } from '../types';
+import { extractDeclarativeUiNode } from '@imperal/ui-kit/shell';
 import { api } from './api';
 import { invokeCommand, isTauriRuntime } from './bridge';
+import { sanitizeExternalHttpsUrl } from './extUrlSafety';
+import {
+  extractBatchCallResponses,
+  getCachedExtPanel,
+  runDeduplicatedExtPrefetch,
+  setCachedExtPanel,
+} from './extPanelCache';
 
 export interface ExtensionRuntimeMeta {
   app_id: string;
@@ -220,6 +228,7 @@ export async function resolveExtensionRuntimeMeta(
 
 /**
  * Extracts a redirect/checkout/portal URL from an extension tool response if present.
+ * Strictly enforces HTTPS-only external URLs (blocks javascript:, data:, file:, http:, //).
  */
 export function extractActionRedirectUrl(res: Record<string, unknown> | null | undefined): string | null {
   if (!res || typeof res !== 'object') return null;
@@ -233,11 +242,97 @@ export function extractActionRedirectUrl(res: Record<string, unknown> | null | u
   const keys = ['checkout_url', 'portal_url', 'redirect_url', 'auth_url', 'oauth_url', 'url'];
   for (const obj of containers) {
     for (const k of keys) {
-      const val = obj[k];
-      if (typeof val === 'string' && /^https?:\/\//i.test(val.trim())) {
-        return val.trim();
+      const safe = sanitizeExternalHttpsUrl(obj[k]);
+      if (safe) {
+        return safe;
       }
     }
   }
   return null;
+}
+
+/**
+ * 0ms SWR prewarm for an installed extension (triggered on touch/hover/focus of an AppCard).
+ * Uses strictly mounted Auth Gateway routes (`/v1/extensions/{app_id}/batch` with `/call` fallback).
+ */
+export function prefetchExtensionApp(
+  appId: string,
+  apps: ExtensionApp[] = [],
+  opts?: { userId?: string | null; ownerId?: string | null }
+): Promise<void> {
+  const cleanId = appId.trim();
+  if (!cleanId) return Promise.resolve();
+  const ownerId = opts?.ownerId ?? opts?.userId ?? null;
+  const dedupKey = `${ownerId || 'anon'}::${cleanId.toLowerCase()}`;
+  return runDeduplicatedExtPrefetch(dedupKey, async () => {
+    const meta = await resolveExtensionRuntimeMeta(cleanId, apps);
+    const resolved = resolveExtensionPanels(cleanId, meta?.ui);
+    const calls: Array<{ function: string; params: Record<string, unknown> }> = [];
+    if (resolved.left) {
+      const hit = getCachedExtPanel(cleanId, resolved.left.fnName, {}, { ownerId });
+      if (!hit?.fresh) {
+        calls.push({ function: resolved.left.fnName, params: {} });
+      }
+    }
+    const primary =
+      resolved.center ||
+      resolved.overlay ||
+      (!resolved.left && resolved.right ? resolved.right : undefined);
+    if (primary) {
+      const primaryParams =
+        cleanId.toLowerCase() === 'billing' && primary.fnName === '__panel__dashboard'
+          ? { section: 'account' }
+          : {};
+      const hit = getCachedExtPanel(cleanId, primary.fnName, primaryParams, { ownerId });
+      if (!hit?.fresh) {
+        calls.push({ function: primary.fnName, params: primaryParams });
+      }
+    }
+    if (calls.length === 0) return;
+
+    if (calls.length > 1) {
+      try {
+        const raw = isTauriRuntime()
+          ? await invokeCommand<unknown>('call_extension_batch', {
+              app_id: cleanId,
+              calls,
+            })
+          : await api.callExtensionBatch(cleanId, calls, opts?.userId || undefined, { silent: true });
+        const responses = extractBatchCallResponses(raw, calls.length);
+        if (responses) {
+          for (let i = 0; i < calls.length; i += 1) {
+            const ui = extractDeclarativeUiNode(responses[i]);
+            if (ui) {
+              setCachedExtPanel(cleanId, calls[i].function, calls[i].params, ui, { ownerId });
+            }
+          }
+          return;
+        }
+      } catch {
+        // Fall through to individual /call requests
+      }
+    }
+
+    await Promise.all(
+      calls.map(async (c) => {
+        try {
+          const res = (isTauriRuntime()
+            ? await invokeCommand<Record<string, unknown>>('call_extension_action', {
+                app_id: cleanId,
+                function: c.function,
+                params: c.params,
+              })
+            : await api.callExtension(cleanId, c.function, c.params, opts?.userId || undefined, {
+                silent: true,
+              })) as Record<string, unknown>;
+          const ui = extractDeclarativeUiNode(res);
+          if (ui) {
+            setCachedExtPanel(cleanId, c.function, c.params, ui, { ownerId });
+          }
+        } catch {
+          // Non-fatal prefetch error
+        }
+      })
+    );
+  });
 }

@@ -52,6 +52,7 @@ pub struct DesktopSettings {
     pub gateway_url: String,
     pub panel_url: String,
     pub theme: String,              // "dark" | "light" | "system"
+    pub effects_mode: String,       // "auto" | "on" | "off" (auto disables effects on iOS Low Power Mode)
     pub language: String,           // "ru" | "en" | "auto"
     pub default_agent_mode: String, // "default" | "plan" | "autopilot"
     pub default_model_tier: String, // "" | "webbeesmart" | "supersmart" | "ultrasmart"
@@ -82,6 +83,7 @@ impl Default for DesktopSettings {
             gateway_url: DEFAULT_GATEWAY_URL.to_string(),
             panel_url: DEFAULT_PANEL_URL.to_string(),
             theme: "system".to_string(),
+            effects_mode: "auto".to_string(),
             language: "en".to_string(),
             default_agent_mode: "default".to_string(),
             default_model_tier: "".to_string(),
@@ -127,6 +129,9 @@ pub fn sanitize_settings(mut s: DesktopSettings) -> Result<DesktopSettings, Stri
 
     if !matches!(s.theme.as_str(), "dark" | "light" | "system") {
         s.theme = "system".to_string();
+    }
+    if !matches!(s.effects_mode.as_str(), "auto" | "on" | "off") {
+        s.effects_mode = "auto".to_string();
     }
     if !matches!(s.language.as_str(), "en" | "ru" | "auto") {
         s.language = "en".to_string();
@@ -283,12 +288,14 @@ mod tests {
         let mut s = DesktopSettings::default();
         s.gateway_url = "https://auth.imperal.io/".to_string();
         s.theme = "neon".to_string();
+        s.effects_mode = "turbo".to_string();
         s.default_agent_mode = "invalid".to_string();
         s.terminal_font_size = 99;
         s.editor_font_size = 4;
         let clean = sanitize_settings(s).unwrap();
         assert_eq!(clean.gateway_url, "https://auth.imperal.io");
         assert_eq!(clean.theme, "system");
+        assert_eq!(clean.effects_mode, "auto");
         assert_eq!(clean.language, "en");
         assert_eq!(clean.default_agent_mode, "default");
         assert_eq!(clean.terminal_font_size, 24);

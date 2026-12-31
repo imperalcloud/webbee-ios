@@ -105,7 +105,7 @@ export const AgentsPanel: React.FC<AgentsPanelProps> = ({
         {sortedAgents.length === 0 ? (
           <UiEmpty title={copy.emptyTitle} description={copy.emptyDescription} icon="bot" />
         ) : (
-          <ImperalUIProvider locale={locale} contained>
+          <ImperalUIProvider locale={locale} contained asChild>
             <div className="space-y-2.5">
               {sortedAgents.map((agent) => {
                 const stateLabel =

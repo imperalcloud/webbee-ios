@@ -4,17 +4,15 @@ import {
   Headphones,
   Loader2,
   RotateCcw,
-  Send as SendIcon,
   X,
 } from 'lucide-react';
 import {
   WorkspaceComposerIsland,
-  WorkspaceVoiceEqualizer,
   type WorkspaceComposerSettingsPreferences,
+  type WorkspaceComposerVoiceState,
   type WorkspaceModeOption,
   type WorkspaceModelOption,
 } from '@imperal/ui-kit/workspace';
-import { Button } from '@imperal/ui-kit/controls';
 import {
   VOICE_SPEED_OPTIONS,
   normalizeVoiceSpeed,
@@ -126,16 +124,9 @@ export interface MobileComposerIslandProps {
   testId?: string;
 }
 
-function formatDuration(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const mm = Math.floor(s / 60);
-  const ss = s % 60;
-  return `${mm}:${ss < 10 ? '0' : ''}${ss}`;
-}
-
 /**
  * Canonical Mobile Prompt Composer Island (1:1 parity with Webbee Desktop's DesktopComposerIsland
- * on top of @imperal/ui-kit/workspace WorkspaceComposerIsland v0.17.0).
+ * on top of @imperal/ui-kit/workspace WorkspaceComposerIsland v0.20.x).
  *
  * Keeps mode, model, Live Voice, and settings strictly on one single non-wrapping bottom row
  * on iPhone viewports so the Live Voice button never drops below the composer bar.
@@ -332,12 +323,39 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
     };
   }, [preferences, voice, currentSpeed, isRu]);
 
+  const canonicalVoiceState = useMemo<WorkspaceComposerVoiceState | undefined>(() => {
+    if (!voice) return undefined;
+    return {
+      recording: voice.recording,
+      transcribing: voice.transcribing,
+      elapsedSec: voice.elapsedSec,
+      bands: voice.bands,
+      autoSend: voice.autoSend,
+      onCancel: voice.onCancelRecord,
+      onStop: voice.onToggleRecord,
+      onFinishAndSend: voice.onFinishAndSend,
+      onToggleAutoSend: voice.onToggleAutoSend,
+      statusText: voice.transcribing
+        ? voice.transcribingTitle || tx('chat.voice_transcribing')
+        : undefined,
+      labels: {
+        cancel: isRu ? 'Отменить запись' : 'Cancel recording',
+        stopToDraft: isRu ? 'В черновик' : 'Insert to draft',
+        finishAndSend: isRu ? 'Отправить' : 'Send',
+        transcribing: voice.transcribingTitle || tx('chat.voice_transcribing'),
+        recording: voice.recordTitle || tx('chat.voice_record'),
+        autoSend: isRu ? '→ Отпр.' : '→ Send',
+        toDraft: isRu ? '→ Текст' : '→ Text',
+        equalizerAriaLabel: voice.recordTitle || tx('chat.voice_record'),
+      },
+    };
+  }, [voice, isRu]);
+
   const topSlot =
     aboveSlot ||
     queue.length > 0 ||
     attachments.length > 0 ||
-    voice?.recording ||
-    voice?.transcribing ? (
+    (voice?.recording && voice.liveTranscript && voice.liveTranscript.trim()) ? (
       <div className="flex flex-col gap-1.5 w-full">
         {aboveSlot}
 
@@ -421,80 +439,12 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
           </div>
         )}
 
-        {(voice?.recording || voice?.transcribing) && (
+        {voice?.recording && voice.liveTranscript && voice.liveTranscript.trim() && (
           <div
-            data-testid="composer-voice-bar"
-            className="ws-composer-voice-bar flex flex-col gap-1.5 px-2.5 py-2 text-xs"
+            data-testid="composer-voice-live-transcript"
+            className="ws-composer-voice-bar truncate px-2.5 py-1.5 text-2xs text-muted italic"
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0 flex-1">
-                {voice.transcribing ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0 text-primary" />
-                    <span className="truncate text-body">
-                      {voice.transcribingTitle || tx('chat.voice_transcribing')}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <span className="status-dot status-dot-fail shrink-0" />
-                    <span className="font-mono text-xs text-body shrink-0">
-                      {formatDuration(voice.elapsedSec)}
-                    </span>
-                    <div className="h-6 flex-1 min-w-0">
-                      <WorkspaceVoiceEqualizer
-                        bands={voice.bands}
-                        barCount={24}
-                        mode="recording"
-                        ariaLabel={voice.recordTitle || tx('chat.voice_record')}
-                        data-testid="composer-voice-equalizer"
-                      />
-                    </div>
-                  </>
-                )}
-              </div>
-              {voice.recording && !voice.transcribing && (
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="composer-voice-mode-toggle"
-                    onClick={voice.onToggleAutoSend}
-                    className="ws-composer-voice-mode-btn px-2 py-1 text-2xs font-medium text-muted hover:text-body whitespace-nowrap"
-                    title={
-                      voice.autoSend
-                        ? tx('chat.voice_autosend_on') || 'Auto-send'
-                        : tx('chat.voice_autosend_off') || 'Insert text'
-                    }
-                  >
-                    {voice.autoSend ? '→ Send' : '→ Text'}
-                  </button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    data-testid="composer-voice-cancel-btn"
-                    onClick={voice.onCancelRecord}
-                  >
-                    <X className="h-3 w-3" />
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="primary"
-                    data-testid="composer-voice-send-btn"
-                    onClick={voice.onFinishAndSend}
-                  >
-                    <SendIcon className="h-3 w-3" />
-                  </Button>
-                </div>
-              )}
-            </div>
-            {voice.recording && voice.liveTranscript && voice.liveTranscript.trim() && (
-              <div
-                data-testid="composer-voice-live-transcript"
-                className="truncate text-2xs text-muted italic px-0.5"
-              >
-                “{voice.liveTranscript.trim()}”
-              </div>
-            )}
+            “{voice.liveTranscript.trim()}”
           </div>
         )}
       </div>
@@ -514,6 +464,7 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
 
       <WorkspaceComposerIsland
         className="imp-mobile-ws-composer"
+        placement="docked"
         value={value}
         onChange={onChange}
         onSubmit={onSubmit}
@@ -531,6 +482,7 @@ export const MobileComposerIsland: React.FC<MobileComposerIslandProps> = ({
         onAttach={onAttachFiles ? handleAttachClick : undefined}
         onVoice={voice ? voice.onToggleRecord : undefined}
         voiceActive={Boolean(voice?.recording)}
+        voice={canonicalVoiceState}
         modes={modes}
         mode={composerMode}
         onModeChange={

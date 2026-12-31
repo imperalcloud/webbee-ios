@@ -35,6 +35,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   gateway_url: DEFAULT_GATEWAY_URL,
   panel_url: DEFAULT_PANEL_URL,
   theme: 'system',
+  effects_mode: 'auto',
   language: 'en',
   default_agent_mode: 'default',
   default_model_tier: '',
@@ -736,25 +737,21 @@ export async function gatewayFetch(
   return fetch(input, init);
 }
 
+import { sanitizeLinkUrl } from './extUrlSafety';
+
 /**
- * Opens an external HTTPS URL using Tauri opener plugin on iOS/Android/Desktop,
- * with browser fallback.
+ * Opens an external URL (`https://`, `mailto:`, `tel:`) using Tauri opener plugin on iOS/Android/Desktop,
+ * with browser fallback. Rejects unsafe schemes (`javascript:`, `data:`, `file:`, `http:`, protocol-relative `//`).
  */
 export async function openExternalUrl(url: string): Promise<void> {
-  const trimmed = (url || '').trim();
-  if (!trimmed) return;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return;
-  } catch {
-    return;
-  }
+  const safe = sanitizeLinkUrl(url);
+  if (!safe || safe.startsWith('/')) return;
 
   if (isTauriEnvironment()) {
     try {
       const opener = await import('@tauri-apps/plugin-opener');
       if (typeof opener.openUrl === 'function') {
-        await opener.openUrl(trimmed);
+        await opener.openUrl(safe);
         return;
       }
     } catch (err) {
@@ -763,6 +760,6 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
 
   if (typeof window !== 'undefined') {
-    window.open(trimmed, '_blank', 'noopener,noreferrer');
+    window.open(safe, '_blank', 'noopener,noreferrer');
   }
 }

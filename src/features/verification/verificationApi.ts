@@ -46,7 +46,7 @@ import { normalizeDeviceUserCode } from '@imperal/ui-kit/work';
 export { DEFAULT_PANEL_URL, normalizeDeviceUserCode, normalizeDeviceCode, formatDeviceCodeInput } from '@imperal/ui-kit/work';
 
 import { DEFAULT_GATEWAY_URL } from '../../lib/imperalConfig';
-import { hasCapability, normalizeResourceAccess } from '../../lib/access';
+import { getCurrentAccessUserId, hasCapability, normalizeResourceAccess } from '../../lib/access';
 import type { ResourceAccess, ResourceCapability } from '../../types';
 
 /**
@@ -901,29 +901,37 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
       asString(obj.owner_email) ??
       asString(accessObj?.owner_label) ??
       asString(obj.shared_by_label);
-    const resourceAccess = normalizeResourceAccess(accessObj, {
-      owner_id: ownerId ?? null,
-      owner_label: ownerLabel ?? null,
-      my_right: rawAccessRight ?? null,
-      my_role: asString(accessObj?.role) ?? asString(obj.my_role) ?? rawAccessRight ?? null,
-      share_id: shareId ?? null,
-      via: asString(accessObj?.via) ?? asString(obj.via) ?? null,
-      shared:
-        typeof obj.shared === 'boolean'
-          ? obj.shared
-          : isMemberActing ||
-            rawAccessKind?.toLowerCase() === 'shared_in' ||
-            rawAccessKind?.toLowerCase() === 'shared' ||
-            Boolean(shareId),
-      direction:
-        rawAccessKind?.toLowerCase() === 'shared_out'
-          ? 'outgoing'
-          : isMemberActing ||
-              rawAccessKind?.toLowerCase() === 'shared_in' ||
-              rawAccessKind?.toLowerCase() === 'shared'
-            ? 'incoming'
-            : null,
-    });
+    const currentUid = getCurrentAccessUserId();
+    const isSameOwner = Boolean(currentUid && ownerId && ownerId.trim() === currentUid);
+    const resourceAccess = normalizeResourceAccess(
+      accessObj,
+      {
+        owner_id: ownerId ?? null,
+        owner_label: ownerLabel ?? null,
+        my_right: rawAccessRight ?? null,
+        my_role: asString(accessObj?.role) ?? asString(obj.my_role) ?? rawAccessRight ?? null,
+        share_id: shareId ?? null,
+        via: asString(accessObj?.via) ?? asString(obj.via) ?? null,
+        shared:
+          typeof obj.shared === 'boolean'
+            ? obj.shared
+            : !isSameOwner &&
+              (isMemberActing ||
+                rawAccessKind?.toLowerCase() === 'shared_in' ||
+                rawAccessKind?.toLowerCase() === 'shared' ||
+                Boolean(shareId)),
+        direction:
+          rawAccessKind?.toLowerCase() === 'shared_out'
+            ? 'outgoing'
+            : !isSameOwner &&
+                (isMemberActing ||
+                  rawAccessKind?.toLowerCase() === 'shared_in' ||
+                  rawAccessKind?.toLowerCase() === 'shared')
+              ? 'incoming'
+              : null,
+      },
+      currentUid
+    );
     const accessKind = resourceAccess?.kind ?? rawAccessKind;
     const accessRight = resourceAccess?.right ?? rawAccessRight;
     const accessRole = resourceAccess?.role ?? asString(accessObj?.role);
@@ -932,10 +940,11 @@ export function normalizeLiveSessionsPayload(payload: unknown): LiveAgentSession
     const sharedFlag =
       typeof obj.shared === 'boolean'
         ? obj.shared
-        : isMemberActing ||
-          accessKind === 'shared_in' ||
-          rawAccessKind?.toLowerCase() === 'shared' ||
-          Boolean(shareId);
+        : !isSameOwner &&
+          (isMemberActing ||
+            accessKind === 'shared_in' ||
+            rawAccessKind?.toLowerCase() === 'shared' ||
+            Boolean(shareId));
     const pendingConsent =
       obj.pending_consent &&
       typeof obj.pending_consent === 'object' &&

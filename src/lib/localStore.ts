@@ -928,4 +928,255 @@ export const localStore = {
       // non-fatal
     }
   },
+
+  // ── SQLite Schema v2/v3 & Data Plane Media Cache (1:1 Desktop / imperal-client-core parity) ──
+
+  async searchMessagesFts(
+    query: string,
+    opts?: { conversationId?: string | null; limit?: number }
+  ): Promise<
+    Array<{
+      id: string;
+      conversation_id: string;
+      role: string;
+      content: string;
+      snippet: string;
+      ts: string;
+      rank: number;
+    }>
+  > {
+    if (!isTauriEnvironment() || !query.trim()) return [];
+    try {
+      const hits = await invokeCommand<
+        Array<{
+          id: string;
+          conversation_id: string;
+          role: string;
+          content: string;
+          snippet: string;
+          ts: string;
+          rank: number;
+        }>
+      >('local_db_search_messages_fts', {
+        query: query.trim(),
+        conversation_id: opts?.conversationId?.trim() || null,
+        limit: opts?.limit ?? 50,
+      });
+      return Array.isArray(hits) ? hits : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async kvGet<T = unknown>(key: string): Promise<T | null> {
+    if (!isTauriEnvironment() || !key.trim()) return null;
+    try {
+      const entry = await invokeCommand<{ key: string; value_json: string; updated_at: string } | null>(
+        'local_db_kv_get',
+        { key: key.trim() }
+      );
+      if (!entry || typeof entry.value_json !== 'string') return null;
+      return JSON.parse(entry.value_json) as T;
+    } catch {
+      return null;
+    }
+  },
+
+  async kvGetMany(keys: string[]): Promise<Record<string, unknown>> {
+    if (!isTauriEnvironment() || keys.length === 0) return {};
+    try {
+      const rawMap = await invokeCommand<Record<string, string>>('local_db_kv_get_many', {
+        keys: keys.map((k) => k.trim()).filter(Boolean),
+      });
+      const parsed: Record<string, unknown> = {};
+      if (rawMap && typeof rawMap === 'object') {
+        for (const [k, rawVal] of Object.entries(rawMap)) {
+          try {
+            parsed[k] = JSON.parse(rawVal);
+          } catch {
+            parsed[k] = rawVal;
+          }
+        }
+      }
+      return parsed;
+    } catch {
+      return {};
+    }
+  },
+
+  async kvSet(key: string, value: unknown): Promise<boolean> {
+    if (!isTauriEnvironment() || !key.trim()) return false;
+    try {
+      await invokeCommand('local_db_kv_set', {
+        key: key.trim(),
+        value_json: JSON.stringify(value),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
+  async kvDelete(key: string): Promise<boolean> {
+    if (!isTauriEnvironment() || !key.trim()) return false;
+    try {
+      return await invokeCommand<boolean>('local_db_kv_delete', { key: key.trim() });
+    } catch {
+      return false;
+    }
+  },
+
+  async kvListPrefix(
+    prefix = ''
+  ): Promise<Array<{ key: string; value_json: string; updated_at: string }>> {
+    if (!isTauriEnvironment()) return [];
+    try {
+      const rows = await invokeCommand<
+        Array<{ key: string; value_json: string; updated_at: string }>
+      >('local_db_kv_list_prefix', { prefix });
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return [];
+    }
+  },
+
+  async getBalanceSnapshot(): Promise<{
+    balance_tokens: number;
+    ledger_seq: number;
+    plan: string;
+    plan_status: string;
+    currency: string;
+    raw_json?: string | null;
+    updated_at: string;
+  } | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      return await invokeCommand('local_db_get_balance_snapshot');
+    } catch {
+      return null;
+    }
+  },
+
+  async upsertBalanceSnapshot(
+    snapshot: {
+      balance_tokens: number;
+      ledger_seq?: number;
+      plan?: string;
+      plan_status?: string;
+      currency?: string;
+      raw_json?: string | null;
+      updated_at?: string;
+    },
+    force = false
+  ): Promise<{
+    balance_tokens: number;
+    ledger_seq: number;
+    plan: string;
+    plan_status: string;
+    currency: string;
+    raw_json?: string | null;
+    updated_at: string;
+  } | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      return await invokeCommand('local_db_upsert_balance_snapshot', {
+        snapshot: {
+          balance_tokens: snapshot.balance_tokens,
+          ledger_seq: snapshot.ledger_seq ?? 0,
+          plan: snapshot.plan ?? '',
+          plan_status: snapshot.plan_status ?? '',
+          currency: snapshot.currency ?? 'tokens',
+          raw_json: snapshot.raw_json ?? null,
+          updated_at: snapshot.updated_at ?? '',
+        },
+        force,
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  async mediaCacheStats(): Promise<{
+    entry_count: number;
+    total_bytes: number;
+    quota_bytes: number;
+    paused: boolean;
+  } | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      return await invokeCommand('media_cache_stats');
+    } catch {
+      return null;
+    }
+  },
+
+  async mediaCacheClear(): Promise<{
+    entry_count: number;
+    total_bytes: number;
+    quota_bytes: number;
+    paused: boolean;
+  } | null> {
+    if (!isTauriEnvironment()) return null;
+    try {
+      return await invokeCommand('media_cache_clear');
+    } catch {
+      return null;
+    }
+  },
+
+  async mediaCacheSetPaused(paused: boolean): Promise<boolean> {
+    if (!isTauriEnvironment()) return false;
+    try {
+      return await invokeCommand<boolean>('media_cache_set_paused', { paused });
+    } catch {
+      return false;
+    }
+  },
+
+  async mediaCachePrefetch(
+    fileIds: string[],
+    gatewayUrl?: string | null
+  ): Promise<{
+    requested: number;
+    cached_hits: number;
+    fetched: number;
+    skipped_paused: number;
+    failed: number;
+  } | null> {
+    if (!isTauriEnvironment() || fileIds.length === 0) return null;
+    try {
+      return await invokeCommand('media_cache_prefetch', {
+        file_ids: fileIds,
+        gateway_url: gatewayUrl?.trim() || null,
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  async fileBusGetContent(
+    fileId: string,
+    opts?: { gatewayUrl?: string | null; forceRefresh?: boolean }
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    unsupported: boolean;
+    file_id: string;
+    name?: string | null;
+    mime: string;
+    size: number;
+    data_base64: string;
+    error?: string | null;
+  } | null> {
+    if (!isTauriEnvironment() || !fileId.trim()) return null;
+    try {
+      return await invokeCommand('file_bus_get_content', {
+        file_id: fileId.trim(),
+        gateway_url: opts?.gatewayUrl?.trim() || null,
+        force_refresh: opts?.forceRefresh ?? false,
+      });
+    } catch {
+      return null;
+    }
+  },
 };

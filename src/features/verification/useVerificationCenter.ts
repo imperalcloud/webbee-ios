@@ -3,6 +3,7 @@ import { canReleaseOnThisDevice, needsDeviceRelease, signDecision } from '../../
 import { isTauriEnvironment, listenEvent } from '../../lib/bridge';
 import { localStore } from '../../lib/localStore';
 import { playWebbeeNotificationSound, sendWebbeeOsNotification } from '../../lib/notifications';
+import { ingestAgentLiveEvent } from '../../lib/liveActivityStream';
 
 /** the kind a sign-in request's system notification carries: its click opens Security */
 export const SIGN_IN_NOTIFICATION_KIND = 'sign_in_request';
@@ -142,7 +143,7 @@ export function useVerificationCenter(
   const {
     signedIn,
     authenticated,
-    userId: _userId = null,
+    userId = null,
     token = null,
     gatewayUrl,
     previewMode = false,
@@ -702,6 +703,10 @@ export function useVerificationCenter(
         ? String(d.session_id ?? d.agent_id ?? d.id ?? '').trim()
         : '';
       if (aid && d) {
+        const isRuLocale =
+          typeof document !== 'undefined' &&
+          document.documentElement?.lang?.toLowerCase().startsWith('ru');
+        ingestAgentLiveEvent(aid, act || 'status', d, { isRu: isRuLocale });
         const rawState = String(d.activity_state ?? d.state ?? d.status ?? '').trim().toLowerCase();
         const mappedState: 'work' | 'wait' | 'idle' | 'fail' | undefined =
           act === 'turn_started' ||
@@ -827,6 +832,11 @@ export function useVerificationCenter(
           (d && typeof d.session_id === 'string' && d.session_id.trim()) ||
           '';
         if (!sid || !d) return;
+        const isRuLocale =
+          typeof document !== 'undefined' &&
+          document.documentElement?.lang?.toLowerCase().startsWith('ru');
+        const mirrorEventName = String(d.kind ?? d.event ?? d.type ?? 'mirror');
+        ingestAgentLiveEvent(sid, mirrorEventName, d, { isRu: isRuLocale });
         const stepLine =
           (typeof d.text === 'string' && d.text.trim()) ||
           (typeof d.line === 'string' && d.line.trim()) ||
@@ -988,14 +998,25 @@ export function useVerificationCenter(
           const live = a as LiveAgentSession;
           return live.id === id || (Boolean(live.conversation_id) && live.conversation_id === id);
         }) as LiveAgentSession | undefined;
-        const explicitOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
-        const derivedOwner =
+        const cleanSelfUid = typeof userId === 'string' ? userId.trim() : '';
+        const explicitOwnerRaw = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
+        const explicitOwner =
+          explicitOwnerRaw && (!cleanSelfUid || explicitOwnerRaw !== cleanSelfUid)
+            ? explicitOwnerRaw
+            : null;
+        const derivedOwnerRaw =
           matched &&
           (matched.resource_access?.kind === 'shared_in' ||
             matched.access_kind === 'shared_in' ||
             matched.access_kind === 'shared' ||
-            matched.shared)
+            (matched.shared &&
+              matched.resource_access?.kind !== 'own' &&
+              matched.resource_access?.kind !== 'shared_out'))
             ? matched.resource_access?.owner_id || matched.owner_id || null
+            : null;
+        const derivedOwner =
+          derivedOwnerRaw && (!cleanSelfUid || derivedOwnerRaw.trim() !== cleanSelfUid)
+            ? derivedOwnerRaw.trim()
             : null;
         const targetSessionId = matched?.id || id;
         const targetConversationId = matched?.conversation_id || null;
@@ -1016,7 +1037,7 @@ export function useVerificationCenter(
         if (mountedRef.current) setPokingAgentId(null);
       }
     },
-    [client, previewMode, refresh]
+    [client, previewMode, refresh, userId]
   );
 
   const pendingConfirmations = useMemo(

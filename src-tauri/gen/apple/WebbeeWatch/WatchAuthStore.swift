@@ -39,6 +39,16 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
     @Published var lastSyncError: String? = nil
     @Published var deviceAuthState: WatchDeviceAuthState = .idle
 
+    /// Receives non-secret `live_stream` snapshots pushed from paired iPhone over WatchConnectivity.
+    var onLiveStreamPayload: (([String: Any]) -> Void)? {
+        didSet {
+            if let cached = latestLiveStreamPayload {
+                onLiveStreamPayload?(cached)
+            }
+        }
+    }
+    private var latestLiveStreamPayload: [String: Any]?
+
     var isAuthenticated: Bool {
         !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -739,6 +749,41 @@ final class WatchAuthStore: NSObject, ObservableObject, WCSessionDelegate {
                 }
             }
         }
+        if let liveStream = payload["live_stream"] as? [String: Any] {
+            latestLiveStreamPayload = liveStream
+            onLiveStreamPayload?(liveStream)
+        }
+    }
+
+    func requestLiveStreamFromPhone() {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable else { return }
+        session.sendMessage(["action": "requestLiveStream"], replyHandler: { reply in
+            Task { @MainActor [weak self] in
+                self?.applyPreferencesPayload(reply)
+            }
+        }, errorHandler: { err in
+            NSLog("[WatchAuthStore] requestLiveStream warning: %@", err.localizedDescription)
+        })
+    }
+
+    func sendLiveAgentSelectionToPhone(_ agentId: String) {
+        let cleanId = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable else { return }
+        session.sendMessage(
+            ["action": "selectLiveAgent", "agent_id": cleanId],
+            replyHandler: { reply in
+                Task { @MainActor [weak self] in
+                    self?.applyPreferencesPayload(reply)
+                }
+            },
+            errorHandler: { err in
+                NSLog("[WatchAuthStore] selectLiveAgent warning: %@", err.localizedDescription)
+            }
+        )
     }
 
     private func loadPersistedState() {

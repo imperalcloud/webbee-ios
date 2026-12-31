@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import LocalAuthentication
+import Network
 import ObjectiveC.runtime
 import Security
 import UIKit
@@ -25,6 +26,9 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
     @objc public static let shared = WebbeeIOSBridge()
 
     private var lastSyncedDigest: String = ""
+    private var lastWatchLiveDigest: String = ""
+    private var lastWatchLivePushAt: Date = .distantPast
+    private var cachedSharedSnapshot: WebbeeSharedLiveSnapshot = .idle
     private var syncTimer: Timer?
     private var started = false
     private var currentLiveActivityId: String?
@@ -45,6 +49,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         UnsafePointer<CChar>?,
         UnsafePointer<CChar>?
     ) -> Void
+    public typealias RustRuntimeEventFn = @convention(c) (UnsafePointer<CChar>?) -> Void
     public static let bgRefreshTaskIdentifier = "io.imperal.webbee.mobile.refresh"
 
     private var rustApproveWatchCodeFn: RustApproveWatchCodeFn?
@@ -53,10 +58,22 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
     private var rustForegroundFn: RustForegroundFn?
     private var rustBgRefreshFn: RustBgRefreshFn?
     private var rustApnsTokenFn: RustApnsTokenFn?
+    private var rustRuntimeEventFn: RustRuntimeEventFn?
     private var bgTaskRegistered = false
     private var apnsDelegateHooked = false
     private var cachedApnsTokenHex: String?
     private let bgRefreshQueue = DispatchQueue(label: "io.imperal.webbee.ios.bgrefresh", qos: .utility)
+
+    // Native iOS runtime state (Low Power Mode + NWPathMonitor Wi-Fi <-> Cellular transitions)
+    private let runtimeStateLock = NSLock()
+    private let networkMonitorQueue = DispatchQueue(label: "io.imperal.webbee.ios.netpath", qos: .utility)
+    private var networkPathMonitor: NWPathMonitor?
+    private var lastLowPowerModeEnabled: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var lastNetworkSatisfied: Bool = true
+    private var lastNetworkInterface: String = "unknown"
+    private var lastNetworkExpensive: Bool = false
+    private var lastNetworkConstrained: Bool = false
+    private var hasReceivedInitialNetworkPath: Bool = false
 
     // Native notification sound player (bypasses WKWebView autoplay restrictions)
     private var notificationSoundPlayer: AVAudioPlayer?
@@ -103,6 +120,43 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         configureAudioSession()
         activateWatchConnectivity()
         UNUserNotificationCenter.current().delegate = self
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleLiveActivityFocusNotification(_:)),
+            name: .webbeeLiveActivityFocusChanged,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handlePowerStateDidChange),
+            name: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioSessionInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioSessionRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        startNetworkPathMonitor()
+    }
+
+    @objc private func handleLiveActivityFocusNotification(_ note: Notification) {
+        guard let targetId = (note.userInfo?["agent_id"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetId.isEmpty else {
+            return
+        }
+        let updated = cachedSharedSnapshot.focusing(slotId: targetId)
+        cachedSharedSnapshot = updated
+        WebbeeSharedSnapshotStore.save(updated, reloadWidget: true)
+        pushLiveSnapshotToWatch(updated, force: true)
     }
 
     @objc private func handleAppDidFinishLaunching() {
@@ -409,6 +463,210 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         }
     }
 
+    public func registerRustRuntimeEventHandler(_ handler: RustRuntimeEventFn?) {
+        rustRuntimeEventFn = handler
+        emitRuntimeEvent([
+            "kind": "runtime_snapshot",
+            "low_power_mode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "network_satisfied": currentNetworkStatus().satisfied,
+            "network_interface": currentNetworkStatus().interface,
+            "network_expensive": currentNetworkStatus().expensive,
+            "network_constrained": currentNetworkStatus().constrained,
+        ])
+    }
+
+    // MARK: - Low Power Mode, AVAudioSession Resilience & NWPathMonitor (Wi-Fi <-> 5G)
+
+    private func currentNetworkStatus() -> (satisfied: Bool, interface: String, expensive: Bool, constrained: Bool) {
+        runtimeStateLock.lock()
+        defer { runtimeStateLock.unlock() }
+        return (lastNetworkSatisfied, lastNetworkInterface, lastNetworkExpensive, lastNetworkConstrained)
+    }
+
+    public func getRuntimeStatusJson() -> String {
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let net = currentNetworkStatus()
+        return jsonString(from: [
+            "supported": true,
+            "low_power_mode": lowPower,
+            "network_satisfied": net.satisfied,
+            "network_interface": net.interface,
+            "network_expensive": net.expensive,
+            "network_constrained": net.constrained,
+            "ts": Int(Date().timeIntervalSince1970 * 1000),
+        ])
+    }
+
+    private func emitRuntimeEvent(_ fields: [String: Any]) {
+        guard let fn = rustRuntimeEventFn else { return }
+        var payload = fields
+        payload["ts"] = Int(Date().timeIntervalSince1970 * 1000)
+        let encoded = jsonString(from: payload)
+        encoded.withCString { cStr in
+            fn(cStr)
+        }
+    }
+
+    @objc private func handlePowerStateDidChange() {
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        runtimeStateLock.lock()
+        let changed = (lowPower != lastLowPowerModeEnabled)
+        lastLowPowerModeEnabled = lowPower
+        runtimeStateLock.unlock()
+        if changed {
+            NSLog("[WebbeeIOSBridge] Low Power Mode changed -> %@", lowPower ? "ON" : "OFF")
+        }
+        emitRuntimeEvent([
+            "kind": "power_state",
+            "low_power_mode": lowPower,
+        ])
+    }
+
+    @objc private func handleAudioSessionInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: rawType) else {
+            return
+        }
+        switch type {
+        case .began:
+            NSLog("[WebbeeIOSBridge] AVAudioSession interruption BEGAN")
+            voiceAudioQueue.async { [weak self] in
+                guard let self else { return }
+                self.voicePlayerNode?.pause()
+                self.voiceEngine?.pause()
+                self.activeEncodedPlayer?.pause()
+            }
+            emitRuntimeEvent([
+                "kind": "audio_interruption",
+                "phase": "began",
+                "should_resume": false,
+            ])
+        case .ended:
+            let rawOpts = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let opts = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
+            let shouldResume = opts.contains(.shouldResume)
+            NSLog("[WebbeeIOSBridge] AVAudioSession interruption ENDED (shouldResume=%@)", shouldResume ? "true" : "false")
+            let wantVoice = isVoiceChatAudioMode || voiceSessionActive
+            configureAudioSession(voiceChat: wantVoice)
+            if voiceSessionActive {
+                voiceAudioQueue.async { [weak self] in
+                    guard let self else { return }
+                    if let engine = self.voiceEngine, !engine.isRunning {
+                        try? engine.start()
+                        self.voicePlayerNode?.play()
+                    }
+                    if shouldResume {
+                        self.activeEncodedPlayer?.play()
+                    }
+                }
+            }
+            emitRuntimeEvent([
+                "kind": "audio_interruption",
+                "phase": "ended",
+                "should_resume": shouldResume,
+            ])
+        @unknown default:
+            break
+        }
+    }
+
+    @objc private func handleAudioSessionRouteChange(_ notification: Notification) {
+        let userInfo = notification.userInfo
+        let rawReason = userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+        let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason) ?? .unknown
+        let reasonLabel: String
+        switch reason {
+        case .newDeviceAvailable: reasonLabel = "new_device_available"
+        case .oldDeviceUnavailable: reasonLabel = "old_device_unavailable"
+        case .categoryChange: reasonLabel = "category_change"
+        case .override: reasonLabel = "override"
+        case .wakeFromSleep: reasonLabel = "wake_from_sleep"
+        case .noSuitableRouteForCategory: reasonLabel = "no_suitable_route"
+        case .routeConfigurationChange: reasonLabel = "route_configuration_change"
+        default: reasonLabel = "unknown"
+        }
+
+        let currentOutputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        let outputPort = currentOutputs.first?.portType.rawValue ?? "unknown"
+
+        if (reason == .oldDeviceUnavailable || reason == .newDeviceAvailable) && (isVoiceChatAudioMode || voiceSessionActive) {
+            configureAudioSession(voiceChat: true)
+            if voiceSessionActive {
+                voiceAudioQueue.async { [weak self] in
+                    guard let self else { return }
+                    if let engine = self.voiceEngine, !engine.isRunning {
+                        try? engine.start()
+                        self.voicePlayerNode?.play()
+                    }
+                }
+            }
+        }
+
+        NSLog("[WebbeeIOSBridge] AVAudioSession routeChange reason=%@ output=%@", reasonLabel, outputPort)
+        emitRuntimeEvent([
+            "kind": "audio_route_change",
+            "reason": reasonLabel,
+            "output_port": outputPort,
+        ])
+    }
+
+    private func startNetworkPathMonitor() {
+        guard networkPathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let satisfied = (path.status == .satisfied)
+            let iface: String
+            if !satisfied {
+                iface = "none"
+            } else if path.usesInterfaceType(.wifi) {
+                iface = "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                iface = "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                iface = "wired"
+            } else {
+                iface = "other"
+            }
+            let expensive = path.isExpensive
+            let constrained = path.isConstrained
+
+            self.runtimeStateLock.lock()
+            let wasInitialized = self.hasReceivedInitialNetworkPath
+            let prevSatisfied = self.lastNetworkSatisfied
+            let prevIface = self.lastNetworkInterface
+            self.lastNetworkSatisfied = satisfied
+            self.lastNetworkInterface = iface
+            self.lastNetworkExpensive = expensive
+            self.lastNetworkConstrained = constrained
+            self.hasReceivedInitialNetworkPath = true
+            self.runtimeStateLock.unlock()
+
+            let changed = !wasInitialized || prevSatisfied != satisfied || prevIface != iface
+            guard changed else { return }
+            let switchedInterface = wasInitialized && prevSatisfied && satisfied && prevIface != iface && prevIface != "unknown"
+            NSLog(
+                "[WebbeeIOSBridge] NWPathMonitor satisfied=%@ iface=%@ prev=%@ switched=%@",
+                satisfied ? "true" : "false",
+                iface,
+                prevIface,
+                switchedInterface ? "true" : "false"
+            )
+            self.emitRuntimeEvent([
+                "kind": "network_path_change",
+                "network_satisfied": satisfied,
+                "network_interface": iface,
+                "previous_interface": prevIface,
+                "switched_interface": switchedInterface,
+                "network_expensive": expensive,
+                "network_constrained": constrained,
+            ])
+        }
+        networkPathMonitor = monitor
+        monitor.start(queue: networkMonitorQueue)
+    }
+
     // MARK: - Dynamic Island / ActivityKit Live Activity
 
     public func updateLiveActivity(
@@ -431,6 +689,15 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         var deepLink = normalizedMode == "approval"
             ? "webbee://security"
             : (normalizedMode == "agents" ? "webbee://agent" : "webbee://voice")
+        var taskTitle = ""
+        var actionLine = ""
+        var thinkingLine = ""
+        var guideLine = ""
+        var alertText = ""
+        var stepLabel = ""
+        var focusedAgentId = ""
+        var rawAgentSlots: [[String: Any]] = []
+        var rawRecentBeats: [[String: Any]] = []
 
         if let data = metaJson.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -450,18 +717,139 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
                 progress = max(0, min(1, Double(v) / 100.0))
             }
             if let v = obj["device_label"] as? String {
-                deviceLabel = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+                deviceLabel = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(36))
             }
             if let v = obj["deep_link"] as? String {
                 let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
                 if clean.hasPrefix("webbee://") {
-                    deepLink = String(clean.prefix(160))
+                    deepLink = String(clean.prefix(120))
                 }
+            }
+            if let v = obj["task_title"] as? String {
+                taskTitle = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+            }
+            if let v = obj["action_line"] as? String {
+                actionLine = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            }
+            if let v = obj["thinking_line"] as? String {
+                thinkingLine = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            }
+            if let v = obj["guide_line"] as? String {
+                guideLine = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            }
+            if let v = obj["alert_text"] as? String {
+                alertText = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+            }
+            if let v = obj["step_label"] as? String {
+                stepLabel = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+            }
+            if let v = obj["focused_agent_id"] as? String {
+                focusedAgentId = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+            }
+            if let rawSlots = obj["agent_slots"] as? [[String: Any]] {
+                rawAgentSlots = Array(rawSlots.prefix(4))
+            }
+            if let rawBeats = obj["recent_beats"] as? [[String: Any]] {
+                rawRecentBeats = Array(rawBeats.prefix(5))
             }
         }
 
+        let resolvedTaskTitle = taskTitle.isEmpty ? String(subtitle.prefix(96)) : taskTitle
+        let resolvedActionLine = actionLine.isEmpty ? String(transcript.prefix(120)) : actionLine
+
+        var sharedSlots: [WebbeeSharedAgentSlot] = []
+        for rawSlot in rawAgentSlots {
+            let slotId = (rawSlot["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let slotName = (rawSlot["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slotId.isEmpty, !slotName.isEmpty else { continue }
+            let slotKind = (rawSlot["kind"] as? String ?? "agent").trimmingCharacters(in: .whitespacesAndNewlines)
+            let slotPhase = (rawSlot["phase"] as? String ?? "working").trimmingCharacters(in: .whitespacesAndNewlines)
+            let slotTask = String((rawSlot["task"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(72))
+            let slotAction = String((rawSlot["actionLine"] as? String ?? rawSlot["action_line"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+            let slotThinking = String((rawSlot["thinkingLine"] as? String ?? rawSlot["thinking_line"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+            let slotGuide = String((rawSlot["guideLine"] as? String ?? rawSlot["guide_line"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+            var slotProgress: Double = 0
+            if let p = rawSlot["progress"] as? Double, p.isFinite {
+                slotProgress = max(0, min(1, p > 1.0 ? p / 100.0 : p))
+            } else if let p = rawSlot["progress"] as? Int {
+                slotProgress = max(0, min(1, Double(p) / 100.0))
+            }
+            let slotStep = String((rawSlot["stepLabel"] as? String ?? rawSlot["step_label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+            let slotDev = String((rawSlot["deviceLabel"] as? String ?? rawSlot["device_label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(28))
+            let slotLinkRaw = (rawSlot["deepLink"] as? String ?? rawSlot["deep_link"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let slotLink = slotLinkRaw.hasPrefix("webbee://") ? String(slotLinkRaw.prefix(96)) : "webbee://agent"
+            let slotAlert = (rawSlot["hasAlert"] as? Bool) ?? (rawSlot["has_alert"] as? Bool) ?? false
+            let slotRawBeats = (rawSlot["recentBeats"] as? [[String: Any]]) ?? (rawSlot["recent_beats"] as? [[String: Any]]) ?? []
+            let slotBeats = slotRawBeats.prefix(5).enumerated().compactMap {
+                WebbeeSharedLiveBeat.from(dictionary: $0.element, fallbackIndex: $0.offset)
+            }
+            sharedSlots.append(
+                WebbeeSharedAgentSlot(
+                    id: String(slotId.prefix(40)),
+                    kind: slotKind.isEmpty ? "agent" : String(slotKind.prefix(16)),
+                    name: String(slotName.prefix(28)),
+                    phase: slotPhase.isEmpty ? "working" : String(slotPhase.prefix(16)),
+                    task: slotTask,
+                    actionLine: slotAction,
+                    thinkingLine: slotThinking,
+                    guideLine: slotGuide,
+                    progress: slotProgress,
+                    stepLabel: slotStep,
+                    deviceLabel: slotDev,
+                    deepLink: slotLink,
+                    hasAlert: slotAlert,
+                    recentBeats: slotBeats
+                )
+            )
+        }
+
+        let sharedBeats = rawRecentBeats.enumerated().compactMap {
+            WebbeeSharedLiveBeat.from(dictionary: $0.element, fallbackIndex: $0.offset)
+        }
+        let sharedSnapshot = WebbeeSharedLiveSnapshot(
+            active: normalizedPhase.lowercased() != "idle" || waitingCount > 0 || !sharedSlots.isEmpty,
+            phase: normalizedPhase,
+            mode: normalizedMode,
+            subtitle: String(subtitle.prefix(96)),
+            taskTitle: resolvedTaskTitle,
+            actionLine: resolvedActionLine,
+            thinkingLine: thinkingLine,
+            guideLine: guideLine,
+            alertText: alertText,
+            stepLabel: stepLabel,
+            activeAgentsCount: activeAgentsCount,
+            waitingCount: waitingCount,
+            progress: progress,
+            deviceLabel: deviceLabel,
+            deepLink: deepLink,
+            focusedAgentId: focusedAgentId,
+            agentSlots: sharedSlots,
+            recentBeats: sharedBeats,
+            updatedAt: Date()
+        )
+        cachedSharedSnapshot = sharedSnapshot
+        WebbeeSharedSnapshotStore.save(sharedSnapshot, reloadWidget: true)
+        pushLiveSnapshotToWatch(sharedSnapshot, force: false)
+
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
+            let agentSlots: [WebbeeLiveAgentSlot] = sharedSlots.map { slot in
+                WebbeeLiveAgentSlot(
+                    id: slot.id,
+                    kind: slot.kind,
+                    name: slot.name,
+                    phase: slot.phase,
+                    task: slot.task,
+                    actionLine: slot.actionLine,
+                    thinkingLine: slot.thinkingLine,
+                    guideLine: slot.guideLine,
+                    progress: slot.progress,
+                    stepLabel: slot.stepLabel,
+                    deviceLabel: slot.deviceLabel,
+                    deepLink: slot.deepLink,
+                    hasAlert: slot.hasAlert
+                )
+            }
             Task { @MainActor in
                 let auth = ActivityAuthorizationInfo()
                 guard auth.areActivitiesEnabled else {
@@ -471,14 +859,22 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
                 let state = WebbeeLiveActivityAttributes.ContentState(
                     phase: normalizedPhase,
                     mode: normalizedMode,
-                    subtitle: String(subtitle.prefix(120)),
-                    transcript: String(transcript.prefix(180)),
-                    reply: String(reply.prefix(180)),
+                    subtitle: String(subtitle.prefix(96)),
+                    transcript: String(transcript.prefix(120)),
+                    reply: String(reply.prefix(120)),
+                    taskTitle: resolvedTaskTitle,
+                    actionLine: resolvedActionLine,
+                    thinkingLine: thinkingLine,
+                    guideLine: guideLine,
+                    alertText: alertText,
+                    stepLabel: stepLabel,
                     activeAgentsCount: activeAgentsCount,
                     waitingCount: waitingCount,
                     progress: progress,
                     deviceLabel: deviceLabel,
                     deepLink: deepLink,
+                    focusedAgentId: focusedAgentId,
+                    agentSlots: agentSlots,
                     updatedAt: Date()
                 )
                 let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(600))
@@ -513,6 +909,10 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
 
     public func endLiveActivity() {
         setVoiceChatAudioMode(active: false)
+        let idleSnapshot = WebbeeSharedLiveSnapshot.idle
+        cachedSharedSnapshot = idleSnapshot
+        WebbeeSharedSnapshotStore.save(idleSnapshot, reloadWidget: true)
+        pushLiveSnapshotToWatch(idleSnapshot, force: true)
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
             Task { @MainActor in
@@ -759,7 +1159,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         let session = WCSession.default
         guard session.activationState == .activated else { return }
 
-        let payload = loadNonSecretWatchContext()
+        var payload = loadNonSecretWatchContext()
         let gw = payload["gateway_url"] as? String ?? ""
         let lang = payload["language"] as? String ?? ""
         let acc = payload["account"] as? String ?? ""
@@ -769,6 +1169,7 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             return
         }
         lastSyncedDigest = digest
+        payload["live_stream"] = cachedSharedSnapshot.watchPayloadDictionary
 
         do {
             try session.updateApplicationContext(payload)
@@ -780,6 +1181,39 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             session.sendMessage(payload, replyHandler: nil) { err in
                 NSLog("[WebbeeIOSBridge] sendMessage warning: %@", err.localizedDescription)
             }
+        }
+    }
+
+    /// Streams non-secret live thought beats (Webbee, Guide, tools, agents, progress, alerts)
+    /// to paired Apple Watch over WatchConnectivity. Zero tokens ever leave iPhone.
+    private func pushLiveSnapshotToWatch(_ snapshot: WebbeeSharedLiveSnapshot, force: Bool) {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+
+        let digest = "\(snapshot.active)|\(snapshot.phase)|\(snapshot.focusedAgentId)|\(snapshot.activeAgentsCount)|\(snapshot.waitingCount)|\(snapshot.taskTitle)|\(snapshot.actionLine)|\(snapshot.guideLine)|\(snapshot.thinkingLine)|\(snapshot.recentBeats.last?.id ?? "")|\(Int(round(snapshot.progress * 100)))"
+        let now = Date()
+        if !force && digest == lastWatchLiveDigest {
+            return
+        }
+        if !force && now.timeIntervalSince(lastWatchLivePushAt) < 0.75 {
+            return
+        }
+        lastWatchLiveDigest = digest
+        lastWatchLivePushAt = now
+
+        var ctx = loadNonSecretWatchContext()
+        ctx["live_stream"] = snapshot.watchPayloadDictionary
+
+        if session.isReachable {
+            session.sendMessage(["live_stream": snapshot.watchPayloadDictionary], replyHandler: nil) { err in
+                NSLog("[WebbeeIOSBridge] live_stream sendMessage warning: %@", err.localizedDescription)
+            }
+        }
+        do {
+            try session.updateApplicationContext(ctx)
+        } catch {
+            NSLog("[WebbeeIOSBridge] live_stream updateApplicationContext warning: %@", error.localizedDescription)
         }
     }
 
@@ -882,9 +1316,49 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
             return
         }
 
+        if action == "requestLiveStream" {
+            let snap = cachedSharedSnapshot.active
+                ? cachedSharedSnapshot
+                : (WebbeeSharedSnapshotStore.load() ?? cachedSharedSnapshot)
+            replyHandler([
+                "ok": true,
+                "live_stream": snap.watchPayloadDictionary,
+            ])
+            return
+        }
+
+        if action == "selectLiveAgent" {
+            let targetId = (message["agent_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !targetId.isEmpty {
+                let updated = cachedSharedSnapshot.focusing(slotId: targetId)
+                cachedSharedSnapshot = updated
+                WebbeeSharedSnapshotStore.save(updated, reloadWidget: true)
+                #if canImport(ActivityKit)
+                if #available(iOS 16.2, *) {
+                    Task { @MainActor in
+                        let activeActivities = Activity<WebbeeLiveActivityAttributes>.activities.filter {
+                            $0.activityState == .active
+                        }
+                        for activity in activeActivities {
+                            let nextState = activity.content.state.focusing(slotId: targetId)
+                            let content = ActivityContent(state: nextState, staleDate: Date().addingTimeInterval(600))
+                            await activity.update(content)
+                        }
+                    }
+                }
+                #endif
+                replyHandler([
+                    "ok": true,
+                    "live_stream": updated.watchPayloadDictionary,
+                ])
+                return
+            }
+        }
+
         if action == "syncContext" || action == "syncAuth" {
             var ctx = loadNonSecretWatchContext()
             ctx["pairing_required"] = true
+            ctx["live_stream"] = cachedSharedSnapshot.watchPayloadDictionary
             replyHandler(ctx)
             return
         }
@@ -1714,4 +2188,17 @@ public func webbee_ios_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
 public func webbee_ios_protect_path(_ path: UnsafePointer<CChar>?) -> Bool {
     guard let path else { return false }
     return WebbeeIOSBridge.shared.protectLocalStoragePath(String(cString: path))
+}
+
+@_cdecl("webbee_ios_get_runtime_status")
+public func webbee_ios_get_runtime_status() -> UnsafeMutablePointer<CChar>? {
+    let json = WebbeeIOSBridge.shared.getRuntimeStatusJson()
+    return strdup(json)
+}
+
+@_cdecl("webbee_ios_register_rust_runtime_event_handler")
+public func webbee_ios_register_rust_runtime_event_handler(
+    _ handlerFn: WebbeeIOSBridge.RustRuntimeEventFn?
+) {
+    WebbeeIOSBridge.shared.registerRustRuntimeEventHandler(handlerFn)
 }

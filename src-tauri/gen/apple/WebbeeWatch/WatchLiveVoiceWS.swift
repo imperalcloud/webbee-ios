@@ -58,7 +58,7 @@ enum WatchTurnTextFormatter {
         case "context", "preparing", "loading_context":
             return isRu ? "Читаю контекст…" : "Reading context…"
         case "guide", "routing":
-            return isRu ? "Гид оценивает…" : "Guide reviewing…"
+            return isRu ? "Webbee оценивает…" : "Webbee reviewing…"
         case "thinking", "planning", "reasoning":
             return isRu ? "Продумываю шаги…" : "Thinking…"
         case "tools", "tool", "executing", "running":

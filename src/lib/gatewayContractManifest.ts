@@ -46,6 +46,7 @@ export const GATEWAY_CONTRACT_SNAPSHOT = {
 export const FORBIDDEN_LEGACY_GATEWAY_ROUTES: Readonly<Record<string, string>> = {
   '/v1/settings': 'Does not exist (404) on live gateway; use canonical GET/PATCH /v1/me/settings (with `{ security: ... }` for Zero-Trust settings).',
   '/v1/auth/sessions/device-key': 'Does not exist (404) on live gateway; use canonical /v1/auth/sessions/current/device-key + /challenge flow.',
+  '/v1/auth/cli/device/code': 'Returns HTTP 405 on live gateway; use canonical POST /v1/auth/cli/device/authorize.',
   '/v1/agent/sessions/{param}/message': 'Does not exist (404) on live gateway; use POST /v1/agents/{id}/poke or /v1/agent/sessions/{id}/inject.',
   '/v1/agents/{param}/passport': 'Does not exist (404) on live gateway.',
 };
@@ -54,9 +55,7 @@ export const FORBIDDEN_LEGACY_GATEWAY_ROUTES: Readonly<Record<string, string>> =
  * Non-client allowlist entries in `src-tauri/src/http_proxy.rs` (`is_public_auth_path`)
  * kept strictly for backward-compatible unauthenticated proxy pass-through checks.
  */
-export const ALLOWED_PROXY_PUBLIC_ALLOWLIST_ONLY: readonly string[] = [
-  '/v1/auth/cli/device/code',
-];
+export const ALLOWED_PROXY_PUBLIC_ALLOWLIST_ONLY: readonly string[] = [];
 
 /**
  * Concrete static instantiations of parametric routes used in client code.
@@ -77,6 +76,8 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   { path: '/v1/auth/.well-known/auth-config', methods: ['GET'], gatewayModule: 'app/auth/router.py' },
   { path: '/v1/auth/login', methods: ['POST'], gatewayModule: 'app/auth/router.py', bodyRequired: ['email', 'password'] },
   { path: '/v1/auth/login/poll', methods: ['POST'], gatewayModule: 'app/auth/router.py', bodyRequired: ['approval_token'] },
+  { path: '/v1/auth/register', methods: ['POST'], gatewayModule: 'app/auth/router.py' },
+  { path: '/v1/auth/forgot-password', methods: ['POST'], gatewayModule: 'app/auth/router.py' },
   { path: '/v1/auth/refresh', methods: ['POST'], gatewayModule: 'app/auth/router.py', bodyRequired: ['refresh_token'] },
   { path: '/v1/auth/logout', methods: ['POST'], gatewayModule: 'app/auth/router.py', bodyRequired: ['refresh_token'] },
   { path: '/v1/auth/me', methods: ['GET'], gatewayModule: 'app/auth/router.py' },
@@ -323,6 +324,8 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   { path: '/v1/files/{param}/content', methods: ['GET'], gatewayModule: 'app/files/router.py', queryParams: ['owner_id'] },
   { path: '/v1/files/{param}/signed-url', methods: ['POST'], gatewayModule: 'app/files/router.py', queryParams: ['owner_id'] },
   { path: '/v1/extensions/{param}/call', methods: ['POST'], gatewayModule: 'app/extension_call/router.py', bodyRequired: ['function', 'user_id'] },
+  { path: '/v1/extensions/{param}/batch', methods: ['POST'], gatewayModule: 'app/extension_call/router.py', bodyRequired: ['calls', 'user_id'] },
+  { path: '/v1/extensions/{param}/batch/stream', methods: ['POST'], gatewayModule: 'app/extension_call/router.py', bodyRequired: ['calls', 'user_id'] },
   { path: '/v1/me/extensions', methods: ['GET'], gatewayModule: 'app/user_extensions/router.py' },
   { path: '/v1/me/extensions/disable', methods: ['POST'], gatewayModule: 'app/user_extensions/router.py', bodyRequired: ['app_id'] },
   { path: '/v1/me/extensions/disable/{param}', methods: ['DELETE'], gatewayModule: 'app/user_extensions/router.py' },
@@ -342,6 +345,8 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   { path: '/v1/automations/{param}', methods: ['DELETE'], gatewayModule: 'app/automations/router.py' },
   { path: '/v1/automations/{param}/pause', methods: ['POST'], gatewayModule: 'app/automations/router.py' },
   { path: '/v1/automations/{param}/resume', methods: ['POST'], gatewayModule: 'app/automations/router.py' },
+  { path: '/v1/billing/plans', methods: ['GET'], gatewayModule: 'app/billing/router.py' },
+  { path: '/v1/billing/pricing-schema', methods: ['GET'], gatewayModule: 'app/billing/router.py' },
   { path: '/v1/billing/wallet', methods: ['GET'], gatewayModule: 'app/billing/router.py' },
   { path: '/v1/billing/checkout', methods: ['POST'], gatewayModule: 'app/billing/router.py', bodyRequired: ['plan'] },
   { path: '/v1/billing/subscribe', methods: ['POST'], gatewayModule: 'app/billing/router.py', bodyRequired: ['plan_id'] },
@@ -354,6 +359,20 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   { path: '/v1/connectors/telegram/status', methods: ['GET'], gatewayModule: 'app/connectors/telegram_router.py' },
   { path: '/v1/connectors/telegram/link', methods: ['POST'], gatewayModule: 'app/connectors/telegram_router.py' },
   { path: '/v1/connectors/telegram/unlink', methods: ['POST'], gatewayModule: 'app/connectors/telegram_router.py' },
+
+  // ─── Activity Center v0.20.2: Cloud SSH Connections, Active Tasks & Coding Remote ─
+  { path: '/v1/connections', methods: ['GET', 'POST'], gatewayModule: 'app/connections/router.py' },
+  { path: '/v1/connections/{param}', methods: ['DELETE'], gatewayModule: 'app/connections/router.py' },
+  { path: '/v1/connections/{param}/test', methods: ['POST'], gatewayModule: 'app/connections/router.py' },
+  { path: '/v1/tasks/active', methods: ['GET'], gatewayModule: 'app/tasks/router.py' },
+  { path: '/v1/tasks/{param}/cancel', methods: ['POST'], gatewayModule: 'app/tasks/router.py' },
+  {
+    path: '/v1/me/coding-remote',
+    methods: ['GET', 'PUT'],
+    gatewayModule: 'app/coding_remote/me_router.py',
+    strictBodyAllowed: ['enabled', 'mirror', 'session_id', 'steer'],
+  },
+  { path: '/v1/me/coding-remote/off', methods: ['POST'], gatewayModule: 'app/coding_remote/me_router.py' },
 ];
 
 const ROUTE_BY_PATH = new Map<string, GatewayRouteContract>(

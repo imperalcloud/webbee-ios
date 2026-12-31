@@ -12,7 +12,9 @@ import {
   resolveCrossAccountOwnerId,
   resolveResourceAccess,
   rightToRole,
+  setCurrentAccessUserId,
 } from '../access';
+import { normalizeLiveSessionsPayload } from '../../features/verification/verificationApi';
 import {
   createSignedFileUrl,
   deleteFile,
@@ -107,6 +109,89 @@ describe('Coworking & Sharing v2 — Canonical Access Helpers (src/lib/access.ts
     expect(formatAccessRoleLabel('decide', false)).toBe('Decider');
     expect(formatAccessViaLabel('project', true)).toBe('через проект');
     expect(formatAccessViaLabel('account', false)).toBe('via account');
+  });
+
+  it('never classifies own desktop agent waiting for answer (with owner_id, shared_out, or tandem role) as view-only', () => {
+    setCurrentAccessUserId('imp_u_val');
+    try {
+      const ownWaitingAgents = normalizeLiveSessionsPayload({
+        sessions: [
+          {
+            session_id: 'desktop-mac-wait-1',
+            title: 'Webbee Desktop',
+            category: 'desktop',
+            surface: 'desktop',
+            status: 'wait',
+            need: 'Approve migration step',
+            owner_id: 'imp_u_val',
+            shared: true,
+            role: 'leads',
+            access: {
+              kind: 'shared_in',
+              owner_id: 'imp_u_val',
+              owner_label: 'Valentin',
+              right: 'view',
+              role: 'member',
+              capabilities: ['read'],
+            },
+          },
+          {
+            session_id: 'term-mac-wait-2',
+            title: 'Terminal Agent',
+            category: 'terminal',
+            surface: 'terminal',
+            status: 'wait',
+            question: 'Continue with release?',
+            owner_id: 'imp_u_val',
+            my_role: 'master',
+          },
+          {
+            session_id: 'shared-alice-view-3',
+            title: 'Alice Agent',
+            category: 'cloud',
+            surface: 'terminal',
+            status: 'wait',
+            owner_id: 'imp_u_alice',
+            owner_label: 'Alice',
+            shared: true,
+            access: {
+              kind: 'shared_in',
+              owner_id: 'imp_u_alice',
+              owner_label: 'Alice',
+              right: 'view',
+              role: 'viewer',
+              capabilities: ['read'],
+            },
+          },
+        ],
+      });
+
+      const ownSharedOut = ownWaitingAgents[0];
+      expect(isSharedInResource(ownSharedOut)).toBe(false);
+      expect(isSharedOutResource(ownSharedOut)).toBe(true);
+      expect(hasCapability(ownSharedOut, 'poke')).toBe(true);
+      expect(hasCapability(ownSharedOut, 'steer')).toBe(true);
+      expect(hasCapability(ownSharedOut, 'write')).toBe(true);
+      expect(resolveCrossAccountOwnerId(ownSharedOut)).toBeNull();
+      // Passing already-resolved ResourceAccess directly must preserve full owner capabilities
+      const resolvedOwnAccess = resolveResourceAccess(ownSharedOut);
+      expect(hasCapability(resolvedOwnAccess, 'poke')).toBe(true);
+      expect(hasCapability(resolvedOwnAccess, 'approve')).toBe(true);
+
+      const ownTandemAgent = ownWaitingAgents[1];
+      expect(isSharedInResource(ownTandemAgent)).toBe(false);
+      expect(hasCapability(ownTandemAgent, 'poke')).toBe(true);
+      expect(hasCapability(ownTandemAgent, 'steer')).toBe(true);
+      expect(resolveCrossAccountOwnerId(ownTandemAgent)).toBeNull();
+
+      const foreignViewOnly = ownWaitingAgents[2];
+      expect(isSharedInResource(foreignViewOnly)).toBe(true);
+      expect(hasCapability(foreignViewOnly, 'poke')).toBe(false);
+      expect(hasCapability(foreignViewOnly, 'steer')).toBe(false);
+      expect(resolveCrossAccountOwnerId(foreignViewOnly)).toBe('imp_u_alice');
+    } finally {
+      setCurrentAccessUserId(null);
+    }
   });
 });
 

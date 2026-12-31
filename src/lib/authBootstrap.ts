@@ -66,7 +66,7 @@ export function buildInstantUserFromStoredCredentials(
     id: uid || undefined,
     email,
     nickname: creds.nickname || (email ? email.split('@')[0] : 'User'),
-    plan: creds.plan || 'pro',
+    plan: creds.plan || 'free',
     plan_status: creds.plan_status || 'active',
   };
 }

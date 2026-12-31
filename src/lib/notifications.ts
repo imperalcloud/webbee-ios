@@ -195,7 +195,11 @@ export async function sendWebbeeOsNotification(
         perm = await NotificationCtor.requestPermission();
       }
       if (perm === 'granted') {
-        new NotificationCtor(cleanTitle, { body: cleanBody });
+        new NotificationCtor(cleanTitle, {
+          body: cleanBody,
+          icon: '/icons/webbee.png',
+          badge: '/icons/webbee.png',
+        });
         return true;
       }
     } catch {

@@ -13,7 +13,7 @@ import {
 import { api } from '../../lib/api';
 import { invokeCommand, isTauriRuntime } from '../../lib/bridge';
 import { extractDeclarativeUiNode, reconcileInstalledExtensions } from '@imperal/ui-kit/shell';
-import { normalizeExtensionUiManifest } from '../../lib/extensionPanels';
+import { normalizeExtensionUiManifest, prefetchExtensionApp } from '../../lib/extensionPanels';
 import { UiAlert, UiBadge, UiEmpty, isPreviewRuntime, useI18n } from '../../lib/ui-helpers';
 import { MarketplaceTab } from '../marketplace/MarketplaceTab';
 import type { ExtensionApp, InstalledExtensionItem } from '@imperal/ui-kit/work';
@@ -465,6 +465,11 @@ export const AppsView: React.FC<AppsViewProps> = ({
                     return (
                       <AppCard
                         key={ext.app_id}
+                        onPrefetch={
+                          ext.enabled && !isPreviewRuntime()
+                            ? () => void prefetchExtensionApp(ext.app_id, apps, { userId })
+                            : undefined
+                        }
                         icon={
                           <DAppIcon
                             node={{

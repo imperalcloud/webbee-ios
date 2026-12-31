@@ -105,7 +105,12 @@ export function finalNotes(
   labels: FinalLabels,
 ): string[] {
   const who = answeredBy(evt);
-  const head = [who === 'guide' ? labels.guide : who ? TIER_NAMES[who] : '', evt.awaits_reply === true ? labels.waiting : '']
+  const guideLabel = (() => {
+    const raw = (labels.guide || '').trim();
+    if (!raw || /^(guide|гид)$/i.test(raw)) return 'Webbee';
+    return raw;
+  })();
+  const head = [who === 'guide' ? guideLabel : who ? TIER_NAMES[who] : '', evt.awaits_reply === true ? labels.waiting : '']
     .filter(Boolean)
     .join(' · ');
   const notes = showKernelNotes ? kernelNotes(evt.kernel_notes) : [];

@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 const LOCAL_STORE_SUBDIR: &str = "local_store";
 const DB_FILENAME: &str = "webbee.sqlite";
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static OPEN_DB: OnceLock<Mutex<Option<OpenUserDb>>> = OnceLock::new();
@@ -191,6 +191,8 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
         PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -8192;
+        PRAGMA recursive_triggers = ON;
 
         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -392,9 +394,23 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
 
         conn.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            params![CURRENT_SCHEMA_VERSION, now_iso_rfc3339()],
+            params![2i64, now_iso_rfc3339()],
         )
         .map_err(|e| format!("SQLite migration v2 record failed: {}", e))?;
+
+        conn.execute_batch("PRAGMA user_version = 2;")
+            .map_err(|e| format!("SQLite PRAGMA user_version v2 update failed: {}", e))?;
+    }
+
+    if current < 3 {
+        conn.execute_batch(crate::local_db_v2::MIGRATION_V2_SQL)
+            .map_err(|e| format!("SQLite migration v3 (local_db_v2) failed: {}", e))?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![CURRENT_SCHEMA_VERSION, now_iso_rfc3339()],
+        )
+        .map_err(|e| format!("SQLite migration v3 record failed: {}", e))?;
 
         conn.execute_batch(&format!("PRAGMA user_version = {};", CURRENT_SCHEMA_VERSION))
             .map_err(|e| format!("SQLite PRAGMA user_version update failed: {}", e))?;
@@ -470,6 +486,7 @@ pub fn wipe_all_local_stores() -> Result<(), String> {
     if let Ok(mut guard) = db_slot().lock() {
         *guard = None;
     }
+    let _ = crate::media_cache::wipe_all_sync();
     let Some(root) = local_store_root() else {
         return Ok(());
     };
@@ -483,6 +500,7 @@ pub fn wipe_all_local_stores() -> Result<(), String> {
 /// Zero-Trust wipe for a specific user's local SQLite store.
 pub fn wipe_user_local_store(user_id: &str) -> Result<(), String> {
     let clean_uid = sanitize_user_id(user_id)?;
+    let _ = crate::media_cache::wipe_user_sync(&clean_uid);
     if let Ok(mut guard) = db_slot().lock() {
         if guard.as_ref().map(|o| o.user_id.as_str()) == Some(clean_uid.as_str()) {
             *guard = None;
@@ -503,6 +521,7 @@ pub fn wipe_user_local_store(user_id: &str) -> Result<(), String> {
 /// when `new_user_id` signs in, immediately wipes all other user DB directories.
 pub fn enforce_single_active_user_store(new_user_id: &str) -> Result<(), String> {
     let clean_uid = sanitize_user_id(new_user_id)?;
+    let _ = crate::media_cache::enforce_single_active_user_sync(&clean_uid);
     if let Ok(mut guard) = db_slot().lock() {
         if guard.as_ref().map(|o| o.user_id.as_str()) != Some(clean_uid.as_str()) {
             *guard = None;
@@ -2694,6 +2713,117 @@ pub async fn local_store_wipe() -> Result<(), String> {
     wipe_all_local_stores()
 }
 
+// ---------------------------------------------------------------------------
+// Active-User Media Cache Bridges (called by `crate::media_cache`)
+// ---------------------------------------------------------------------------
+
+pub fn media_cache_get_for_active_user(
+    file_id: &str,
+) -> Option<crate::local_db_v2::LocalMediaCacheRow> {
+    with_active_user_db(|conn| crate::local_db_v2::get_media_cache_entry(conn, file_id))
+        .ok()
+        .flatten()
+}
+
+pub fn media_cache_touch_for_active_user(
+    file_id: &str,
+    now_epoch_ms: i64,
+) -> Result<bool, String> {
+    with_active_user_db(|conn| {
+        crate::local_db_v2::touch_media_cache_entry(conn, file_id, now_epoch_ms)
+    })
+}
+
+pub fn media_cache_put_and_enforce_for_active_user(
+    row: crate::local_db_v2::LocalMediaCacheRow,
+    quota_bytes: i64,
+) -> Vec<crate::local_db_v2::LocalMediaCacheRow> {
+    with_active_user_db(|conn| {
+        crate::local_db_v2::upsert_media_cache_entry(conn, &row)?;
+        crate::local_db_v2::evict_media_cache_lru(conn, quota_bytes)
+    })
+    .unwrap_or_default()
+}
+
+pub fn media_cache_stats_for_active_user() -> crate::local_db_v2::LocalMediaCacheStats {
+    with_active_user_db(|conn| crate::local_db_v2::media_cache_stats(conn)).unwrap_or_default()
+}
+
+pub fn media_cache_clear_for_active_user() -> Result<usize, String> {
+    with_active_user_db(|conn| crate::local_db_v2::clear_media_cache_table(conn))
+}
+
+// ---------------------------------------------------------------------------
+// SQLite Schema v2/v3 IPC Commands (1:1 parity with webbee-code-desktop / imperal-client-core)
+// ---------------------------------------------------------------------------
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_search_messages_fts(
+    query: String,
+    conversation_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<crate::local_db_v2::FtsSearchHit>, String> {
+    with_active_user_db(|conn| {
+        crate::local_db_v2::search_messages_fts(
+            conn,
+            &query,
+            conversation_id.as_deref(),
+            limit.unwrap_or(50),
+        )
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_kv_get(
+    key: String,
+) -> Result<Option<crate::local_db_v2::LocalKvEntry>, String> {
+    with_active_user_db(|conn| crate::local_db_v2::kv_get(conn, &key))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_kv_get_many(
+    keys: Vec<String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    with_active_user_db(|conn| crate::local_db_v2::kv_get_many(conn, &keys))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_kv_set(key: String, value_json: String) -> Result<(), String> {
+    let now = now_iso_rfc3339();
+    with_active_user_db(|conn| crate::local_db_v2::kv_set(conn, &key, &value_json, &now))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_kv_delete(key: String) -> Result<bool, String> {
+    with_active_user_db(|conn| crate::local_db_v2::kv_delete(conn, &key))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_kv_list_prefix(
+    prefix: Option<String>,
+) -> Result<Vec<crate::local_db_v2::LocalKvEntry>, String> {
+    with_active_user_db(|conn| {
+        crate::local_db_v2::kv_list_prefix(conn, prefix.as_deref().unwrap_or(""))
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_get_balance_snapshot(
+) -> Result<Option<crate::local_db_v2::LocalBalanceSnapshot>, String> {
+    with_active_user_db(|conn| crate::local_db_v2::get_balance_snapshot(conn))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn local_db_upsert_balance_snapshot(
+    snapshot: crate::local_db_v2::LocalBalanceSnapshot,
+    force: Option<bool>,
+) -> Result<crate::local_db_v2::LocalBalanceSnapshot, String> {
+    let now = now_iso_rfc3339();
+    with_active_user_db(|conn| {
+        crate::local_db_v2::upsert_balance_snapshot(conn, &snapshot, force.unwrap_or(false), &now)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3025,5 +3155,111 @@ mod tests {
             Ok(())
         })
         .expect("realtime local store flow");
+    }
+
+    #[test]
+    fn schema_v3_fts5_kv_state_balance_snapshot_and_media_cache_parity() {
+        let _guard = IsolatedStoreGuard::new();
+        with_user_db("imp_u_v3", |conn| {
+            let user_version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(user_version, 3);
+
+            // 1. FTS5 search over messages (insert + trigger + unicode61)
+            upsert_messages_in(
+                conn,
+                &[
+                    LocalMessageRow {
+                        id: "m_fts_1".to_string(),
+                        conversation_id: "conv_fts".to_string(),
+                        owner_id: "imp_u_v3".to_string(),
+                        seq: 1,
+                        role: "user".to_string(),
+                        content: "Привет, проверь миграцию SQLite и квоту медиа".to_string(),
+                        ts: "2026-12-31T22:00:00Z".to_string(),
+                        ..Default::default()
+                    },
+                    LocalMessageRow {
+                        id: "m_fts_2".to_string(),
+                        conversation_id: "conv_other".to_string(),
+                        owner_id: "imp_u_v3".to_string(),
+                        seq: 1,
+                        role: "assistant".to_string(),
+                        content: "Unrelated text".to_string(),
+                        ts: "2026-12-31T22:01:00Z".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            )?;
+            let hits = crate::local_db_v2::search_messages_fts(conn, "миграцию", Some("conv_fts"), 10)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "m_fts_1");
+
+            // 2. kv_state with Zero-Trust secret rejection
+            assert!(crate::local_db_v2::kv_set(conn, "access_token", "\"bad\"", "2026-12-31T22:00:00Z").is_err());
+            assert!(crate::local_db_v2::kv_set(conn, "user.refresh_token", "\"bad\"", "2026-12-31T22:00:00Z").is_err());
+            crate::local_db_v2::kv_set(conn, "effects_mode", "\"auto\"", "2026-12-31T22:00:00Z")?;
+            crate::local_db_v2::kv_set(conn, "drafts.conv_fts", "\"hello\"", "2026-12-31T22:00:01Z")?;
+            assert_eq!(
+                crate::local_db_v2::kv_get(conn, "effects_mode")?.map(|e| e.value_json),
+                Some("\"auto\"".to_string())
+            );
+            let drafts = crate::local_db_v2::kv_list_prefix(conn, "drafts.")?;
+            assert_eq!(drafts.len(), 1);
+            assert!(crate::local_db_v2::kv_delete(conn, "drafts.conv_fts")?);
+
+            // 3. balance_snapshot monotonic ledger_seq + force override
+            let s1 = crate::local_db_v2::upsert_balance_snapshot(
+                conn,
+                &crate::local_db_v2::LocalBalanceSnapshot {
+                    balance_tokens: 1500,
+                    ledger_seq: 10,
+                    plan: "pro".to_string(),
+                    plan_status: "active".to_string(),
+                    currency: "tokens".to_string(),
+                    raw_json: None,
+                    updated_at: String::new(),
+                },
+                false,
+                "2026-12-31T22:00:00Z",
+            )?;
+            assert_eq!(s1.balance_tokens, 1500);
+            let stale = crate::local_db_v2::upsert_balance_snapshot(
+                conn,
+                &crate::local_db_v2::LocalBalanceSnapshot {
+                    balance_tokens: 9999,
+                    ledger_seq: 5,
+                    plan: "pro".to_string(),
+                    plan_status: "active".to_string(),
+                    currency: "tokens".to_string(),
+                    raw_json: None,
+                    updated_at: String::new(),
+                },
+                false,
+                "2026-12-31T22:00:05Z",
+            )?;
+            assert_eq!(stale.balance_tokens, 1500);
+            assert_eq!(stale.ledger_seq, 10);
+            let forced = crate::local_db_v2::upsert_balance_snapshot(
+                conn,
+                &crate::local_db_v2::LocalBalanceSnapshot {
+                    balance_tokens: 2000,
+                    ledger_seq: 11,
+                    plan: "pro".to_string(),
+                    plan_status: "active".to_string(),
+                    currency: "tokens".to_string(),
+                    raw_json: None,
+                    updated_at: String::new(),
+                },
+                true,
+                "2026-12-31T22:00:06Z",
+            )?;
+            assert_eq!(forced.balance_tokens, 2000);
+            assert_eq!(forced.ledger_seq, 11);
+
+            Ok(())
+        })
+        .expect("schema v3 parity test");
     }
 }

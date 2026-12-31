@@ -64,7 +64,8 @@ describe('final metadata (table D gap 4, terminal render.py)', () => {
     expect(finalNotes(evt, true, labels)).toEqual([
       `${TIER_NAMES.ultrasmart} · waiting for your reply`, 'proof: L1 read 1', 'kernel', '  n1']);
     expect(finalNotes(evt, false, labels)).toEqual([`${TIER_NAMES.ultrasmart} · waiting for your reply`, 'proof: L1 read 1']);
-    expect(finalNotes({ answered_by: 'guide' }, true, labels)).toEqual(['Guide']);
+    expect(finalNotes({ answered_by: 'guide' }, true, labels)).toEqual(['Webbee']);
+    expect(finalNotes({ answered_by: 'guide' }, true, { ...labels, guide: 'Гид' })).toEqual(['Webbee']);
     expect(finalNotes({}, true, labels)).toEqual([]);
   });
 });

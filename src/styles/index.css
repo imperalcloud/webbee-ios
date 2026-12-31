@@ -212,11 +212,24 @@
   border: 0;
 }
 
-/* Mobile splash emblem surface */
+/* Mobile splash & login emblem surface (Variant A: dark backing with blue glow) */
 .mobile-splash-emblem {
   border-radius: 1rem;
-  background: color-mix(in srgb, var(--imp-color-primary) 15%, transparent);
+  background: #000000;
   border: 1px solid color-mix(in srgb, var(--imp-color-primary) 35%, transparent);
+  box-shadow: 0 8px 28px rgba(0, 85, 233, 0.28);
+}
+
+.imp-login-emblem-img {
+  position: relative;
+  width: 60px;
+  height: 60px;
+  border-radius: 16px;
+  object-fit: cover;
+  display: block;
+  background: #000000;
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 36%, transparent);
+  box-shadow: 0 8px 26px rgba(0, 85, 233, 0.34);
 }
 
 /* Mobile drawer & modal backdrops + user attachment chip on primary bubbles */
@@ -324,25 +337,6 @@
   border: 1px solid var(--imp-color-border-subtle);
   background: color-mix(in srgb, var(--imp-color-surface-panel, var(--imp-color-surface-card)) 95%, transparent);
   box-shadow: var(--imp-shadow-sm);
-}
-
-.imp-sidebar-shared-row {
-  font-size: 10px;
-}
-
-.imp-sidebar-shared-badge {
-  border-radius: 0.25rem;
-  background: color-mix(in srgb, var(--imp-color-primary) 12%, transparent);
-}
-
-.imp-sidebar-shared-owner {
-  max-width: 110px;
-}
-
-.imp-sidebar-shared-tag {
-  border-radius: 0.25rem;
-  border: 1px solid var(--imp-color-border-subtle);
-  font-size: 9px;
 }
 
 .imp-sidebar-inbox-btn {
@@ -481,4 +475,88 @@
   border: 1px solid var(--imp-color-border-hairline);
   background: var(--imp-color-bg-app);
   font-size: 11px;
+}
+
+/* Extension full-width mobile drawers (375px safe-area) + desktop split panes */
+.imp-ext-drawer-left {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  width: 100%;
+  max-width: 100%;
+  flex-shrink: 0;
+  background: var(--imp-color-surface-panel, var(--imp-color-surface-1));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.75rem;
+  padding-bottom: calc(0.75rem + var(--imp-safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.imp-ext-drawer-right {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  width: 100%;
+  max-width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.imp-ext-drawer-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 0.75rem;
+  padding-bottom: calc(0.75rem + var(--imp-safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+/* WKWebView-safe container for declarative extension views & sandboxed DHtml iframes */
+.imp-ext-stage-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(1rem + var(--imp-safe-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.imp-ext-stage-scroll iframe {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  border: 0;
+  background: transparent;
+}
+
+@media (min-width: 768px) {
+  .imp-ext-drawer-left {
+    position: static;
+    inset: auto;
+    z-index: auto;
+    width: 260px;
+    border-right: 1px solid var(--imp-color-border-hairline);
+    background: color-mix(in srgb, var(--imp-color-surface-panel, var(--imp-color-surface-1)) 70%, transparent);
+  }
+
+  .imp-ext-drawer-right {
+    position: static;
+    inset: auto;
+    z-index: auto;
+    width: 300px;
+    border-left: 1px solid var(--imp-color-border-hairline);
+  }
+}
+
+@media (min-width: 1024px) {
+  .imp-ext-drawer-left {
+    width: 290px;
+  }
+
+  .imp-ext-drawer-right {
+    width: 340px;
+  }
 }

@@ -35,6 +35,7 @@ import {
   resolveDesktopAgentName,
   type LiveAgentSession,
 } from '../features/verification/verificationApi';
+import type { LiveActivityItem } from '../lib/liveActivityStream';
 
 export interface LiveAgentStreamLine {
   id: string;
@@ -50,6 +51,8 @@ export interface MobileRemoteAgentBarProps {
   variant?: 'bar' | 'home-card';
   /** Latest live stream steps/guide beats for this agent (mirror/Channel B). */
   liveLines?: LiveAgentStreamLine[];
+  /** Unified live stream item shared with iOS Dynamic Island (thinking, Guide, progress, beats). */
+  liveItem?: LiveActivityItem | null;
   pendingGate?: ConfirmationGate | null;
   poking?: boolean;
   decidingGate?: boolean;
@@ -129,6 +132,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   isRu,
   variant = 'bar',
   liveLines = [],
+  liveItem = null,
   pendingGate = null,
   poking = false,
   decidingGate = false,
@@ -144,7 +148,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
   const title = resolveDesktopAgentName(agent);
   const kindMeta = getAgentKindMeta(agent, isRu);
   const machineLabel = getAgentMachineLabel(agent, isRu);
-  const statusText = getAgentStateLabel(agent.state, isRu);
+  const statusText = liveItem?.phaseLabel || getAgentStateLabel(agent.state, isRu);
   const agentAccess = resolveResourceAccess(agent);
   const isSharedAgent = isSharedInResource(agentAccess);
   const sharedOwnerId = resolveCrossAccountOwnerId(agentAccess);
@@ -168,8 +172,11 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
           ''
       ).trim()
     : '';
+  const liveGuideLine = (liveItem?.guideLine || '').trim();
+  const liveThinkingLine = (liveItem?.thinkingLine || '').trim();
   const activeDetail =
     gateQuestion ||
+    liveItem?.actionLine ||
     agent.question ||
     agent.need ||
     agent.error ||
@@ -177,11 +184,24 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
     agent.summary ||
     agent.task ||
     '';
-  const recentLiveLines = liveLines.slice(-3);
+  const recentLiveLines = liveLines.slice(-4);
+  const displayLiveLines =
+    recentLiveLines.length === 1 &&
+    activeDetail &&
+    recentLiveLines[0].text.trim() === activeDetail.trim()
+      ? []
+      : recentLiveLines;
+  const rawProgressPct =
+    typeof liveItem?.progress === 'number' && Number.isFinite(liveItem.progress) && liveItem.progress > 0
+      ? Math.max(5, Math.min(100, Math.round(liveItem.progress * 100)))
+      : typeof agent.progress === 'number' && Number.isFinite(agent.progress)
+        ? Math.max(0, Math.min(100, Math.round(agent.progress)))
+        : null;
   const progressPct =
-    typeof agent.progress === 'number' && Number.isFinite(agent.progress)
-      ? Math.max(0, Math.min(100, Math.round(agent.progress)))
+    rawProgressPct !== null && (agent.state === 'work' || (liveItem && liveItem.phase !== 'idle'))
+      ? rawProgressPct
       : null;
+  const progressLabel = liveItem?.stepLabel || (progressPct !== null ? `${progressPct}%` : '');
   const canReleaseHere = canReleaseOnThisDevice();
   const isPersonOnlyGate = Boolean(pendingGate && needsDeviceRelease(pendingGate));
 
@@ -344,12 +364,35 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
       )}
 
-      {recentLiveLines.length > 0 && (
+      {liveGuideLine && liveGuideLine !== activeDetail && (
+        <div
+          data-testid="remote-agent-guide-line"
+          className="imp-remote-agent-guide mt-1.5 flex items-start gap-1.5 px-2.5 py-1.5 text-2xs leading-snug"
+        >
+          <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-primary" />
+          <span className="min-w-0 flex-1 text-body line-clamp-2">
+            <strong className="font-semibold">Webbee: </strong>
+            {liveGuideLine}
+          </span>
+        </div>
+      )}
+
+      {liveThinkingLine && liveThinkingLine !== activeDetail && liveThinkingLine !== liveGuideLine && (
+        <div
+          data-testid="remote-agent-thinking-line"
+          className="imp-remote-agent-thinking mt-1.5 flex items-start gap-1.5 px-2.5 py-1.5 text-2xs leading-snug"
+        >
+          <Cpu className="mt-0.5 h-3 w-3 shrink-0 text-muted" />
+          <span className="min-w-0 flex-1 text-muted line-clamp-2">{liveThinkingLine}</span>
+        </div>
+      )}
+
+      {displayLiveLines.length > 0 && (
         <div
           data-testid="remote-agent-live-stream"
           className="imp-remote-agent-stream mt-1.5 px-2.5 py-1.5 space-y-1"
         >
-          {recentLiveLines.map((line) => (
+          {displayLiveLines.map((line) => (
             <div
               key={line.id}
               className="flex items-start gap-1.5 text-2xs leading-snug min-w-0"
@@ -380,7 +423,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
         </div>
       )}
 
-      {progressPct !== null && agent.state === 'work' && (
+      {progressPct !== null && (
         <div className="mt-1.5 flex items-center gap-2">
           <div className="imp-remote-agent-progress-track h-1.5 flex-1 overflow-hidden">
             <div
@@ -388,7 +431,7 @@ export const MobileRemoteAgentBar: React.FC<MobileRemoteAgentBarProps> = ({
               style={{ width: `${progressPct}%` }}
             />
           </div>
-          <span className="font-mono text-2xs text-muted tabular-nums">{progressPct}%</span>
+          <span className="font-mono text-2xs text-muted tabular-nums">{progressLabel}</span>
         </div>
       )}
 

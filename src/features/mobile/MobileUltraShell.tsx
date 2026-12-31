@@ -25,7 +25,6 @@ import {
 } from 'lucide-react';
 import { NotificationBell } from '@imperal/ui-kit/shell';
 import { isLiveConfirmation, UnifiedSecurityCenter } from '@imperal/ui-kit/work';
-import { isRealLiveAgent, resolveDesktopAgentName } from '../verification/verificationApi';
 import { Button, Checkbox, CountBadge, IconButton, ListRow, Switch } from '@imperal/ui-kit/controls';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { textGroup, tx } from '../../lib/i18n';
@@ -48,6 +47,7 @@ import {
 import { MobileSheet } from './MobileSheet';
 import { MobileVoiceOverlay } from './MobileVoiceOverlay';
 import { IncomingSharesPanel } from '../../components/IncomingSharesPanel';
+import { MobileActivityHub } from '../../components/MobileActivityHub';
 import type { LiveVoiceTurnHooks } from './liveVoicePipeline';
 import './mobile.css';
 
@@ -1354,98 +1354,29 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
         }
       >
         <div className="space-y-4 p-3">
-          {/* Live Agents & Cloud Sessions */}
-          <div className="space-y-2" data-testid="mobile-activity-agents">
-            {(() => {
-              const agents = vc.agents.filter((a) => isRealLiveAgent(a));
-              return (
-                <>
-                  <div className="flex items-center justify-between px-1">
-                    <span className="text-xs font-semibold uppercase tracking-wide text-muted">
-                      {extra.activityAgentsTitle}
-                    </span>
-                    {agents.length > 0 && (
-                      <CountBadge count={agents.length} tone="primary" />
-                    )}
-                  </div>
-
-                  {agents.length === 0 ? (
-                    <div className="imp-mobile-twostep-card text-xs text-muted">
-                      {extra.activityAgentsEmpty}
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {agents.map((ag) => {
-                        const name = resolveDesktopAgentName(ag);
-                        const isCloudExplicit =
-                          ag.locality === 'cloud' || ag.is_local_device === false;
-                        const isLocal =
-                          !isCloudExplicit &&
-                          Boolean(
-                            ag.is_local_device ||
-                              ag.locality === 'local' ||
-                              ag.category === 'desktop' ||
-                              ag.category === 'terminal'
-                          );
-                        const isMcp = ag.category === 'mcp' || (ag.surface || '').toLowerCase().includes('mcp');
-                        const statePillClass =
-                          ag.state === 'fail'
-                            ? 'imp-mobile-status-pill imp-mobile-status-pill--danger'
-                            : ag.state === 'wait'
-                              ? 'imp-mobile-status-pill imp-mobile-status-pill--warning'
-                              : ag.state === 'work'
-                                ? 'imp-mobile-status-pill imp-mobile-status-pill--primary'
-                                : 'imp-mobile-status-pill imp-mobile-status-pill--muted';
-                        const stateLabel =
-                          ag.state === 'fail'
-                            ? extra.activityStateFail
-                            : ag.state === 'wait'
-                              ? extra.activityStateWait
-                              : ag.state === 'work'
-                                ? extra.activityStateWork
-                                : extra.activityStateIdle;
-                        const kindLabel = isMcp
-                          ? extra.badgeMcpAgent
-                          : isLocal
-                            ? extra.badgeLocalAgent
-                            : extra.badgeCloudAgent;
-                        return (
-                          <button
-                            key={ag.id}
-                            type="button"
-                            data-testid={`activity-agent-row-${ag.id}`}
-                            className="imp-mobile-ledger-row w-full text-left"
-                            onClick={() => {
-                              setActiveSheet(null);
-                              onOpenNotificationTarget?.({ kind: 'agent', agent_id: ag.id });
-                            }}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                {isMcp ? (
-                                  <Cpu className="h-3.5 w-3.5 shrink-0 text-muted" />
-                                ) : isLocal ? (
-                                  <Laptop className="h-3.5 w-3.5 shrink-0 text-muted" />
-                                ) : (
-                                  <Cloud className="h-3.5 w-3.5 shrink-0 text-primary" />
-                                )}
-                                <span className="truncate text-xs font-medium text-body">{name}</span>
-                              </div>
-                              <div className="mt-0.5 truncate text-2xs text-muted">
-                                {[kindLabel, ag.location_label || ag.device, ag.need || ag.summary || ag.task]
-                                  .filter(Boolean)
-                                  .join(' · ')}
-                              </div>
-                            </div>
-                            <span className={statePillClass}>{stateLabel}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </>
-              );
-            })()}
+          {/* Canonical UnifiedSessionsHub + v0.20.2 slots (ServersQuickList, LocalTasksPanel, RemoteControlPanel, AgentReplyBox) */}
+          <div data-testid="mobile-activity-agents">
+            <MobileActivityHub
+              open={activeSheet === 'activity'}
+              signedIn={isSignedIn}
+              previewMode={previewMode}
+              panelUrl={panelUrl}
+              agents={vc.agents}
+              rooms={vc.rooms}
+              refreshing={vc.refreshing}
+              attentionCount={vc.attentionCount}
+              pendingConfirmations={vc.pendingConfirmations}
+              pendingGateId={vc.pendingGateId}
+              onRefresh={vc.refresh}
+              onSelectAgent={(ag) => {
+                setActiveSheet(null);
+                onOpenNotificationTarget?.({ kind: 'agent', agent_id: ag.id });
+              }}
+              onOpenSecurity={() => setActiveSheet('security')}
+              onOpenExternalUrl={onOpenExternalUrl}
+              onDecideConfirmation={handleDecideConfirmation}
+              onPokeAgent={vc.pokeAgent}
+            />
           </div>
 
           {/* Decisions & Activity Log */}

@@ -48,10 +48,13 @@ fn is_auth_refresh_exempt(url: &Url) -> bool {
     let p = url.path().trim_end_matches('/');
     p.starts_with("/v1/auth/refresh")
         || p.starts_with("/v1/auth/login")
+        || p.starts_with("/v1/auth/register")
+        || p.starts_with("/v1/auth/forgot-password")
         || p == "/v1/auth/cli/device/authorize"
-        || p == "/v1/auth/cli/device/code"
         || p == "/v1/auth/cli/device/token"
         || p == "/v1/auth/.well-known/auth-config"
+        || p == "/healthz"
+        || p == "/readyz"
 }
 
 fn origin_from_url(url: &Url) -> String {
@@ -99,6 +102,7 @@ fn build_proxy_request(
             || k.eq_ignore_ascii_case("authorization")
             || k.eq_ignore_ascii_case("x-imperal-surface")
             || k.eq_ignore_ascii_case("x-client-surface")
+            || k.eq_ignore_ascii_case("x-surface")
             || k.eq_ignore_ascii_case("x-imperal-device-id")
             || k.eq_ignore_ascii_case("x-imperal-device-type")
             || k.eq_ignore_ascii_case("x-imperal-os-name")
@@ -219,16 +223,22 @@ mod tests {
         let approve = Url::parse("https://auth.imperal.io/v1/auth/cli/device/approve").unwrap();
         let deny = Url::parse("https://auth.imperal.io/v1/auth/cli/device/deny").unwrap();
         let authorize = Url::parse("https://auth.imperal.io/v1/auth/cli/device/authorize").unwrap();
-        let code = Url::parse("https://auth.imperal.io/v1/auth/cli/device/code").unwrap();
         let token = Url::parse("https://auth.imperal.io/v1/auth/cli/device/token").unwrap();
         let discovery = Url::parse("https://auth.imperal.io/v1/auth/.well-known/auth-config").unwrap();
+        let register = Url::parse("https://auth.imperal.io/v1/auth/register").unwrap();
+        let forgot = Url::parse("https://auth.imperal.io/v1/auth/forgot-password").unwrap();
+        let healthz = Url::parse("https://auth.imperal.io/healthz").unwrap();
+        let readyz = Url::parse("https://auth.imperal.io/readyz").unwrap();
 
         assert!(!is_auth_refresh_exempt(&approve));
         assert!(!is_auth_refresh_exempt(&deny));
         assert!(is_auth_refresh_exempt(&authorize));
-        assert!(is_auth_refresh_exempt(&code));
         assert!(is_auth_refresh_exempt(&token));
         assert!(is_auth_refresh_exempt(&discovery));
+        assert!(is_auth_refresh_exempt(&register));
+        assert!(is_auth_refresh_exempt(&forgot));
+        assert!(is_auth_refresh_exempt(&healthz));
+        assert!(is_auth_refresh_exempt(&readyz));
     }
 
     #[test]

@@ -171,14 +171,16 @@ function normalizeCapabilities(
       out.push(cap as ResourceCapability);
     }
   }
-  return out;
+  return out.length > 0 ? out : capabilitiesForRight(fallbackRight);
 }
 
 function normalizeKind(raw: unknown, fallback: ResourceAccessKind): ResourceAccessKind {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (s === 'own' || s === 'shared_in' || s === 'shared_out') return s;
-  if (s === 'incoming' || s === 'shared') return 'shared_in';
-  if (s === 'outgoing') return 'shared_out';
+  if (s === 'own' || s === 'self' || s === 'owner') return 'own';
+  if (s === 'shared_in' || s === 'incoming' || s === 'shared' || s === 'delegated' || s === 'team') {
+    return 'shared_in';
+  }
+  if (s === 'shared_out' || s === 'outgoing') return 'shared_out';
   return fallback;
 }
 
@@ -200,6 +202,45 @@ function strVal(v: unknown): string {
   return typeof v === 'string' ? v.trim() : '';
 }
 
+function isCanonicalAccessRightToken(raw: unknown): boolean {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return (
+    s === 'owner' ||
+    s === 'manage' ||
+    s === 'manager' ||
+    s === 'admin' ||
+    s === 'decide' ||
+    s === 'decider' ||
+    s === 'approve' ||
+    s === 'work' ||
+    s === 'editor' ||
+    s === 'write' ||
+    s === 'participate' ||
+    s === 'steer' ||
+    s === 'control' ||
+    s === 'comment' ||
+    s === 'commenter' ||
+    s === 'view' ||
+    s === 'viewer' ||
+    s === 'read'
+  );
+}
+
+let activeAccessUserId: string | null = null;
+
+/**
+ * Syncs the authenticated user's canonical id (`user_id` / `imperal_id`) so access resolution
+ * across all components knows when `owner_id` belongs to the current user (never `shared_in`/view-only).
+ */
+export function setCurrentAccessUserId(userId: string | null | undefined): void {
+  const clean = typeof userId === 'string' ? userId.trim() : '';
+  activeAccessUserId = clean || null;
+}
+
+export function getCurrentAccessUserId(): string | null {
+  return activeAccessUserId;
+}
+
 /**
  * Parses a server `access` block into canonical `ResourceAccess`, or returns `null`
  * if `raw` is not a structured access object.
@@ -216,7 +257,8 @@ export function normalizeResourceAccess(
     direction?: string | null;
     share_id?: string | null;
     via?: string | null;
-  }
+  },
+  currentUserId?: string | null
 ): ResourceAccess | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
@@ -232,24 +274,47 @@ export function normalizeResourceAccess(
   if (!hasAnySignal) return null;
 
   const flatShared = Boolean(flatFallback?.shared);
-  const rawRight = obj.right ?? obj.role ?? flatFallback?.my_right ?? flatFallback?.my_role ?? flatFallback?.role;
-  const inferredKindFallback: ResourceAccessKind =
-    flatFallback?.direction === 'shared_in' || flatFallback?.direction === 'incoming'
-      ? 'shared_in'
-      : flatFallback?.direction === 'shared_out' || flatFallback?.direction === 'outgoing'
-        ? 'shared_out'
-        : flatShared
-          ? 'shared_in'
-          : 'own';
-  const kind = normalizeKind(obj.kind, inferredKindFallback);
-  const defaultRight: ResourceAccessRight = kind === 'shared_in' ? 'view' : 'owner';
-  const right = normalizeAccessRight(rawRight, defaultRight);
-  const role = normalizeAccessRole(obj.role, right);
+  const rawRightCandidate =
+    obj.right ?? obj.role ?? flatFallback?.my_right ?? flatFallback?.my_role ?? flatFallback?.role;
+  const hasCanonicalRight = isCanonicalAccessRightToken(rawRightCandidate);
+  const rawRight = hasCanonicalRight ? rawRightCandidate : undefined;
   const ownerId = strVal(obj.owner_id) || strVal(flatFallback?.owner_id);
   const ownerLabel = strVal(obj.owner_label) || strVal(flatFallback?.owner_label) || ownerId;
   const shareId = strVal(obj.share_id) || strVal(flatFallback?.share_id) || null;
+  const normalizedCurrentUid = strVal(currentUserId) || activeAccessUserId || '';
+  const isSameOwner = Boolean(normalizedCurrentUid && ownerId && ownerId === normalizedCurrentUid);
+  const normalizedExplicitRight = hasCanonicalRight ? normalizeAccessRight(rawRight, 'owner') : undefined;
+  const flatDirection = strVal(flatFallback?.direction).toLowerCase();
+
+  const inferredKindFallback: ResourceAccessKind = isSameOwner
+    ? flatShared || flatDirection === 'shared_out' || flatDirection === 'outgoing'
+      ? 'shared_out'
+      : 'own'
+    : flatDirection === 'shared_in' || flatDirection === 'incoming'
+      ? 'shared_in'
+      : flatDirection === 'shared_out' || flatDirection === 'outgoing'
+        ? 'shared_out'
+        : normalizedExplicitRight && normalizedExplicitRight !== 'owner' && (Boolean(shareId) || Boolean(ownerId) || flatShared)
+          ? 'shared_in'
+          : flatShared && Boolean(shareId)
+            ? 'shared_in'
+            : flatShared
+              ? 'shared_out'
+              : 'own';
+
+  let kind = normalizeKind(obj.kind, inferredKindFallback);
+  if (isSameOwner && kind === 'shared_in') {
+    kind = flatShared ? 'shared_out' : 'own';
+  }
+  const defaultRight: ResourceAccessRight = kind === 'shared_in' ? 'view' : 'owner';
+  const right: ResourceAccessRight = isSameOwner
+    ? 'owner'
+    : normalizeAccessRight(rawRight, defaultRight);
+  const role = isSameOwner ? 'owner' : normalizeAccessRole(obj.role, right);
   const via = normalizeVia(obj.via ?? flatFallback?.via, kind === 'shared_in' ? 'direct' : 'owner');
-  const capabilities = normalizeCapabilities(obj.capabilities, right);
+  const capabilities = isSameOwner
+    ? capabilitiesForRight('owner')
+    : normalizeCapabilities(obj.capabilities, right);
 
   return {
     kind,
@@ -267,6 +332,9 @@ export interface AccessLikeResource {
   access?: ResourceAccess | string | null;
   /** Structured access on LiveAgentSession (whose legacy `access` field is a display summary string). */
   resource_access?: ResourceAccess | null;
+  /** Direct ResourceAccess fields when a caller passes an already-resolved ResourceAccess object. */
+  kind?: string | null;
+  capabilities?: readonly ResourceCapability[] | null;
   access_kind?: string | null;
   access_right?: string | null;
   access_role?: string | null;
@@ -285,13 +353,16 @@ export interface AccessLikeResource {
 }
 
 /**
- * Resolves effective `ResourceAccess` for any resource (project, conversation, agent, file).
+ * Resolves effective `ResourceAccess` for any resource (project, conversation, agent, file)
+ * or an already-structured `ResourceAccess` object.
  * - If server provided `resource.access` (or `resource.resource_access`), uses it verbatim (preserving server capabilities).
- * - Otherwise derives a safe fallback from flat compatibility fields (`shared`, `my_right`,
- *   `my_role`, `role`, `share_id`, `direction`, `owner_id`, `access_kind`, `access_right`).
+ * - If `owner_id` matches the authenticated user (`currentUserId` or `getCurrentAccessUserId()`),
+ *   the resource is NEVER misclassified as `shared_in` or downgraded to view-only.
+ * - Otherwise derives a safe fallback from flat compatibility fields matching Desktop `accessContract.ts`.
  */
 export function resolveResourceAccess(
-  resource: AccessLikeResource | null | undefined
+  resource: AccessLikeResource | null | undefined,
+  currentUserId?: string | null
 ): ResourceAccess {
   if (!resource) {
     return {
@@ -312,7 +383,17 @@ export function resolveResourceAccess(
         ? resource.access
         : null;
   if (structuredAccess) {
-    const normalized = normalizeResourceAccess(structuredAccess, resource);
+    const normalized = normalizeResourceAccess(structuredAccess, resource, currentUserId);
+    if (normalized) return normalized;
+  }
+
+  // Handle callers passing a resolved ResourceAccess directly (e.g. hasCapability(agentAccess, 'poke'))
+  const directKind = strVal(resource.kind).toLowerCase();
+  const isDirectResourceAccess =
+    (directKind === 'own' || directKind === 'shared_in' || directKind === 'shared_out') &&
+    (Array.isArray(resource.capabilities) || isCanonicalAccessRightToken(resource.right));
+  if (isDirectResourceAccess) {
+    const normalized = normalizeResourceAccess(resource, undefined, currentUserId);
     if (normalized) return normalized;
   }
 
@@ -324,16 +405,29 @@ export function resolveResourceAccess(
       resource.role ??
       resource.right
   );
+  const hasCanonicalRight = isCanonicalAccessRightToken(rawRightStr);
+  const explicitNonOwnerRight =
+    hasCanonicalRight && normalizeAccessRight(rawRightStr, 'owner') !== 'owner';
   const rawAccessKind = strVal(resource.access_kind).toLowerCase();
   const normalizedDir = strVal(resource.direction).toLowerCase();
+  const ownerId = strVal(resource.owner_id);
+  const normalizedCurrentUid = strVal(currentUserId) || activeAccessUserId || '';
+  const isSameOwner = Boolean(normalizedCurrentUid && ownerId && ownerId === normalizedCurrentUid);
   const hasShareId = Boolean(strVal(resource.share_id));
+  const explicitOwnOrSharedOut =
+    rawAccessKind === 'own' ||
+    rawAccessKind === 'shared_out' ||
+    normalizedDir === 'shared_out' ||
+    normalizedDir === 'outgoing';
   const explicitSharedIn =
-    rawAccessKind === 'shared_in' ||
-    rawAccessKind === 'shared' ||
-    normalizedDir === 'shared_in' ||
-    normalizedDir === 'incoming' ||
-    (Boolean(rawRightStr) && normalizeAccessRight(rawRightStr, 'owner') !== 'owner') ||
-    (Boolean(resource.shared) && (hasShareId || Boolean(strVal(resource.owner_id))));
+    !isSameOwner &&
+    !explicitOwnOrSharedOut &&
+    (rawAccessKind === 'shared_in' ||
+      rawAccessKind === 'shared' ||
+      normalizedDir === 'shared_in' ||
+      normalizedDir === 'incoming' ||
+      (explicitNonOwnerRight && (hasShareId || Boolean(ownerId) || Boolean(resource.shared))) ||
+      (Boolean(resource.shared) && hasShareId));
   const explicitSharedOut =
     rawAccessKind === 'shared_out' ||
     normalizedDir === 'shared_out' ||
@@ -345,17 +439,19 @@ export function resolveResourceAccess(
     : explicitSharedOut
       ? 'shared_out'
       : 'own';
-  const right: ResourceAccessRight =
-    kind === 'shared_in'
-      ? normalizeAccessRight(rawRightStr, 'view')
+  const right: ResourceAccessRight = isSameOwner
+    ? 'owner'
+    : kind === 'shared_in'
+      ? normalizeAccessRight(hasCanonicalRight ? rawRightStr : undefined, 'view')
       : 'owner';
-  const ownerId = strVal(resource.owner_id);
   const ownerLabel = strVal(resource.owner_label) || ownerId;
   const shareId = strVal(resource.share_id) || null;
   const via = normalizeVia(resource.access_via ?? resource.via, kind === 'shared_in' ? 'direct' : 'owner');
-  const capabilities = Array.isArray(resource.access_capabilities)
-    ? normalizeCapabilities(resource.access_capabilities, right)
-    : capabilitiesForRight(right);
+  const capabilities = isSameOwner
+    ? capabilitiesForRight('owner')
+    : Array.isArray(resource.access_capabilities)
+      ? normalizeCapabilities(resource.access_capabilities, right)
+      : capabilitiesForRight(right);
 
   return {
     kind,
@@ -372,30 +468,38 @@ export function resolveResourceAccess(
 /** True iff the current user has `capability` on `resource` per server `access.capabilities`. */
 export function hasCapability(
   resource: AccessLikeResource | null | undefined,
-  capability: ResourceCapability
+  capability: ResourceCapability,
+  currentUserId?: string | null
 ): boolean {
-  const access = resolveResourceAccess(resource);
+  const access = resolveResourceAccess(resource, currentUserId);
   return access.capabilities.includes(capability);
 }
 
 /** True iff `resource` belongs to another account and is shared INTO the current user's workspace. */
-export function isSharedInResource(resource: AccessLikeResource | null | undefined): boolean {
+export function isSharedInResource(
+  resource: AccessLikeResource | null | undefined,
+  currentUserId?: string | null
+): boolean {
   if (!resource) return false;
-  return resolveResourceAccess(resource).kind === 'shared_in';
+  return resolveResourceAccess(resource, currentUserId).kind === 'shared_in';
 }
 
 /** True iff `resource` belongs to the current user and is shared OUT with collaborators/agents. */
-export function isSharedOutResource(resource: AccessLikeResource | null | undefined): boolean {
+export function isSharedOutResource(
+  resource: AccessLikeResource | null | undefined,
+  currentUserId?: string | null
+): boolean {
   if (!resource) return false;
-  return resolveResourceAccess(resource).kind === 'shared_out';
+  return resolveResourceAccess(resource, currentUserId).kind === 'shared_out';
 }
 
 /** Returns owner_id to pass on cross-account gateway requests (strictly only when `shared_in`). */
 export function resolveCrossAccountOwnerId(
-  resource: AccessLikeResource | null | undefined
+  resource: AccessLikeResource | null | undefined,
+  currentUserId?: string | null
 ): string | null {
   if (!resource) return null;
-  const access = resolveResourceAccess(resource);
+  const access = resolveResourceAccess(resource, currentUserId);
   const id = access.owner_id || strVal(resource.owner_id);
   if (!id) return null;
   if (access.kind === 'shared_in') return id;

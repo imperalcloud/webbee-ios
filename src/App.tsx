@@ -1,7 +1,12 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { ImperalUIProvider, type AppIconRenderProps } from '@imperal/ui-kit';
+import {
+  ImperalUIProvider,
+  type AppIconRenderProps,
+  type OnUploadFilesFn,
+} from '@imperal/ui-kit';
 import { AppIcon, PortalLoader, PortalStage, PortalStatus } from '@imperal/ui-kit/shell';
 import { normalizeCloudByollmConfig } from '@imperal/ui-kit/work';
+import { uploadDeclarativeFiles } from './lib/extPanelCache';
 import { LoginScreen } from './features/auth/LoginScreen';
 import { SettingsTab } from './features/settings/SettingsTab';
 import { ConversationsView } from './features/conversations/ConversationsView';
@@ -10,9 +15,15 @@ import { ExtAppView } from './features/apps/ExtAppView';
 import { MobileUltraShell, type MobileSheetKind } from './features/mobile/MobileUltraShell';
 import { useVerificationCenter } from './features/verification/useVerificationCenter';
 import { isRealLiveAgent } from './features/verification/verificationApi';
+import {
+  buildDynamicIslandPayload,
+  buildLiveActivityFeed,
+  useLiveActivityStore,
+} from './lib/liveActivityStream';
 import { streamBrowserLiveVoiceTurn, type LiveVoiceTurnHooks } from './features/mobile/liveVoicePipeline';
 import { ByollmTab } from './features/byollm/ByollmTab';
 import { api } from './lib/api';
+import { setCurrentAccessUserId } from './lib/access';
 import { localStore } from './lib/localStore';
 import { rememberLastAccount } from './lib/lastAccount';
 import type { NotificationClickTarget } from './lib/notifications';
@@ -32,6 +43,12 @@ import {
   openExternalUrl,
 } from './lib/bridge';
 import { I18nProvider, resolveLocale } from './lib/ui-helpers';
+import {
+  fetchIosRuntimeStatus,
+  listenIosRuntimeEvents,
+  resolveEffectiveEffectsMode,
+  syncDocumentEffectsAttributes,
+} from './lib/iosRuntime';
 import type {
   ChatSendResponse,
   CloudByollmConfig,
@@ -110,20 +127,22 @@ export function App() {
   const [authChecking, setAuthChecking] = useState(
     () => isPreviewLoading || (!isPreviewAuthenticated && !isPreviewLogin)
   );
-  const [user, setUser] = useState<UserAccount | null>(() =>
-    isPreviewAuthenticated
+  const [user, setUser] = useState<UserAccount | null>(() => {
+    const initialUser = isPreviewAuthenticated
       ? {
           signed_in: true,
           user_id: 'imp_u_preview',
           email: 'preview@imperal.io',
           nickname: 'Valentin',
-          plan: 'pro',
+          plan: 'vault_1gb',
           plan_status: 'active',
-          balance: 14250,
-          balance_tokens: 14250,
+          balance: 23000,
+          balance_tokens: 23000,
         }
-      : null
-  );
+      : null;
+    setCurrentAccessUserId(initialUser?.user_id ?? null);
+    return initialUser;
+  });
   const [settings, setSettings] = useState<DesktopSettings>(() =>
     initialQuery.themeOverride
       ? { ...DEFAULT_DESKTOP_SETTINGS, theme: initialQuery.themeOverride }
@@ -146,7 +165,12 @@ export function App() {
   const [focusAgentId, setFocusAgentId] = useState<string | null>(null);
   const [apps, setApps] = useState<ExtensionApp[]>([]);
   const [cloudByollm, setCloudByollm] = useState<CloudByollmConfig | null>(null);
+  const [iosLowPowerMode, setIosLowPowerMode] = useState(false);
   const lastForegroundWakeAtRef = useRef(0);
+
+  useEffect(() => {
+    setCurrentAccessUserId(user?.user_id ?? user?.imperal_id ?? user?.id ?? null);
+  }, [user?.user_id, user?.imperal_id, user?.id]);
 
   // Single canonical Verification & Live Agents owner shared across MobileUltraShell & left sidebar
   const vc = useVerificationCenter({
@@ -180,11 +204,56 @@ export function App() {
       : resolveTheme(settings.theme);
 
   const resolvedLocale = useMemo(() => resolveLocale(settings.language), [settings.language]);
+  const effectiveEffectsMode = useMemo(
+    () => resolveEffectiveEffectsMode(settings.effects_mode, iosLowPowerMode),
+    [settings.effects_mode, iosLowPowerMode]
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', resolvedTheme);
     document.documentElement.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
+
+  useEffect(() => {
+    syncDocumentEffectsAttributes(effectiveEffectsMode, iosLowPowerMode);
+  }, [effectiveEffectsMode, iosLowPowerMode]);
+
+  // Native iOS runtime bridge: sync Low Power Mode -> data-effects="off" and wake SSE on Wi-Fi <-> 5G switches
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void fetchIosRuntimeStatus().then((status) => {
+      if (!disposed && status.supported) {
+        setIosLowPowerMode(status.low_power_mode);
+      }
+    });
+    void listenIosRuntimeEvents((ev) => {
+      if (disposed) return;
+      if (
+        (ev.kind === 'runtime_snapshot' || ev.kind === 'power_state' || ev.kind === 'low_power_mode') &&
+        typeof ev.low_power_mode === 'boolean'
+      ) {
+        setIosLowPowerMode(ev.low_power_mode);
+      } else if (ev.kind === 'network_path_change' && ev.network_satisfied && ev.switched_interface) {
+        if (isTauriEnvironment()) {
+          void invokeCommand('hub_events_wake').catch(() => {});
+        }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('webbee-foreground-resume', { detail: { source: 'reconnect' } }));
+        }
+      }
+    }).then((off) => {
+      if (disposed) {
+        off();
+      } else {
+        unlisten = off;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Load persisted mobile settings on startup
   useEffect(() => {
@@ -226,6 +295,7 @@ export function App() {
           return;
         }
         // Unblock shell, SQLite hydration (chats, messages, live agents, projects), and SSE streams at ~0 ms
+        setCurrentAccessUserId(instantUser.user_id ?? instantUser.imperal_id ?? instantUser.id ?? null);
         setUser(instantUser);
         setAuthChecking(false);
 
@@ -233,6 +303,7 @@ export function App() {
         const reval = await revalidateBootAuthSession(api);
         if (cancelled) return;
         if (reval.revoked) {
+          setCurrentAccessUserId(null);
           void localStore.stopConversationEventsStream();
           void localStore.wipe();
           setActiveSessionId(null);
@@ -243,6 +314,7 @@ export function App() {
           return;
         }
         if (reval.user) {
+          setCurrentAccessUserId(reval.user.user_id ?? reval.user.imperal_id ?? reval.user.id ?? null);
           setUser(reval.user);
         }
       } catch {
@@ -262,6 +334,7 @@ export function App() {
     let disposed = false;
     void listenEvent<{ reason?: string }>(AUTH_TERMINAL_EVENT, () => {
       if (disposed) return;
+      setCurrentAccessUserId(null);
       void localStore.stopConversationEventsStream();
       void localStore.wipe();
       api.setToken(null);
@@ -370,7 +443,29 @@ export function App() {
     }
   }, []);
 
-  // Smart Dynamic Island Live Activity sync for remote agents & pending confirmations
+  // Unified real-time Live Activity feed shared 1:1 between Dynamic Island and Hub Home cards
+  const liveActivitySnapshot = useLiveActivityStore();
+  const liveActivityFeed = useMemo(
+    () =>
+      buildLiveActivityFeed({
+        snapshot: liveActivitySnapshot,
+        agents: vc.agents,
+        confirmations: vc.pendingConfirmations,
+        signInRequests: vc.signInRequests,
+        incomingShares: vc.incomingShares,
+        isRu: resolvedLocale === 'ru',
+      }),
+    [
+      liveActivitySnapshot,
+      vc.agents,
+      vc.pendingConfirmations,
+      vc.signInRequests,
+      vc.incomingShares,
+      resolvedLocale,
+    ]
+  );
+
+  // Smart Dynamic Island Live Activity sync for Webbee turns, remote agents, Guide commentary & alerts
   // (yields immediately to MobileVoiceOverlay whenever Live Voice is active)
   const islandAgentsActiveRef = useRef(false);
   useEffect(() => {
@@ -381,70 +476,30 @@ export function App() {
     }
 
     const isRu = resolvedLocale === 'ru';
-    const realAgents = vc.agents.filter((a) => isRealLiveAgent(a));
-    const workingAgents = realAgents.filter((a) => a.state === 'work');
-    const waitingAgents = realAgents.filter((a) => a.state === 'wait');
-    const totalPending = vc.pendingConfirmations.length + waitingAgents.length;
+    const payload = buildDynamicIslandPayload(liveActivityFeed, { isRu });
 
-    if (totalPending > 0) {
-      const leadGate = vc.pendingConfirmations[0];
-      const leadWaitAgent = waitingAgents[0];
-      const subtitle = leadGate
-        ? isRu
-          ? `Подтверди: ${leadGate.action || leadGate.app_id || 'действие'}`
-          : `Approve: ${leadGate.action || leadGate.app_id || 'action'}`
-        : isRu
-          ? `${leadWaitAgent?.name || leadWaitAgent?.title || 'Агент'} ждёт ответа`
-          : `${leadWaitAgent?.name || leadWaitAgent?.title || 'Agent'} needs input`;
-      const detail = leadGate?.summary || leadWaitAgent?.need || leadWaitAgent?.summary || leadWaitAgent?.task || '';
-      const deviceLabel = leadWaitAgent?.device || leadWaitAgent?.project || '';
-      const deepLink = leadGate
-        ? 'webbee://security'
-        : leadWaitAgent
-          ? `webbee://agent/${encodeURIComponent(leadWaitAgent.id)}`
-          : 'webbee://security';
-
+    if (payload.active) {
       islandAgentsActiveRef.current = true;
       void invokeCommand('update_live_activity', {
-        phase: 'attention',
-        mode: 'approval',
-        subtitle,
-        transcript: detail,
-        reply: '',
-        active_agents_count: workingAgents.length + waitingAgents.length,
-        waiting_count: totalPending,
-        progress: 0,
-        device_label: deviceLabel,
-        deep_link: deepLink,
-      }).catch(() => {});
-      return;
-    }
-
-    if (workingAgents.length > 0) {
-      const lead = workingAgents[0];
-      const leadName = lead.name || lead.title || lead.project || 'Agent';
-      const subtitle =
-        workingAgents.length > 1
-          ? isRu
-            ? `${leadName} (+${workingAgents.length - 1})`
-            : `${leadName} (+${workingAgents.length - 1})`
-          : leadName;
-      const detail = lead.task || lead.summary || (isRu ? 'Выполняет задачу…' : 'Working on task…');
-      const deviceLabel = lead.device || lead.surface || lead.project || '';
-      const progress = typeof lead.progress === 'number' && Number.isFinite(lead.progress) ? lead.progress : 0;
-
-      islandAgentsActiveRef.current = true;
-      void invokeCommand('update_live_activity', {
-        phase: 'working',
-        mode: 'agents',
-        subtitle,
-        transcript: detail,
-        reply: '',
-        active_agents_count: workingAgents.length,
-        waiting_count: 0,
-        progress,
-        device_label: deviceLabel,
-        deep_link: `webbee://agent/${encodeURIComponent(lead.id)}`,
+        phase: payload.phase,
+        mode: payload.mode,
+        subtitle: payload.subtitle,
+        transcript: payload.transcript,
+        reply: payload.reply,
+        active_agents_count: payload.activeAgentsCount,
+        waiting_count: payload.waitingCount,
+        progress: payload.progress,
+        device_label: payload.deviceLabel,
+        deep_link: payload.deepLink,
+        task_title: payload.taskTitle,
+        action_line: payload.actionLine,
+        thinking_line: payload.thinkingLine,
+        guide_line: payload.guideLine,
+        alert_text: payload.alertText,
+        step_label: payload.stepLabel,
+        focused_agent_id: payload.focusedAgentId,
+        agent_slots: payload.agentSlots,
+        recent_beats: payload.recentBeats,
       }).catch(() => {});
       return;
     }
@@ -453,7 +508,7 @@ export function App() {
       islandAgentsActiveRef.current = false;
       void invokeCommand('end_live_activity').catch(() => {});
     }
-  }, [user, isPreviewAuthenticated, mobileVoiceOpen, vc.agents, vc.pendingConfirmations, resolvedLocale]);
+  }, [user, isPreviewAuthenticated, mobileVoiceOpen, liveActivityFeed, resolvedLocale]);
 
   // Load cloud BYOLLM & Marketplace apps once authenticated (0 ms SQLite hydration + write-through)
   useEffect(() => {
@@ -790,6 +845,16 @@ export function App() {
     [activeSessionId, vc.agents, vc.pokeAgent, resolvedLocale]
   );
 
+  const handleProviderUploadFiles = useCallback<OnUploadFilesFn>(
+    async (files, context) => {
+      return uploadDeclarativeFiles(files, context, {
+        appId: activeExtAppId || 'webbee-ios',
+        ownerId: user?.user_id || user?.imperal_id || user?.id || undefined,
+      });
+    },
+    [activeExtAppId, user?.id, user?.imperal_id, user?.user_id]
+  );
+
   // Loading Splash — canonical Lit Hive entrance (1:1 parity with Webbee Desktop v0.2.30)
   if (authChecking) {
     return (
@@ -797,6 +862,7 @@ export function App() {
         <ImperalUIProvider
           theme="dark"
           locale={resolvedLocale}
+          effects={effectiveEffectsMode}
           appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
         >
           <PortalStage
@@ -826,11 +892,13 @@ export function App() {
         <ImperalUIProvider
           theme="dark"
           locale={resolvedLocale}
+          effects={effectiveEffectsMode}
           appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
         >
           <LoginScreen
             onSuccess={(account) => {
               rememberLastAccount(account.email);
+              setCurrentAccessUserId(account.user_id ?? account.imperal_id ?? account.id ?? null);
               setUser(account);
             }}
           />
@@ -845,7 +913,9 @@ export function App() {
       <ImperalUIProvider
         theme={resolvedTheme}
         locale={resolvedLocale}
+        effects={effectiveEffectsMode}
         appIconRenderer={(props) => <MarketplaceAppIcon {...props} />}
+        onUploadFiles={handleProviderUploadFiles}
       >
         <MobileUltraShell
           signedIn={Boolean(user)}
@@ -915,6 +985,7 @@ export function App() {
               user={user}
               settings={settings}
               resolvedTheme={resolvedTheme}
+              iosLowPowerMode={iosLowPowerMode}
               mobileCompact
               onSaveSettings={handleSaveSettings}
               onResetSettings={handleResetSettings}
@@ -941,6 +1012,7 @@ export function App() {
             onActiveThreadKindChange={setMobileThreadKind}
             onActiveCanShareChange={setMobileCanShareChat}
             liveAgents={vc.agents}
+            liveActivityFeed={liveActivityFeed}
             liveAgentsRefreshing={vc.refreshing}
             pokingAgentId={vc.pokingAgentId}
             onRefreshLiveAgents={() => void vc.refresh()}

@@ -29,6 +29,8 @@ export interface AppCardProps {
   subtitleTitle?: string;
   /** Click on the icon + name (e.g. open details). */
   onHeaderClick?: () => void;
+  /** Optional 0ms SWR prewarm hook triggered on hover / touch / focus. */
+  onPrefetch?: () => void;
   status?: { label: string; tone: AppCardTone };
   description?: string;
   descriptionFallback: string;
@@ -46,6 +48,7 @@ export const AppCard: React.FC<AppCardProps> = ({
   subtitle,
   subtitleTitle,
   onHeaderClick,
+  onPrefetch,
   status,
   description,
   descriptionFallback,
@@ -76,6 +79,9 @@ export const AppCard: React.FC<AppCardProps> = ({
   return (
     <div
       data-testid={testId}
+      onPointerEnter={onPrefetch}
+      onTouchStart={onPrefetch}
+      onFocus={onPrefetch}
       className="group flex h-full flex-col surface surface-interactive p-4"
     >
       <div className="flex items-start justify-between gap-2">

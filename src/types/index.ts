@@ -533,6 +533,7 @@ export interface DesktopSettings {
   gateway_url: string;
   panel_url: string;
   theme: ThemeMode;
+  effects_mode?: 'auto' | 'on' | 'off';
   language: LanguageMode;
   default_agent_mode: AgentMode;
   default_model_tier: ModelTier;

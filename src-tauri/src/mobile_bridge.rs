@@ -56,6 +56,7 @@ mod ios_live_activity_hooks {
         unsafe extern "C" fn(*const c_char, *const c_char, usize) -> *mut c_char;
     pub type KeychainDeleteSecretFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
     pub type StorageProtectPathFn = unsafe extern "C" fn(*const c_char) -> bool;
+    pub type RuntimeStatusGetFn = unsafe extern "C" fn() -> *mut c_char;
     pub type FreeStringFn = unsafe extern "C" fn(*mut c_char);
 
     #[derive(Copy, Clone)]
@@ -87,6 +88,12 @@ mod ios_live_activity_hooks {
         pub free_str: FreeStringFn,
     }
 
+    #[derive(Copy, Clone)]
+    pub struct RuntimeStatusHooks {
+        pub get_status: RuntimeStatusGetFn,
+        pub free_str: FreeStringFn,
+    }
+
     static HOOKS: OnceLock<Hooks> = OnceLock::new();
     static NOTIFY_HOOK: OnceLock<SendNotificationFn> = OnceLock::new();
     static PUSH_HOOK: OnceLock<RequestPushRegistrationFn> = OnceLock::new();
@@ -96,6 +103,7 @@ mod ios_live_activity_hooks {
     static DEVICE_AUTH_HOOKS: OnceLock<DeviceAuthHooks> = OnceLock::new();
     static KEYCHAIN_HOOKS: OnceLock<KeychainHooks> = OnceLock::new();
     static STORAGE_PROTECT_HOOK: OnceLock<StorageProtectPathFn> = OnceLock::new();
+    static RUNTIME_STATUS_HOOKS: OnceLock<RuntimeStatusHooks> = OnceLock::new();
 
     pub fn register(update: UpdateLiveActivityFn, end: EndLiveActivityFn) {
         let _ = HOOKS.set(Hooks { update, end });
@@ -133,6 +141,10 @@ mod ios_live_activity_hooks {
         let _ = STORAGE_PROTECT_HOOK.set(protect_fn);
     }
 
+    pub fn register_runtime_status(hooks: RuntimeStatusHooks) {
+        let _ = RUNTIME_STATUS_HOOKS.set(hooks);
+    }
+
     pub fn get() -> Option<Hooks> {
         HOOKS.get().copied()
     }
@@ -167,6 +179,10 @@ mod ios_live_activity_hooks {
 
     pub fn get_storage_protect() -> Option<StorageProtectPathFn> {
         STORAGE_PROTECT_HOOK.get().copied()
+    }
+
+    pub fn get_runtime_status() -> Option<RuntimeStatusHooks> {
+        RUNTIME_STATUS_HOOKS.get().copied()
     }
 }
 
@@ -375,6 +391,7 @@ pub extern "C" fn webbee_rust_free_string(ptr: *mut std::ffi::c_char) {
 }
 
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)]
 pub fn update_live_activity(
     phase: String,
     mode: Option<String>,
@@ -386,13 +403,37 @@ pub fn update_live_activity(
     progress: Option<f64>,
     device_label: Option<String>,
     deep_link: Option<String>,
+    task_title: Option<String>,
+    action_line: Option<String>,
+    thinking_line: Option<String>,
+    guide_line: Option<String>,
+    alert_text: Option<String>,
+    step_label: Option<String>,
+    focused_agent_id: Option<String>,
+    agent_slots: Option<serde_json::Value>,
+    recent_beats: Option<serde_json::Value>,
 ) -> Result<bool, String> {
+    let slots = agent_slots
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| serde_json::json!([]));
+    let beats = recent_beats
+        .filter(|v| v.is_array())
+        .unwrap_or_else(|| serde_json::json!([]));
     let meta = serde_json::json!({
         "active_agents_count": active_agents_count.unwrap_or(0),
         "waiting_count": waiting_count.unwrap_or(0),
         "progress": progress.unwrap_or(0.0),
         "device_label": device_label.as_deref().map(str::trim).unwrap_or(""),
         "deep_link": deep_link.as_deref().map(str::trim).unwrap_or(""),
+        "task_title": task_title.as_deref().map(str::trim).unwrap_or(""),
+        "action_line": action_line.as_deref().map(str::trim).unwrap_or(""),
+        "thinking_line": thinking_line.as_deref().map(str::trim).unwrap_or(""),
+        "guide_line": guide_line.as_deref().map(str::trim).unwrap_or(""),
+        "alert_text": alert_text.as_deref().map(str::trim).unwrap_or(""),
+        "step_label": step_label.as_deref().map(str::trim).unwrap_or(""),
+        "focused_agent_id": focused_agent_id.as_deref().map(str::trim).unwrap_or(""),
+        "agent_slots": slots,
+        "recent_beats": beats,
     });
     #[cfg(target_os = "ios")]
     {
@@ -550,6 +591,95 @@ pub extern "C" fn webbee_rust_on_notification_clicked(payload_json: *const std::
 #[tauri::command(rename_all = "snake_case")]
 pub fn consume_pending_notification_click() -> Option<serde_json::Value> {
     pending_click_slot().lock().ok().and_then(|mut slot| slot.take())
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_register_ios_runtime_status_hook(
+    get_runtime_status_fn: ios_live_activity_hooks::RuntimeStatusGetFn,
+    free_str_fn: ios_live_activity_hooks::FreeStringFn,
+) {
+    ios_live_activity_hooks::register_runtime_status(ios_live_activity_hooks::RuntimeStatusHooks {
+        get_status: get_runtime_status_fn,
+        free_str: free_str_fn,
+    });
+}
+
+fn dispatch_ios_runtime_event(val: serde_json::Value) {
+    use tauri::Emitter;
+    let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "network_path_change" {
+        let satisfied = val
+            .get("network_satisfied")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let switched = val
+            .get("switched_interface")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if satisfied || switched {
+            crate::hub_events::notify_foreground_resume();
+        }
+    }
+    if let Some(app) = BRIDGE_APP_HANDLE.get() {
+        let _ = app.emit("webbee-ios-runtime-event", val);
+    }
+}
+
+/// Called from Swift `WebbeeIOSBridge` on Low Power Mode changes, AVAudioSession interruptions/route changes,
+/// and NWPathMonitor Wi-Fi <-> Cellular transitions.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_rust_on_ios_runtime_event(payload_json: *const std::ffi::c_char) {
+    use std::ffi::CStr;
+    if payload_json.is_null() {
+        return;
+    }
+    let raw = unsafe { CStr::from_ptr(payload_json).to_string_lossy().into_owned() };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    dispatch_ios_runtime_event(val);
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn ios_get_runtime_status() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::CStr;
+        let Some(hooks) = ios_live_activity_hooks::get_runtime_status() else {
+            return Ok(serde_json::json!({
+                "supported": false,
+                "low_power_mode": false,
+                "network_satisfied": true,
+                "network_interface": "unknown",
+            }));
+        };
+        let ptr = unsafe { (hooks.get_status)() };
+        if ptr.is_null() {
+            return Ok(serde_json::json!({
+                "supported": false,
+                "low_power_mode": false,
+                "network_satisfied": true,
+                "network_interface": "unknown",
+            }));
+        }
+        let raw = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe {
+            (hooks.free_str)(ptr);
+        }
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|e| format!("Invalid native runtime status JSON: {}", e))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Ok(serde_json::json!({
+            "supported": false,
+            "low_power_mode": false,
+            "network_satisfied": true,
+            "network_interface": "unknown",
+        }))
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -805,6 +935,21 @@ mod tests {
     fn non_ios_device_key_info_reports_unsupported_cleanly() {
         let val = ios_get_device_key_info().expect("command returns ok");
         assert_eq!(val.get("supported").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn non_ios_runtime_status_reports_unsupported_cleanly() {
+        let val = ios_get_runtime_status().expect("command returns ok");
+        assert_eq!(val.get("supported").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(val.get("low_power_mode").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(val.get("network_satisfied").and_then(|v| v.as_bool()), Some(true));
+        // Dispatching a synthetic runtime event without an initialized AppHandle must not panic.
+        dispatch_ios_runtime_event(serde_json::json!({
+            "kind": "network_path_change",
+            "network_satisfied": true,
+            "switched_interface": true,
+            "network_interface": "cellular"
+        }));
     }
 
     #[tokio::test]

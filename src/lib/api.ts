@@ -611,14 +611,88 @@ class ApiClient {
       silent: opts?.silent,
     });
     const balance = typeof res.balance === 'number' ? res.balance : (typeof res.balance_tokens === 'number' ? res.balance_tokens : 0);
+    const plan = typeof res.plan === 'string' && res.plan.trim() ? res.plan.trim() : 'free';
+    const cap = typeof res.cap === 'number' && Number.isFinite(res.cap) ? res.cap : 0;
+    const includedTokens =
+      typeof res.included_tokens === 'number' && Number.isFinite(res.included_tokens)
+        ? res.included_tokens
+        : 0;
     return {
       balance,
-      plan: (res.plan as string) || 'developer',
-      status: (res.status as string) || 'active',
-      cap: (res.cap as number) || 1000000,
-      included_tokens: (res.included_tokens as number) || 500000,
+      plan,
+      status: (typeof res.status === 'string' && res.status.trim()) ? res.status.trim() : 'active',
+      cap,
+      included_tokens: includedTokens,
       balance_tokens: balance,
     };
+  }
+
+  async getBillingPlans(opts?: { silent?: boolean }): Promise<
+    Array<{
+      id: string;
+      name: string;
+      display_name: string;
+      price: number;
+      interval: string;
+      included_tokens: number;
+      balance_cap: number;
+      storage_bytes?: number;
+      storage_label?: string;
+      is_public?: boolean;
+      is_active?: boolean;
+      credits_rollover?: boolean;
+      sort_order?: number;
+      discount_annual?: number;
+      discount_3yr?: number;
+    }>
+  > {
+    const res = await this.request<unknown>('/v1/billing/plans', {
+      method: 'GET',
+      silent: opts?.silent,
+    });
+    const list = Array.isArray(res)
+      ? res
+      : res && typeof res === 'object' && Array.isArray((res as { plans?: unknown[] }).plans)
+        ? (res as { plans: unknown[] }).plans
+        : [];
+    return list
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => ({
+        id: typeof item.id === 'string' ? item.id : '',
+        name: typeof item.name === 'string' ? item.name.trim() : '',
+        display_name:
+          typeof item.display_name === 'string' && item.display_name.trim()
+            ? item.display_name.trim()
+            : typeof item.name === 'string'
+              ? item.name.trim()
+              : '',
+        price: typeof item.price === 'number' && Number.isFinite(item.price) ? item.price : 0,
+        interval: typeof item.interval === 'string' ? item.interval : 'monthly',
+        included_tokens:
+          typeof item.included_tokens === 'number' && Number.isFinite(item.included_tokens)
+            ? item.included_tokens
+            : 0,
+        balance_cap:
+          typeof item.balance_cap === 'number' && Number.isFinite(item.balance_cap)
+            ? item.balance_cap
+            : 0,
+        storage_bytes: typeof item.storage_bytes === 'number' ? item.storage_bytes : undefined,
+        storage_label: typeof item.storage_label === 'string' ? item.storage_label : undefined,
+        is_public: typeof item.is_public === 'boolean' ? item.is_public : undefined,
+        is_active: typeof item.is_active === 'boolean' ? item.is_active : undefined,
+        credits_rollover: typeof item.credits_rollover === 'boolean' ? item.credits_rollover : undefined,
+        sort_order: typeof item.sort_order === 'number' ? item.sort_order : undefined,
+        discount_annual: typeof item.discount_annual === 'number' ? item.discount_annual : undefined,
+        discount_3yr: typeof item.discount_3yr === 'number' ? item.discount_3yr : undefined,
+      }))
+      .filter((p) => p.name.length > 0);
+  }
+
+  async getBillingPricingSchema(opts?: { silent?: boolean }): Promise<Record<string, unknown>> {
+    return await this.request<Record<string, unknown>>('/v1/billing/pricing-schema', {
+      method: 'GET',
+      silent: opts?.silent,
+    });
   }
 
   async createBillingCheckoutSession(
@@ -1173,17 +1247,77 @@ class ApiClient {
     return this.request(`/v1/chat/messages?limit=${encodeURIComponent(String(limit))}`);
   }
 
+  /**
+   * Browser-fallback SSE fetch wrapper with explicit connect timeout and external AbortSignal binding.
+   * Clears the connect timeout as soon as response headers arrive so long-lived agent SSE turns are never cut short.
+   */
+  private async fetchSseResponse(
+    url: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+    connectTimeoutMs = 30_000
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const onExternalAbort = () => {
+      controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+
+    if (signal?.aborted) {
+      onExternalAbort();
+    } else if (signal) {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const timeoutSignal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(connectTimeoutMs)
+        : null;
+    const onTimeout = () => {
+      controller.abort(
+        timeoutSignal?.reason ?? new DOMException(`SSE connect timeout after ${connectTimeoutMs}ms`, 'TimeoutError')
+      );
+    };
+
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    if (timeoutSignal) {
+      timeoutSignal.addEventListener('abort', onTimeout, { once: true });
+    } else {
+      fallbackTimer = setTimeout(onTimeout, connectTimeoutMs);
+    }
+
+    try {
+      return await fetch(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+    } finally {
+      if (timeoutSignal) {
+        timeoutSignal.removeEventListener('abort', onTimeout);
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+      }
+      if (signal && !controller.signal.aborted) {
+        // Keep external abort forwarding detached once response headers are returned;
+        // the caller cancels reader directly via `signal.addEventListener('abort', ...)`.
+        signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
   async streamChatTurn(
     assistantMessageId: string,
     options: {
       after?: string;
       signal?: AbortSignal;
+      connectTimeoutMs?: number;
       onEvent?: (evt: { id: string; event: string; data: Record<string, unknown> }) => void;
       onError?: (err: Error) => void;
       onDone?: () => void;
     } = {}
   ): Promise<{ lastId: string; closedByEof: boolean; events: string[] }> {
-    const { signal, onEvent, onError, onDone } = options;
+    const { signal, connectTimeoutMs = 30_000, onEvent, onError, onDone } = options;
     const afterPattern = /^[0-9]{1,20}-[0-9]{1,10}$/;
     let after = options.after && afterPattern.test(options.after) ? options.after : '0-0';
     const seenEvents: string[] = [];
@@ -1200,21 +1334,13 @@ class ApiClient {
       while (true) {
         if (signal?.aborted) break;
         const url = `${this.baseUrl}/v1/chat/turn/${encodeURIComponent(assistantMessageId)}/stream?after=${encodeURIComponent(after)}`;
-        let response = await fetch(url, {
-          method: 'GET',
-          headers,
-          signal,
-        });
+        let response = await this.fetchSseResponse(url, headers, signal, connectTimeoutMs);
 
         if (response.status === 401) {
           const fresh = await this.refreshTokenOnUnauthorized();
           if (fresh) {
             applyBrowserAuthHeader(headers, fresh, { overwrite: true });
-            response = await fetch(url, {
-              method: 'GET',
-              headers,
-              signal,
-            });
+            response = await this.fetchSseResponse(url, headers, signal, connectTimeoutMs);
           }
         }
 
@@ -1591,7 +1717,13 @@ class ApiClient {
       });
   }
 
-  async callExtension(appId: string, fnOrAction: string, params: Record<string, unknown> = {}, userId?: string): Promise<unknown> {
+  async callExtension(
+    appId: string,
+    fnOrAction: string,
+    params: Record<string, unknown> = {},
+    userId?: string,
+    opts?: { signal?: AbortSignal; silent?: boolean }
+  ): Promise<unknown> {
     let resolvedUserId = userId?.trim() || this.extractUserIdFromToken() || '';
     if (!resolvedUserId) {
       try {
@@ -1612,7 +1744,154 @@ class ApiClient {
     return this.request(`/v1/extensions/${encodeURIComponent(appId)}/call`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal: opts?.signal,
+      silent: opts?.silent,
     });
+  }
+
+  async callExtensionBatch(
+    appId: string,
+    calls: Array<{ function: string; params?: Record<string, unknown> }>,
+    userId?: string,
+    opts?: { signal?: AbortSignal; silent?: boolean }
+  ): Promise<unknown> {
+    let resolvedUserId = userId?.trim() || this.extractUserIdFromToken() || '';
+    if (!resolvedUserId) {
+      try {
+        const me = await this.getMe();
+        resolvedUserId = String(me.user_id || me.imperal_id || me.id || '').trim();
+      } catch {
+        // leave empty if unauthenticated
+      }
+    }
+    const payload: Record<string, unknown> = {
+      calls: calls.map((c) => ({
+        function: c.function,
+        params: c.params ?? {},
+      })),
+    };
+    if (resolvedUserId) {
+      payload.user_id = resolvedUserId;
+    }
+    return this.request(`/v1/extensions/${encodeURIComponent(appId)}/batch`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal: opts?.signal,
+      silent: opts?.silent,
+    });
+  }
+
+  async callExtensionBatchStream(
+    appId: string,
+    calls: Array<{ function: string; params?: Record<string, unknown> }>,
+    onFrame: (frame: { index?: number; function?: string; result?: Record<string, unknown> }) => void,
+    userId?: string,
+    opts?: { signal?: AbortSignal; silent?: boolean }
+  ): Promise<number> {
+    let resolvedUserId = userId?.trim() || this.extractUserIdFromToken() || '';
+    if (!resolvedUserId) {
+      try {
+        const me = await this.getMe();
+        resolvedUserId = String(me.user_id || me.imperal_id || me.id || '').trim();
+      } catch {
+        // leave empty if unauthenticated
+      }
+    }
+    const payload: Record<string, unknown> = {
+      calls: calls.map((c) => ({
+        function: c.function,
+        params: c.params ?? {},
+      })),
+    };
+    if (resolvedUserId) {
+      payload.user_id = resolvedUserId;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson, application/json',
+      'X-Imperal-Surface': getClientSurface(),
+    };
+    applyBrowserAuthHeader(headers, this.token);
+
+    const url = `${this.baseUrl}/v1/extensions/${encodeURIComponent(appId)}/batch/stream`;
+    let response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: opts?.signal,
+    });
+
+    if (response.status === 401) {
+      const fresh = await this.refreshTokenOnUnauthorized();
+      if (fresh) {
+        applyBrowserAuthHeader(headers, fresh, { overwrite: true });
+        response = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: opts?.signal,
+        });
+      }
+    }
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} streaming extension batch for ${appId}`);
+    }
+
+    const emitLine = (rawLine: string, countRef: { count: number }) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith(':')) return;
+      const jsonText = trimmed.startsWith('data:') ? trimmed.slice(5).trim() : trimmed;
+      if (!jsonText || jsonText === '[DONE]') return;
+      try {
+        const parsed = JSON.parse(jsonText) as {
+          index?: number;
+          function?: string;
+          result?: Record<string, unknown>;
+        };
+        if (parsed && typeof parsed === 'object') {
+          countRef.count += 1;
+          onFrame(parsed);
+        }
+      } catch {
+        // ignore malformed NDJSON keepalive fragments
+      }
+    };
+
+    const countRef = { count: 0 };
+    if (!response.body) {
+      const fullText = await response.text();
+      for (const line of fullText.split('\n')) {
+        emitLine(line, countRef);
+      }
+      return countRef.count;
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      while (true) {
+        if (opts?.signal?.aborted) break;
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf('\n');
+        while (nl !== -1) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          emitLine(line, countRef);
+          nl = buffer.indexOf('\n');
+        }
+      }
+      if (buffer.trim()) {
+        emitLine(buffer, countRef);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return countRef.count;
   }
 
   async toggleExtensionEnabled(appId: string, enabled: boolean): Promise<{ ok: boolean }> {

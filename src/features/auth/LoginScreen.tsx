@@ -400,8 +400,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ onSuccess, notice }) =
     >
       <PortalCard className="w-full max-w-sm">
         <div className="px-7 py-8 sm:px-8">
-          <div className="mb-6 flex flex-col items-center text-center">
-            <PortalEmblem className="mb-4" title="Imperal Cloud" />
+        <div className="mb-6 flex flex-col items-center text-center">
+            <PortalEmblem className="mb-4" title="Webbee">
+              <img
+                src="/icons/webbee.png"
+                alt="Webbee"
+                className="imp-login-emblem-img"
+              />
+            </PortalEmblem>
             <h1 className="text-base font-semibold tracking-tight text-body">
               {tx('loginScreen.welcome')}
             </h1>

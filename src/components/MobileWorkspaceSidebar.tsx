@@ -36,7 +36,6 @@ import {
   isSharedInResource,
   resolveResourceAccess,
 } from '../lib/access';
-import { formatSurfaceBadge } from '../lib/channelGroups';
 import type { ChatProject, ConversationSummary } from '../types';
 import {
   resolveDesktopAgentName,
@@ -88,7 +87,7 @@ type SettingsMenuState =
 
 function agentStatus(agent: LiveAgentSession): WorkspaceItemStatus {
   if (agent.state === 'fail') return 'error';
-  if (agent.state === 'wait') return 'unseen';
+  if (agent.state === 'wait') return 'attention';
   if (agent.state === 'work') return 'working';
   return 'idle';
 }
@@ -299,7 +298,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     for (const conv of sortedConversations) {
       const title = (conv.title || '').trim() || (isRu ? 'Новый чат' : 'New chat');
       if (!q || title.toLowerCase().includes(q)) {
-        const pid = convProjectMap[conv.id];
+        const pid = convProjectMap[conv.id] || conv.project_id || null;
         const projName = pid ? projects.find((p) => p.id === pid)?.name : undefined;
         out.push({
           id: `chat:${conv.id}`,
@@ -359,42 +358,16 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     }
   };
 
-  const renderSharedMeta = (
-    ownerLabel: string,
-    right: string,
-    surface?: string | null,
-    testId?: string
-  ) => {
-    const roleLabel = formatAccessRoleLabel(right, isRu);
-    const surfLabel = surface ? formatSurfaceBadge(surface, isRu) : '';
-    return (
-      <div
-        data-testid={testId}
-        className="pl-7 pr-2 pb-1 -mt-0.5 flex flex-wrap items-center gap-1 leading-tight text-muted imp-sidebar-shared-row"
-      >
-        <span className="px-1 py-0.5 text-primary font-medium imp-sidebar-shared-badge">
-          {isRu ? 'Общий' : 'Shared'}
-        </span>
-        {ownerLabel && <span className="truncate imp-sidebar-shared-owner">{ownerLabel}</span>}
-        <span className="px-1 py-0.5 imp-sidebar-shared-tag">{roleLabel}</span>
-        {surfLabel && (
-          <span className="px-1 py-0.5 opacity-80 imp-sidebar-shared-tag">
-            {surfLabel}
-          </span>
-        )}
-      </div>
-    );
-  };
-
   const renderChatRow = (conv: ConversationSummary) => {
     const title = (conv.title || '').trim() || (isRu ? 'Новый чат' : 'New chat');
     const access = resolveResourceAccess(conv);
     const sharedIn = access.kind === 'shared_in';
     const canRename = hasCapability(conv, 'rename');
     const ownerLabel = access.owner_label || conv.owner_label || conv.owner_id || '';
+    const roleLabel = formatAccessRoleLabel(access.right, isRu);
     const tooltipParts = [
       tx('workspace.sidebar.type_chat'),
-      sharedIn ? `${isRu ? 'Общий' : 'Shared'} · ${ownerLabel || 'owner'} · ${formatAccessRoleLabel(access.right, isRu)}` : '',
+      sharedIn ? `${isRu ? 'Общий' : 'Shared'} · ${ownerLabel || 'owner'} · ${roleLabel}` : '',
     ].filter(Boolean);
     return (
       <div key={conv.id} data-shared-kind={access.kind}>
@@ -404,6 +377,10 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           name={title}
           active={selectedConversationId === conv.id}
           status="idle"
+          shared={sharedIn}
+          sharedLabel={isRu ? 'Общий' : 'Shared'}
+          ownerLabel={ownerLabel || undefined}
+          role={sharedIn ? roleLabel : undefined}
           onSelect={() => {
             onSelectConversation(conv);
             onClose();
@@ -427,8 +404,6 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           renameLabel={tx('workspace.sidebar.rename')}
           data-testid={`conv-row-${conv.id}`}
         />
-        {sharedIn &&
-          renderSharedMeta(ownerLabel, access.right, conv.surface, `conv-shared-meta-${conv.id}`)}
       </div>
     );
   };
@@ -438,6 +413,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
     const access = resolveResourceAccess(agent);
     const sharedIn = access.kind === 'shared_in';
     const ownerLabel = access.owner_label || agent.owner_label || agent.owner_id || '';
+    const roleLabel = formatAccessRoleLabel(access.right, isRu);
     const isMcp =
       agent.category === 'mcp' ||
       agent.surface === 'mcp' ||
@@ -451,12 +427,19 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
       <Cloud size={14} />
     );
     const envLabel = sharedIn
-      ? `${isRu ? 'Общий' : 'Shared'} · ${ownerLabel || 'owner'} · ${formatAccessRoleLabel(access.right, isRu)}`
+      ? `${isRu ? 'Общий' : 'Shared'} · ${ownerLabel || 'owner'} · ${roleLabel}`
       : isMcp
         ? 'MCP'
         : isLocal
           ? tx('workspace.sidebar.env_local')
           : tx('workspace.sidebar.env_cloud');
+    const locality = sharedIn
+      ? null
+      : isLocal
+        ? ('local' as const)
+        : agent.locality === 'remote'
+          ? ('remote' as const)
+          : ('cloud' as const);
     const stateLabel =
       agent.state === 'work'
         ? isRu
@@ -492,6 +475,12 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           active={selectedAgentId === agent.id || focusAgentId === agent.id}
           status={agentStatus(agent)}
           working={agent.state === 'work'}
+          shared={sharedIn}
+          sharedLabel={isRu ? 'Общий' : 'Shared'}
+          ownerLabel={ownerLabel || undefined}
+          role={sharedIn ? roleLabel : undefined}
+          locality={locality}
+          localityTooltip={envLabel}
           onSelect={() => handleSelectAgent(agent)}
           onOpenSettings={(e) => {
             e.stopPropagation();
@@ -503,12 +492,11 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           typeTooltip={detailTooltip || tx('workspace.sidebar.type_agent')}
           settingsLabel={tx('workspace.sidebar.settings')}
           workingLabel={tx('workspace.sidebar.status_working')}
+          attentionTooltip={agent.need || (isRu ? 'Ждёт вашего ответа' : 'Waiting on your input.')}
           unseenTooltip={agent.need || tx('workspace.sidebar.status_unseen')}
           errorTooltip={agent.summary || tx('workspace.sidebar.status_error')}
           data-testid={`sidebar-agent-row-${agent.id}`}
         />
-        {sharedIn &&
-          renderSharedMeta(ownerLabel, access.right, agent.surface, `agent-shared-meta-${agent.id}`)}
       </div>
     );
   };
@@ -605,8 +593,12 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           onToggle={() =>
             setExpandedProjects((prev) => ({ ...prev, [proj.id]: !isExpanded }))
           }
-          environment={hasLocalAgent ? 'local' : 'cloud'}
+          environment={isSharedIn ? null : hasLocalAgent ? 'local' : 'cloud'}
           environmentTooltip={envTooltip}
+          shared={isSharedIn}
+          sharedLabel={isRu ? 'Общий' : 'Shared'}
+          ownerLabel={ownerLabel || undefined}
+          role={isSharedIn ? formatAccessRoleLabel(projAccess.right, isRu) : undefined}
           accessCount={
             projectShareCounts?.[proj.id] ||
             (proj.shared || isSharedIn ? proj.member_count || 1 : undefined)
@@ -654,8 +646,6 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
           renameLabel={tx('workspace.sidebar.rename')}
           data-testid={`project-tree-${proj.id}`}
         >
-          {isSharedIn &&
-            renderSharedMeta(ownerLabel, projAccess.right, null, `project-shared-meta-${proj.id}`)}
           {onOpenProjectFiles && hasCapability(proj, 'read') && (
             <button
               type="button"
@@ -702,12 +692,7 @@ export const MobileWorkspaceSidebar: React.FC<MobileWorkspaceSidebarProps> = ({
         <div className="imp-ws-mobile-drawer-inner">
           <div className="imp-ws-mobile-drawer-head">
             <WorkspaceSidebarHeader
-              onStartNew={() => {
-                onNewChat(null);
-                onClose();
-              }}
               onSearch={() => setSearchOpen(true)}
-              startLabel={tx('workspace.sidebar.start_new')}
               searchLabel={tx('workspace.sidebar.search')}
               searchTooltip={tx('workspace.sidebar.search')}
               data-testid="ws-sidebar-header"

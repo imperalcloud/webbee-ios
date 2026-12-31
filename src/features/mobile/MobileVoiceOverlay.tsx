@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, PhoneOff, Radio, Send, Square, Terminal, Volume2, X } from 'lucide-react';
 import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { invokeCommand, isTauriEnvironment, listenEvent, type UnlistenFn } from '../../lib/bridge';
+import { listenIosRuntimeEvents } from '../../lib/iosRuntime';
 import { api } from '../../lib/api';
 import {
   applyParsedTurnEvent,
@@ -118,7 +119,7 @@ const COPY: Record<
     endCall: 'End',
     you: 'You',
     youLive: 'You · live',
-    guide: 'Guide',
+    guide: 'Webbee',
     webbee: 'Webbee',
     noSpeech: 'Could not hear speech. Try again.',
     close: 'Close',
@@ -152,7 +153,7 @@ const COPY: Record<
     endCall: 'Завершить',
     you: 'Вы',
     youLive: 'Вы · в реальном времени',
-    guide: 'Гид',
+    guide: 'Webbee',
     webbee: 'Webbee',
     noSpeech: 'Речь не распознана. Попробуйте снова.',
     close: 'Закрыть',
@@ -327,12 +328,31 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
     };
     const transcriptPreview = (livePartialUserText || lastUserText || '').slice(0, 180);
     const replyPreview = (lastReplyText || liveGuideText || '').slice(0, 180);
+    const voiceProgress =
+      phase === 'listening'
+        ? 0.2
+        : phase === 'transcribing'
+          ? 0.42
+          : phase === 'thinking'
+            ? 0.68
+            : phase === 'speaking'
+              ? 0.94
+              : 0;
+    const activeGuide = (liveGuideText || '').trim().slice(0, 140);
+    const activeAction = (activePhaseSubtitle || subtitleMap[phase] || c.title).slice(0, 140);
     void invokeCommand('update_live_activity', {
-      phase,
+      phase: liveTurnPhase === 'guide' ? 'guide' : phase,
       mode,
       subtitle: (subtitleMap[phase] || c.title).slice(0, 120),
       transcript: transcriptPreview,
       reply: replyPreview,
+      task_title: transcriptPreview || c.title,
+      action_line: activeAction,
+      thinking_line: phase === 'thinking' && !activeGuide ? activeAction : '',
+      guide_line: activeGuide,
+      progress: voiceProgress,
+      device_label: 'Webbee Voice',
+      deep_link: 'webbee://voice',
     }).catch(() => {});
   }, [
     c.idle,
@@ -1333,6 +1353,112 @@ export const MobileVoiceOverlay: React.FC<MobileVoiceOverlayProps> = ({
       window.removeEventListener('focus', handleResumeForeground);
     };
   }, [open, stopParallelSse]);
+
+  // Native iOS AVAudioSession interruption/routeChange & NWPathMonitor Wi-Fi <-> 5G resilience
+  useEffect(() => {
+    if (!open || !isTauriEnvironment()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+    void listenIosRuntimeEvents((ev) => {
+      if (disposed || !openRef.current) return;
+
+      if (ev.kind === 'audio_interruption') {
+        if (ev.phase === 'began') {
+          guideSpeakerRef.current?.interrupt();
+          guideSpeakerRef.current = null;
+          speakerRef.current?.interrupt();
+          mobileAudioPlayer.stop();
+          return;
+        }
+        if (ev.phase === 'ended') {
+          mobileAudioPlayer.unlock();
+          if (modeRef.current === 'live') {
+            const duplex = fullDuplexMicRef.current;
+            if (duplex && duplex.isRunning) {
+              void duplex.resumeAudioIfSuspended().then((alive) => {
+                if (disposed || !openRef.current) return;
+                if (!alive && !processingRef.current) {
+                  fullDuplexMicRef.current?.stop();
+                  fullDuplexMicRef.current = null;
+                  resumeLiveCapture(220);
+                } else if (alive && !processingRef.current) {
+                  duplex.enterCaptureMode(false);
+                  setPhase('listening');
+                }
+              });
+            } else if (!processingRef.current) {
+              resumeLiveCapture(220);
+            }
+          }
+        }
+        return;
+      }
+
+      if (ev.kind === 'audio_route_change') {
+        if (ev.reason === 'old_device_unavailable' || ev.reason === 'new_device_available') {
+          mobileAudioPlayer.unlock();
+          if (modeRef.current === 'live') {
+            const duplex = fullDuplexMicRef.current;
+            if (duplex && duplex.isRunning) {
+              void duplex.resumeAudioIfSuspended().then((alive) => {
+                if (disposed || !openRef.current) return;
+                if (!alive && !processingRef.current) {
+                  fullDuplexMicRef.current?.stop();
+                  fullDuplexMicRef.current = null;
+                  resumeLiveCapture(260);
+                }
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (ev.kind === 'network_path_change') {
+        if (modeRef.current !== 'live') return;
+        if (!ev.network_satisfied) {
+          if (wsClientRef.current) {
+            wsClientRef.current.close();
+            wsClientRef.current = null;
+            setWsConnected(false);
+          }
+          if (processingRef.current) {
+            processingRef.current = false;
+            wsTurnTtsStartedRef.current = false;
+            stopParallelSse();
+          }
+          setPhase('connecting');
+          return;
+        }
+        // Network satisfied again or switched interface (e.g. Wi-Fi <-> 5G): force clean WS reconnect
+        if (ev.switched_interface || !wsClientRef.current?.isConnected) {
+          if (wsClientRef.current) {
+            wsClientRef.current.close();
+            wsClientRef.current = null;
+            setWsConnected(false);
+          }
+          if (processingRef.current) {
+            processingRef.current = false;
+            wsTurnTtsStartedRef.current = false;
+            stopParallelSse();
+          }
+          setErrorMsg(null);
+          setPhase('connecting');
+          resumeLiveCapture(280);
+        }
+      }
+    }).then((off) => {
+      if (disposed) {
+        off();
+      } else {
+        unlisten = off;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [open, resumeLiveCapture, stopParallelSse]);
 
   // Subscribe to live coding-remote mirror stream (`hub_coding_remote_mirror`) while overlay is open
   useEffect(() => {

@@ -26,11 +26,13 @@ extern "C" {
 	char *webbee_ios_keychain_get_or_create_secret(const char *service, const char *account, size_t byte_len);
 	bool webbee_ios_keychain_delete_secret(const char *service, const char *account);
 	bool webbee_ios_protect_path(const char *path);
+	char *webbee_ios_get_runtime_status(void);
 	void webbee_ios_register_rust_watch_approver(
 		char *(*approve_fn)(const char *, const char *),
 		void (*free_fn)(char *)
 	);
 	void webbee_ios_register_rust_notification_click_handler(void (*handler_fn)(const char *));
+	void webbee_ios_register_rust_runtime_event_handler(void (*handler_fn)(const char *));
 	void webbee_ios_register_rust_lifecycle_hooks(
 		void (*foreground_fn)(void),
 		bool (*bg_refresh_fn)(void),
@@ -39,6 +41,7 @@ extern "C" {
 	void webbee_ios_free_string(char *ptr);
 	char *webbee_rust_approve_watch_device_code(const char *user_code, const char *device_name);
 	void webbee_rust_on_notification_clicked(const char *payload_json);
+	void webbee_rust_on_ios_runtime_event(const char *payload_json);
 	void webbee_rust_on_app_foreground(void);
 	bool webbee_rust_run_background_refresh(void);
 	void webbee_rust_register_apns_token(
@@ -76,6 +79,10 @@ extern "C" {
 		void (*free_str_fn)(char *)
 	);
 	void webbee_register_ios_storage_protect_hook(bool (*protect_path_fn)(const char *));
+	void webbee_register_ios_runtime_status_hook(
+		char *(*get_runtime_status_fn)(void),
+		void (*free_str_fn)(char *)
+	);
 }
 
 int main(int argc, char * argv[]) {
@@ -106,11 +113,16 @@ int main(int argc, char * argv[]) {
 		&webbee_ios_free_string
 	);
 	webbee_register_ios_storage_protect_hook(&webbee_ios_protect_path);
+	webbee_register_ios_runtime_status_hook(
+		&webbee_ios_get_runtime_status,
+		&webbee_ios_free_string
+	);
 	webbee_ios_register_rust_watch_approver(
 		&webbee_rust_approve_watch_device_code,
 		&webbee_rust_free_string
 	);
 	webbee_ios_register_rust_notification_click_handler(&webbee_rust_on_notification_clicked);
+	webbee_ios_register_rust_runtime_event_handler(&webbee_rust_on_ios_runtime_event);
 	webbee_ios_register_rust_lifecycle_hooks(
 		&webbee_rust_on_app_foreground,
 		&webbee_rust_run_background_refresh,

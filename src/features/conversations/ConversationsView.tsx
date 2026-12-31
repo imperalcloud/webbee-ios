@@ -81,6 +81,16 @@ import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
 import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel } from '../../components/MobileComposerIsland';
 import { MobileWorkspaceSidebar } from '../../components/MobileWorkspaceSidebar';
 import { MobileRemoteAgentBar, type LiveAgentStreamLine } from '../../components/MobileRemoteAgentBar';
+import { MobileHubLiveSection } from '../../components/MobileHubLiveSection';
+import {
+  buildLiveActivityFeed,
+  finishWebbeeLiveTurn,
+  ingestWebbeeTurnEvent,
+  startWebbeeLiveTurn,
+  updateWebbeeLivePhase,
+  useLiveActivityStore,
+  type LiveActivityFeed,
+} from '../../lib/liveActivityStream';
 import { MobileShareAccessSheet, type MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
 import { MobileSharedWithMeSheet } from '../../components/MobileSharedWithMeSheet';
 import { MobileProjectFilesSheet } from '../../components/MobileProjectFilesSheet';
@@ -178,6 +188,8 @@ export interface ConversationsViewProps {
   onActiveCanShareChange?: (canShare: boolean) => void;
   /** Canonical live agents from GET /v1/agents/live-sessions (strictly in left sidebar per ICNLI 2.1). */
   liveAgents?: LiveAgentSession[];
+  /** Unified real-time Live Activity feed shared 1:1 with Dynamic Island. */
+  liveActivityFeed?: LiveActivityFeed;
   liveAgentsRefreshing?: boolean;
   pokingAgentId?: string | null;
   onRefreshLiveAgents?: () => void;
@@ -440,6 +452,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   onActiveThreadKindChange,
   onActiveCanShareChange,
   liveAgents = [],
+  liveActivityFeed: propLiveActivityFeed,
   liveAgentsRefreshing: _liveAgentsRefreshing = false,
   pokingAgentId = null,
   onRefreshLiveAgents: _onRefreshLiveAgents,
@@ -1003,9 +1016,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
    */
   const resolveThreadOwnerId = useCallback(
     (conv?: ConversationSummary | null, agent?: LiveAgentSession | null): string | null => {
-      const fromConv = resolveCrossAccountOwnerId(conv);
+      const cleanCurrentUid = typeof currentUserId === 'string' ? currentUserId.trim() : '';
+      const isForeign = (id: string | null | undefined): string | null => {
+        const trimmed = typeof id === 'string' ? id.trim() : '';
+        if (!trimmed) return null;
+        if (cleanCurrentUid && trimmed === cleanCurrentUid) return null;
+        return trimmed;
+      };
+      const fromConv = isForeign(resolveCrossAccountOwnerId(conv, cleanCurrentUid));
       if (fromConv) return fromConv;
-      const fromAgent = resolveCrossAccountOwnerId(agent);
+      const fromAgent = isForeign(resolveCrossAccountOwnerId(agent, cleanCurrentUid));
       if (fromAgent) return fromAgent;
       const pid =
         conv?.project_id ||
@@ -1014,10 +1034,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         null;
       if (pid) {
         const proj = projectsStateRef.current.projects.find((p) => p.id === pid);
-        const fromProj = resolveCrossAccountOwnerId(proj);
+        const fromProj = isForeign(resolveCrossAccountOwnerId(proj, cleanCurrentUid));
         if (fromProj) return fromProj;
-        if (proj?.shared && typeof proj.owner_id === 'string' && proj.owner_id.trim()) {
-          return proj.owner_id.trim();
+        if (proj?.shared) {
+          const projOwner = isForeign(proj.owner_id);
+          if (projOwner) return projOwner;
         }
       }
       // Fallback to active incoming share grants (covers chats inside shared projects before backend attaches access.owner_id)
@@ -1030,22 +1051,25 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         return false;
       });
       if (matchingShare) {
-        const shareOwner =
+        const shareOwner = isForeign(
           (typeof matchingShare.owner_id === 'string' && matchingShare.owner_id.trim()) ||
-          (typeof matchingShare.granted_by === 'string' && matchingShare.granted_by.trim()) ||
-          (typeof matchingShare.access?.owner_id === 'string' && matchingShare.access.owner_id.trim()) ||
-          '';
+            (typeof matchingShare.granted_by === 'string' && matchingShare.granted_by.trim()) ||
+            (typeof matchingShare.access?.owner_id === 'string' && matchingShare.access.owner_id.trim()) ||
+            ''
+        );
         if (shareOwner) return shareOwner;
       }
-      if (conv?.shared && typeof conv.owner_id === 'string' && conv.owner_id.trim()) {
-        return conv.owner_id.trim();
+      if (conv?.shared) {
+        const convOwner = isForeign(conv.owner_id);
+        if (convOwner) return convOwner;
       }
-      if (agent?.shared && typeof agent.owner_id === 'string' && agent.owner_id.trim()) {
-        return agent.owner_id.trim();
+      if (agent?.shared) {
+        const agentOwner = isForeign(agent.owner_id);
+        if (agentOwner) return agentOwner;
       }
       return null;
     },
-    [cloudShares]
+    [cloudShares, currentUserId]
   );
 
   const loadMessages = useCallback(async (convId: string, ownerId?: string | null, silent = false) => {
@@ -1446,9 +1470,17 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         if (ev === 'token' || ev === 'text_delta' || ev === 'delta' || ev === 'assistant_delta') {
           const delta = String(data.delta ?? data.text ?? '');
           if (delta) {
+            const wasEmpty = remoteStreamAccumRef.current.length === 0;
             setRemoteStreaming(true);
             remoteStreamAccumRef.current += delta;
             setStreamingText(remoteStreamAccumRef.current);
+            if (wasEmpty) {
+              updateWebbeeLivePhase(
+                'drafting',
+                isRu ? 'Пишет ответ…' : 'Drafting reply…',
+                { conversationId: convId, isRu }
+              );
+            }
           }
         } else if (
           ev === 'status' ||
@@ -1464,6 +1496,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           ev === 'step_finished'
         ) {
           setRemoteStreaming(true);
+          ingestWebbeeTurnEvent(ev, data, { conversationId: convId, isRu });
           const parsedAct = parseTurnStreamEvent(ev, data);
           if (parsedAct.phase) {
             setTypingPhase(parsedAct.phase);
@@ -1476,6 +1509,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             setLiveActivityEntries(nextEntries);
           }
         } else if (ev === 'done' || ev === 'turn_done' || ev === 'error') {
+          if (ev === 'error') {
+            finishWebbeeLiveTurn({
+              error: typeof data.error === 'string' ? data.error : undefined,
+              isRu,
+            });
+          } else {
+            finishWebbeeLiveTurn();
+          }
           const finalText = (
             typeof data.content === 'string'
               ? data.content
@@ -2383,8 +2424,8 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setError(t('chat.attach_waiting'));
         return;
       }
-      if (selectedConv && !hasCapability(selectedConv, 'write')) {
-        const owner = resolveResourceAccess(selectedConv).owner_label;
+      if (selectedConv && !hasCapability(selectedConv, 'write', currentUserId)) {
+        const owner = resolveResourceAccess(selectedConv, currentUserId).owner_label;
         setError(
           isRu
             ? owner
@@ -2515,12 +2556,20 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         setActiveAssistantMsgId(asstId);
         setActiveWorkflowId(sendRes.workflow_id || null);
 
+        startWebbeeLiveTurn({
+          conversationId: conv.id,
+          task: outboundText || conv.title || '',
+          isRu,
+        });
+
         let accumulated = '';
         let resolved = false;
+        let draftingMarked = false;
         const turnTools: TurnActionItem[] = [];
         let turnActivity: ActivityGroupEntry[] = [];
 
         const recordStreamEvent = (eventName: string, data: Record<string, unknown>) => {
+          ingestWebbeeTurnEvent(eventName, data, { conversationId: conv!.id, isRu });
           const parsed = parseTurnStreamEvent(eventName, data);
           if (parsed.phase) {
             setTypingPhase(parsed.phase);
@@ -2553,6 +2602,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         const finalizeTurn = async (finalContent?: string, credits?: number | null) => {
           if (resolved) return;
           resolved = true;
+          finishWebbeeLiveTurn();
           unlisten?.();
           if (pollTimerRef.current) {
             clearTimeout(pollTimerRef.current);
@@ -2626,6 +2676,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
             if (evName === 'token') {
               const delta = String(data.delta || data.text || '');
               if (delta) {
+                if (!draftingMarked) {
+                  draftingMarked = true;
+                  updateWebbeeLivePhase(
+                    'drafting',
+                    isRu ? 'Пишет ответ…' : 'Drafting reply…',
+                    { conversationId: conv!.id, isRu }
+                  );
+                }
                 accumulated += delta;
                 setStreamingText(accumulated);
               }
@@ -2719,6 +2777,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               if (evName === 'token') {
                 const delta = String(data.delta || data.text || '');
                 if (delta) {
+                  if (!draftingMarked) {
+                    draftingMarked = true;
+                    updateWebbeeLivePhase(
+                      'drafting',
+                      isRu ? 'Пишет ответ…' : 'Drafting reply…',
+                      { conversationId: conv!.id, isRu }
+                    );
+                  }
                   accumulated += delta;
                   setStreamingText(accumulated);
                 }
@@ -2784,6 +2850,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
           void localStore.upsertMessages(resolvedConvId, [failedUserMsg], resolvedOwnerId);
         }
         setError(errMsg);
+        finishWebbeeLiveTurn({ error: errMsg, isRu });
         setSending(false);
         setTypingPhase(null);
         setActiveAssistantMsgId(null);
@@ -2799,12 +2866,14 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       loadMessages,
       voicePref.reply_mode,
       handleSpeakMessage,
+      isRu,
       t,
     ]
   );
 
   const handleStopTurn = async () => {
     streamAbortRef.current?.abort();
+    finishWebbeeLiveTurn();
     try {
       await invokeCommand('chat_stop_turn_stream', {
         assistant_message_id: activeAssistantMsgId || undefined,
@@ -3007,7 +3076,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               await handlePokeSidebarAgentRef.current(
                 activeAgent.id,
                 finalSpoken,
-                resolveCrossAccountOwnerId(activeAgent)
+                resolveCrossAccountOwnerId(activeAgent, currentUserId)
               );
             } else {
               await handleSendText(finalSpoken, undefined, true);
@@ -3722,7 +3791,11 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     async (agentId: string, prompt?: string, explicitOwnerId?: string | null) => {
       if (!onPokeAgent) return;
       const matched = realLiveAgents.find((a) => a.id === agentId || a.conversation_id === agentId);
-      if (matched && !hasCapability(matched, 'poke')) {
+      if (
+        matched &&
+        !hasCapability(matched, 'poke', currentUserId) &&
+        !hasCapability(matched, 'steer', currentUserId)
+      ) {
         setError(
           isRu
             ? 'Нет права на управление этим агентом (только просмотр).'
@@ -3734,7 +3807,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         (typeof explicitOwnerId === 'string' && explicitOwnerId.trim()
           ? explicitOwnerId.trim()
           : null) ??
-        (matched ? resolveCrossAccountOwnerId(matched) : null);
+        (matched ? resolveCrossAccountOwnerId(matched, currentUserId) : null);
       const res = await onPokeAgent(agentId, prompt, resolvedOwner);
       if (res?.ok) {
         showShareToast(
@@ -3891,13 +3964,16 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
 
   const canWriteActiveThread = useMemo(() => {
     if (observedAgent) {
-      return hasCapability(observedAgent, 'poke') || hasCapability(observedAgent, 'steer');
+      return (
+        hasCapability(observedAgent, 'poke', currentUserId) ||
+        hasCapability(observedAgent, 'steer', currentUserId)
+      );
     }
     if (selectedConv) {
-      return hasCapability(selectedConv, 'write');
+      return hasCapability(selectedConv, 'write', currentUserId);
     }
     return true;
-  }, [observedAgent, selectedConv]);
+  }, [observedAgent, selectedConv, currentUserId]);
 
   const [activePresence, setActivePresence] = useState<PresenceParticipant[]>([]);
 
@@ -3977,17 +4053,18 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     [observedAgent, findGateForAgent]
   );
 
-  const homeLiveAgents = useMemo<LiveAgentSession[]>(() => {
-    const rank = (state?: string) =>
-      state === 'wait' ? 0 : state === 'fail' ? 1 : state === 'work' ? 2 : 3;
-    return realLiveAgents
-      .filter((a) => a.state === 'work' || a.state === 'wait' || a.state === 'fail' || a.busy === true)
-      .sort((a, b) => {
-        const diff = rank(a.state) - rank(b.state);
-        if (diff !== 0) return diff;
-        return (b.moved_at ?? b.updatedAt ?? 0) - (a.moved_at ?? a.updatedAt ?? 0);
-      });
-  }, [realLiveAgents]);
+  const liveActivitySnapshot = useLiveActivityStore();
+  const effectiveLiveFeed = useMemo(
+    () =>
+      propLiveActivityFeed ??
+      buildLiveActivityFeed({
+        snapshot: liveActivitySnapshot,
+        agents: realLiveAgents,
+        confirmations: pendingConfirmations,
+        isRu,
+      }),
+    [propLiveActivityFeed, liveActivitySnapshot, realLiveAgents, pendingConfirmations, isRu]
+  );
 
   const coalescedFeed = useMemo(
     () => coalesceConversationFeedMessages(messages),
@@ -4387,71 +4464,53 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
                     busyGateId={pendingGateId}
                     onDecide={onDecideConfirmation}
                   />
-                  {homeLiveAgents.length > 0 && (
-                    <div
-                      data-testid="home-live-agents-section"
-                      className="imp-home-live-agents w-full mx-auto mt-5 px-3 space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2 px-0.5">
-                        <span className="imp-home-section-label">
-                          {isRu
-                            ? `Работают сейчас · ${homeLiveAgents.length}`
-                            : `Live agents · ${homeLiveAgents.length}`}
-                        </span>
-                      </div>
-                      <div className="space-y-2.5">
-                        {homeLiveAgents.map((agent) => {
-                          const agentGate = findGateForAgent(agent);
-                          return (
-                            <MobileRemoteAgentBar
-                              key={agent.id}
-                              variant="home-card"
-                              agent={agent}
-                              isRu={isRu}
-                              liveLines={getAgentStreamLines(agent)}
-                              pendingGate={agentGate}
-                              poking={pokingAgentId === agent.id}
-                              decidingGate={Boolean(
-                                agentGate && pendingGateId === agentGate.confirmation_id
-                              )}
-                              onOpenThread={handleSelectSidebarAgent}
-                              onWake={(sessionId) =>
-                                handlePokeSidebarAgent(
-                                  sessionId,
-                                  undefined,
-                                  resolveCrossAccountOwnerId(agent)
-                                )
-                              }
-                              onShareAgent={(ag) =>
-                                setShareAccessTarget({
-                                  resourceType: 'agent',
-                                  resourceId: ag.id,
-                                  title: resolveDesktopAgentName(ag),
-                                  access: ag.resource_access ?? null,
-                                  ownerId: ag.owner_id ?? null,
-                                  ownerLabel: ag.owner_label ?? null,
-                                  myRight: ag.access_right ?? null,
-                                  shared: Boolean(ag.shared),
-                                })
-                              }
-                              onDecideGate={
-                                onDecideConfirmation
-                                  ? async (confirmationId, decision, answerText) => {
-                                      await onDecideConfirmation(
-                                        confirmationId,
-                                        decision,
-                                        answerText ? { answer: answerText } : undefined
-                                      );
-                                    }
-                                  : undefined
-                              }
-                              onOpenSecurityCenter={onOpenSecurityCenter}
-                            />
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
+                  <MobileHubLiveSection
+                    feed={effectiveLiveFeed}
+                    agents={realLiveAgents}
+                    isRu={isRu}
+                    hideApprovalAlerts={pendingConfirmations.length > 0}
+                    pokingAgentId={pokingAgentId}
+                    pendingGateId={pendingGateId}
+                    findGateForAgent={findGateForAgent}
+                    getAgentStreamLines={getAgentStreamLines}
+                    onOpenWebbeeThread={(convId) => {
+                      if (!convId) return;
+                      const match = conversations.find((c) => c.id === convId);
+                      if (match) {
+                        setSelectedAgentId(null);
+                        setSelectedConv(match);
+                      }
+                    }}
+                    onOpenAgentThread={handleSelectSidebarAgent}
+                    onWakeAgent={async (sessionId, ownerId) => {
+                      await handlePokeSidebarAgent(sessionId, undefined, ownerId);
+                    }}
+                    onShareAgent={(ag) =>
+                      setShareAccessTarget({
+                        resourceType: 'agent',
+                        resourceId: ag.id,
+                        title: resolveDesktopAgentName(ag),
+                        access: ag.resource_access ?? null,
+                        ownerId: ag.owner_id ?? null,
+                        ownerLabel: ag.owner_label ?? null,
+                        myRight: ag.access_right ?? null,
+                        shared: Boolean(ag.shared),
+                      })
+                    }
+                    onDecideGate={
+                      onDecideConfirmation
+                        ? async (confirmationId, decision, answerText) => {
+                            await onDecideConfirmation(
+                              confirmationId,
+                              decision,
+                              answerText ? { answer: answerText } : undefined
+                            );
+                          }
+                        : undefined
+                    }
+                    onOpenSecurityCenter={onOpenSecurityCenter}
+                    onOpenVoice={onOpenLiveVoice}
+                  />
                 </div>
               }
             >
@@ -4768,6 +4827,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         {observedAgent && (
           <MobileRemoteAgentBar
             agent={observedAgent}
+            liveItem={effectiveLiveFeed.items.find((i) => i.id === observedAgent.id) ?? null}
             isRu={isRu}
             liveLines={getAgentStreamLines(observedAgent)}
             pendingGate={observedAgentGate}
@@ -4851,7 +4911,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               void handlePokeSidebarAgent(
                 observedAgent.id,
                 trimmed,
-                resolveCrossAccountOwnerId(observedAgent)
+                resolveCrossAccountOwnerId(observedAgent, currentUserId)
               );
               return;
             }

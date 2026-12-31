@@ -10,6 +10,7 @@ enum ImperalWatchTokens {
     static let primary = Color(red: 0.145, green: 0.388, blue: 0.922)       // --imp-color-primary (--imp-blue-600)
     static let accent = Color(red: 0.376, green: 0.647, blue: 0.980)        // --imp-color-accent (--imp-blue-400)
     static let info = Color(red: 0.576, green: 0.773, blue: 0.992)          // --imp-color-info (--imp-blue-300)
+    static let guide = Color(red: 0.655, green: 0.545, blue: 0.980)         // Guide commentary tint
     static let success = Color(red: 0.290, green: 0.871, blue: 0.502)       // --imp-color-success (--imp-green-400)
     static let warning = Color(red: 0.980, green: 0.800, blue: 0.082)       // --imp-color-warning (--imp-yellow-400)
     static let danger = Color(red: 0.973, green: 0.443, blue: 0.443)        // --imp-color-danger (--imp-red-400)
@@ -32,7 +33,9 @@ struct WatchRootView: View {
     @ObservedObject var authStore: WatchAuthStore
     @ObservedObject var settings: WatchSettingsStore
     @StateObject private var voice: WatchVoiceSession
+    @StateObject private var liveStream = WatchLiveStreamStore()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var activeTab: Int = 0
     @State private var showSettings = false
     @State private var showAccountEditor = false
     @State private var accountDraft = ""
@@ -55,22 +58,67 @@ struct WatchRootView: View {
             if !authStore.isAuthenticated {
                 unauthenticatedView
             } else {
-                voiceStageView
+                TabView(selection: $activeTab) {
+                    voiceStageView
+                        .tag(0)
+
+                    WatchLiveStreamView(
+                        authStore: authStore,
+                        liveStream: liveStream,
+                        isRu: isRu,
+                        onOpenVoice: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                activeTab = 0
+                            }
+                        }
+                    )
+                    .tag(1)
+                }
+                .tabViewStyle(.page)
             }
         }
         .onAppear {
+            authStore.onLiveStreamPayload = { [weak liveStream] payload in
+                liveStream?.applyPhonePayload(payload)
+            }
             authStore.activateSession()
             applyDebugSimulatorPreviewIfRequested()
+            if authStore.isAuthenticated && !isDebugSimulatorPreview {
+                liveStream.startPolling(authStore: authStore, isRu: isRu)
+            }
+        }
+        .onDisappear {
+            liveStream.stopPolling()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active && authStore.isAuthenticated && !isDebugSimulatorPreview {
+            guard authStore.isAuthenticated, !isDebugSimulatorPreview else { return }
+            if newPhase == .active {
+                liveStream.startPolling(authStore: authStore, isRu: isRu)
                 Task {
                     _ = await authStore.ensureFreshAccessToken(force: false)
                 }
+            } else if newPhase == .background {
+                liveStream.stopPolling()
             }
         }
+        .onChange(of: voice.phase) { _, _ in
+            guard !isDebugSimulatorPreview else { return }
+            liveStream.applyLocalVoiceFallbackIfIdle(voice: voice, isRu: isRu)
+        }
+        .onChange(of: voice.currentGuideText) { _, _ in
+            guard !isDebugSimulatorPreview else { return }
+            liveStream.applyLocalVoiceFallbackIfIdle(voice: voice, isRu: isRu)
+        }
+        .onChange(of: voice.activityItems.count) { _, _ in
+            guard !isDebugSimulatorPreview else { return }
+            liveStream.applyLocalVoiceFallbackIfIdle(voice: voice, isRu: isRu)
+        }
         .task(id: authStore.isAuthenticated) {
-            guard authStore.isAuthenticated, !isDebugSimulatorPreview else { return }
+            guard authStore.isAuthenticated, !isDebugSimulatorPreview else {
+                liveStream.stopPolling()
+                return
+            }
+            liveStream.startPolling(authStore: authStore, isRu: isRu)
             _ = await authStore.ensureFreshAccessToken(force: false)
             await authStore.refreshProfileIfNeeded()
             await voice.loadAvailableVoices()
@@ -428,6 +476,42 @@ struct WatchRootView: View {
                     Spacer(minLength: 2)
 
                     Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            activeTab = 1
+                        }
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(
+                                    liveStream.snapshot.active
+                                        ? ImperalWatchTokens.info
+                                        : .white.opacity(0.78)
+                                )
+                                .frame(width: 24, height: 24)
+                                .background(
+                                    Circle().fill(
+                                        liveStream.snapshot.active
+                                            ? ImperalWatchTokens.primary.opacity(0.28)
+                                            : Color.white.opacity(0.12)
+                                    )
+                                )
+                            if liveStream.snapshot.active {
+                                Circle()
+                                    .fill(
+                                        liveStream.snapshot.waitingCount > 0
+                                            ? ImperalWatchTokens.warning
+                                            : ImperalWatchTokens.success
+                                    )
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 1, y: -1)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isRu ? "Live-поток мыслей" : "Live Thought Stream")
+
+                    Button {
                         showSettings = true
                     } label: {
                         Image(systemName: "gearshape.fill")
@@ -650,7 +734,7 @@ struct WatchRootView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(ImperalWatchTokens.accent)
 
-                Text(isRu ? "Гид" : "Guide")
+                Text("Webbee")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(ImperalWatchTokens.info)
 
@@ -862,7 +946,7 @@ struct WatchRootView: View {
             authStore.userEmail = "admin@imperal.io"
             voice.phase = .thinking
             voice.audioLevel = 0.48
-            voice.livePhaseLabel = isRu ? "Гид оценивает задачу…" : "Guide assessing…"
+            voice.livePhaseLabel = isRu ? "Webbee оценивает задачу…" : "Webbee assessing…"
             voice.currentGuideText = isRu
                 ? "Уже проверяю статус кластера и последние задачи — через пару секунд расскажу."
                 : "Checking cluster health and active tasks right now — I will report back in a moment."

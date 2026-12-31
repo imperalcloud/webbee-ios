@@ -127,13 +127,13 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
     expect(res.pending).toBe(false);
   });
 
-  it('fetches wallet according to OpenAPI schema', async () => {
+  it('fetches wallet according to OpenAPI schema and preserves zero caps on free plan', async () => {
     const mockWallet = {
       balance: 3936238,
-      plan: 'pro',
+      plan: 'vault_1gb',
       status: 'active',
       cap: 10000000,
-      included_tokens: 1000000,
+      included_tokens: 20000,
     };
 
     globalThis.fetch = vi.fn().mockResolvedValueOnce({
@@ -144,8 +144,64 @@ describe('ApiClient Subsystem — OpenAPI Contract & Device Flow', () => {
     const wallet = await api.getWallet();
     expect(wallet.balance).toBe(3936238);
     expect(wallet.balance_tokens).toBe(3936238);
-    expect(wallet.plan).toBe('pro');
+    expect(wallet.plan).toBe('vault_1gb');
+    expect(wallet.included_tokens).toBe(20000);
     expect(wallet.status).toBe('active');
+
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        balance: 3000,
+        plan: 'free',
+        status: 'active',
+        cap: 0,
+        included_tokens: 0,
+      }),
+    } as Response);
+
+    const freeWallet = await api.getWallet();
+    expect(freeWallet.plan).toBe('free');
+    expect(freeWallet.cap).toBe(0);
+    expect(freeWallet.included_tokens).toBe(0);
+  });
+
+  it('fetches canonical Vault plans from /v1/billing/plans', async () => {
+    globalThis.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => [
+        {
+          id: 'plan_free',
+          name: 'free',
+          display_name: 'Free',
+          price: 0,
+          interval: 'monthly',
+          included_tokens: 0,
+          balance_cap: 0,
+          storage_label: '100 MB',
+          is_public: true,
+          is_active: true,
+          sort_order: 0,
+        },
+        {
+          id: 'plan_v1',
+          name: 'vault_1gb',
+          display_name: 'Vault 1 GB',
+          price: 29,
+          interval: 'monthly',
+          included_tokens: 20000,
+          balance_cap: 0,
+          storage_label: '1 GB',
+          is_public: true,
+          is_active: true,
+          sort_order: 1,
+        },
+      ],
+    } as Response);
+
+    const plans = await api.getBillingPlans();
+    expect(plans.map((p) => p.name)).toEqual(['free', 'vault_1gb']);
+    expect(plans[1].price).toBe(29);
+    expect(plans[1].included_tokens).toBe(20000);
   });
 
   it('normalizes marketplace apps response and sends function + user_id on call', async () => {

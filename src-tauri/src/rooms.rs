@@ -247,9 +247,9 @@ fn parse_conversation(v: &Value) -> Option<ConversationSummary> {
         .and_then(|x| x.as_bool())
         .or_else(|| match access_kind.as_deref() {
             Some("shared_in") | Some("shared_out") => Some(true),
-            Some("own") => Some(false),
+            Some("own") | Some("self") | Some("owner") => Some(false),
             _ => {
-                if share_id.is_some() || owner_id.is_some() {
+                if share_id.is_some() {
                     Some(true)
                 } else {
                     None
@@ -3062,6 +3062,7 @@ pub async fn call_extension_action(
     params: Option<Value>,
     gateway_url: Option<String>,
 ) -> Result<Value, String> {
+    validate_safe_id(&app_id, "app_id")?;
     let gw = resolve_gateway_url(gateway_url.as_deref()).await;
     let user_id = resolve_user_id_for_gateway(&gw).await?;
     let body = json!({
@@ -3099,6 +3100,152 @@ pub async fn call_extension_action(
         });
     }
     resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn call_extension_batch(
+    app_id: String,
+    calls: Vec<Value>,
+    gateway_url: Option<String>,
+) -> Result<Value, String> {
+    validate_safe_id(&app_id, "app_id")?;
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let user_id = resolve_user_id_for_gateway(&gw).await?;
+    let body = json!({
+        "user_id": user_id,
+        "calls": calls,
+    });
+    let resp = send_authed_raw(&gw, || {
+        let client = http_client()?;
+        let url = format!("{}/v1/extensions/{}/batch", gw, app_id);
+        Ok(client.post(&url).json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to batch call extension {}: {}", app_id, e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let raw_text = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&raw_text)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("error"))
+                    .map(|x| {
+                        x.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| x.to_string())
+                    })
+            })
+            .filter(|s| !s.trim().is_empty());
+        return Err(match detail {
+            Some(msg) => format!("Gateway HTTP {} batch calling {}: {}", status, app_id, msg),
+            None => format!("Gateway HTTP {} batch calling {}", status, app_id),
+        });
+    }
+    resp.json::<Value>().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn call_extension_batch_stream(
+    app: AppHandle,
+    app_id: String,
+    calls: Vec<Value>,
+    stream_id: String,
+    gateway_url: Option<String>,
+) -> Result<Value, String> {
+    validate_safe_id(&app_id, "app_id")?;
+    let gw = resolve_gateway_url(gateway_url.as_deref()).await;
+    let user_id = resolve_user_id_for_gateway(&gw).await?;
+    let body = json!({
+        "user_id": user_id,
+        "calls": calls,
+    });
+    let mut resp = send_authed_raw(&gw, || {
+        let client = http_client()?;
+        let url = format!("{}/v1/extensions/{}/batch/stream", gw, app_id);
+        Ok(client
+            .post(&url)
+            .header("Accept", "application/x-ndjson, application/json")
+            .json(&body))
+    })
+    .await
+    .map_err(|e| format!("Failed to stream batch extension {}: {}", app_id, e))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let raw_text = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&raw_text)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("error"))
+                    .map(|x| {
+                        x.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| x.to_string())
+                    })
+            })
+            .filter(|s| !s.trim().is_empty());
+        return Err(match detail {
+            Some(msg) => format!(
+                "Gateway HTTP {} streaming batch {}: {}",
+                status, app_id, msg
+            ),
+            None => format!("Gateway HTTP {} streaming batch {}", status, app_id),
+        });
+    }
+
+    let mut buffer = String::new();
+    let mut frames: Vec<Value> = Vec::with_capacity(calls.len());
+
+    let mut process_line = |raw_line: &str| {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            return;
+        }
+        let json_str = trimmed
+            .strip_prefix("data:")
+            .map(|s| s.trim())
+            .unwrap_or(trimmed);
+        if json_str.is_empty() || json_str == "[DONE]" {
+            return;
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(json_str) {
+            let _ = app.emit(
+                "ext_batch_stream_chunk",
+                json!({
+                    "stream_id": stream_id,
+                    "app_id": app_id,
+                    "frame": parsed,
+                }),
+            );
+            frames.push(parsed);
+        }
+    };
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Stream read error for {}: {}", app_id, e))?
+    {
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim_end_matches('\r').to_string();
+            buffer.drain(..=pos);
+            process_line(&line);
+        }
+    }
+    if !buffer.trim().is_empty() {
+        let rem = buffer.trim_end_matches('\r').to_string();
+        process_line(&rem);
+    }
+
+    Ok(json!({
+        "stream_id": stream_id,
+        "frames": frames,
+    }))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]

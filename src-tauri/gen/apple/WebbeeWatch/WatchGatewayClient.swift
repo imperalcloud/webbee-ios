@@ -58,6 +58,30 @@ struct WatchUserProfile: Equatable {
     let nickname: String?
 }
 
+struct WatchRemoteAgentSummary: Equatable, Identifiable {
+    let id: String
+    let name: String
+    let task: String
+    let currentAction: String
+    let thinkingLine: String
+    let guideLine: String
+    let waitingQuestion: String
+    let progress: Double
+    let stepLabel: String
+    let deviceLabel: String
+    let surface: String
+    let isWorking: Bool
+    let isWaiting: Bool
+    let isFailed: Bool
+}
+
+struct WatchActiveConfirmationSummary: Equatable, Identifiable {
+    let id: String
+    let action: String
+    let summary: String
+    let isPending: Bool
+}
+
 struct WatchRefreshPolicy: Equatable {
     let retryableCodes: [String]
     let terminalCodes: [String]
@@ -1395,6 +1419,185 @@ final class WatchGatewayClient {
         return policy
     }
 
+    // MARK: - Live Agent Sessions & Active Confirmations (Autonomous Watch Fallback)
+
+    /// Fetches live agent sessions from canonical `GET /v1/agents/live-sessions` (PoP-signed).
+    func fetchLiveAgentSessions(
+        gatewayUrl: String,
+        token: String,
+        onRefreshToken: (() async -> String?)? = nil
+    ) async throws -> [WatchRemoteAgentSummary] {
+        let base = normalizedBase(gatewayUrl)
+        guard let url = URL(string: "\(base)/v1/agents/live-sessions") else {
+            throw WatchGatewayError.invalidUrl
+        }
+        let (data, http) = try await sendWithAuthRetry(
+            initialToken: token,
+            onRefreshToken: onRefreshToken
+        ) { _ in
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 15
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            return req
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw WatchGatewayError.httpError(http.statusCode, extractErrorMessage(from: data))
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+        let list: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            list = arr
+        } else if let obj = raw as? [String: Any] {
+            list = (obj["sessions"] as? [[String: Any]])
+                ?? (obj["items"] as? [[String: Any]])
+                ?? (obj["rows"] as? [[String: Any]])
+                ?? (obj["live_sessions"] as? [[String: Any]])
+                ?? (obj["agents"] as? [[String: Any]])
+                ?? (obj["data"] as? [[String: Any]])
+                ?? []
+        } else {
+            return []
+        }
+
+        var out: [WatchRemoteAgentSummary] = []
+        var seen = Set<String>()
+        for obj in list {
+            let id = Self.firstNonEmpty(obj, keys: ["id", "session_id", "conversation_id"])
+            guard !id.isEmpty, !seen.contains(id) else { continue }
+            seen.insert(id)
+
+            let stateRaw = Self.firstNonEmpty(obj, keys: ["state", "status"]).lowercased()
+            let actState = Self.firstNonEmpty(obj, keys: ["activity_state"]).lowercased()
+            let busy = obj["busy"] as? Bool
+            let needsUser = (obj["needs_user"] as? Bool) ?? false
+
+            let isFailed = stateRaw == "fail" || stateRaw == "failed" || stateRaw == "error"
+            let isWaiting = needsUser || actState == "waiting" || actState == "waiting_user" || stateRaw == "wait" || stateRaw == "waiting"
+            let explicitlyIdle = (busy == false) || actState == "idle"
+            let isWorking = !isFailed && !isWaiting && !explicitlyIdle && (
+                actState == "working" || busy == true || stateRaw == "work" || stateRaw == "running" || stateRaw == "active"
+            )
+
+            let projectObj = obj["project"] as? [String: Any]
+            let deviceObj = obj["device"] as? [String: Any]
+            let name = Self.firstNonEmpty(obj, keys: ["label", "name", "title", "project"])
+                .ifEmpty(Self.firstNonEmpty(projectObj ?? [:], keys: ["name"]))
+                .ifEmpty(id)
+            let task = Self.firstNonEmpty(obj, keys: ["task", "goal", "summary", "title"])
+            let currentAction = Self.firstNonEmpty(obj, keys: ["current_activity", "step", "action", "summary"])
+            let thinkingLine = Self.firstNonEmpty(obj, keys: ["thinking", "thought", "reasoning", "live_thinking"])
+            let guideLine = Self.firstNonEmpty(obj, keys: ["guide", "guide_text", "guide_summary"])
+            let waitingQuestion = Self.firstNonEmpty(obj, keys: ["question", "need", "waiting_question"])
+
+            let done = (obj["done"] as? Double) ?? (obj["done"] as? Int).map(Double.init)
+            let all = (obj["all"] as? Double) ?? (obj["all"] as? Int).map(Double.init)
+            var progress: Double = 0
+            if let p = (obj["progress"] as? Double) ?? (obj["progress"] as? Int).map(Double.init), p.isFinite {
+                progress = max(0, min(1, p > 1.0 ? p / 100.0 : p))
+            } else if let d = done, let a = all, a > 0 {
+                progress = max(0, min(1, d / a))
+            }
+            let stepLabel: String = {
+                if let d = done, let a = all, a > 0 {
+                    return "\(Int(d))/\(Int(a))"
+                }
+                return Self.firstNonEmpty(obj, keys: ["step_label"])
+            }()
+            let deviceLabel = Self.firstNonEmpty(obj, keys: ["location_label", "machine_name"])
+                .ifEmpty(Self.firstNonEmpty(deviceObj ?? [:], keys: ["name", "host"]))
+            let surface = Self.firstNonEmpty(obj, keys: ["surface", "client"])
+
+            out.append(WatchRemoteAgentSummary(
+                id: id,
+                name: name,
+                task: task,
+                currentAction: currentAction,
+                thinkingLine: thinkingLine,
+                guideLine: guideLine,
+                waitingQuestion: waitingQuestion,
+                progress: progress,
+                stepLabel: stepLabel,
+                deviceLabel: deviceLabel,
+                surface: surface,
+                isWorking: isWorking,
+                isWaiting: isWaiting,
+                isFailed: isFailed
+            ))
+        }
+        return out
+    }
+
+    /// Fetches active confirmation gates from canonical `GET /v1/confirmations/active` (PoP-signed).
+    func fetchActiveConfirmations(
+        gatewayUrl: String,
+        token: String,
+        onRefreshToken: (() async -> String?)? = nil
+    ) async throws -> [WatchActiveConfirmationSummary] {
+        let base = normalizedBase(gatewayUrl)
+        guard let url = URL(string: "\(base)/v1/confirmations/active") else {
+            throw WatchGatewayError.invalidUrl
+        }
+        let (data, http) = try await sendWithAuthRetry(
+            initialToken: token,
+            onRefreshToken: onRefreshToken
+        ) { _ in
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 15
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            return req
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw WatchGatewayError.httpError(http.statusCode, extractErrorMessage(from: data))
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: data) else {
+            return []
+        }
+        let list: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            list = arr
+        } else if let obj = raw as? [String: Any] {
+            list = (obj["confirmations"] as? [[String: Any]])
+                ?? (obj["items"] as? [[String: Any]])
+                ?? (obj["gates"] as? [[String: Any]])
+                ?? (obj["pending"] as? [[String: Any]])
+                ?? (obj["data"] as? [[String: Any]])
+                ?? []
+        } else {
+            return []
+        }
+
+        return list.compactMap { obj in
+            let id = Self.firstNonEmpty(obj, keys: ["confirmation_id", "id"])
+            guard !id.isEmpty else { return nil }
+            let status = Self.firstNonEmpty(obj, keys: ["status", "state"]).lowercased()
+            let isPending = status.isEmpty || status == "pending" || status == "waiting" || status == "open"
+            let action = Self.firstNonEmpty(obj, keys: ["action", "tool", "title"]).ifEmpty("Action")
+            let params = obj["params"] as? [String: Any]
+            let summary = Self.firstNonEmpty(obj, keys: ["summary", "question", "reason", "description"])
+                .ifEmpty(Self.firstNonEmpty(params ?? [:], keys: ["summary", "question"]))
+            return WatchActiveConfirmationSummary(
+                id: id,
+                action: action,
+                summary: summary,
+                isPending: isPending
+            )
+        }
+    }
+
+    private static func firstNonEmpty(_ dict: [String: Any], keys: [String]) -> String {
+        for key in keys {
+            if let s = dict[key] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return ""
+    }
+
     private func extractErrorMessage(from data: Data) -> String {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let detail = json["detail"] as? String, !detail.isEmpty { return detail }
@@ -1402,5 +1605,11 @@ final class WatchGatewayClient {
             if let msg = json["message"] as? String, !msg.isEmpty { return msg }
         }
         return String(data: data, encoding: .utf8)?.prefix(120).description ?? ""
+    }
+}
+
+private extension String {
+    func ifEmpty(_ fallback: @autoclosure () -> String) -> String {
+        isEmpty ? fallback() : self
     }
 }

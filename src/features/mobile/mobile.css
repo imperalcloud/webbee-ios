@@ -831,14 +831,33 @@
   padding-inline: 8px;
 }
 
+/* Canonical sidebar header (UI Kit v0.20.2): WorkspaceSidebarHeader renders .is-full with label when onStartNew is omitted */
+.imp-ws-mobile-drawer-head .imp-ws-search-btn {
+  width: 100%;
+  flex: 1 1 auto;
+}
+
 .imp-ws-mobile-drawer .imp-ws-sidebar-scroll {
   padding-inline: 6px;
+}
+
+/* Always show category '+' buttons since creation lives on section headers (no Start new button) */
+.imp-ws-mobile-drawer .imp-ws-section-head .imp-ws-plus {
+  opacity: 0.85;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.imp-ws-mobile-drawer .imp-ws-section-head .imp-ws-plus:hover,
+.imp-ws-mobile-drawer .imp-ws-section-head .imp-ws-plus:focus-visible {
+  opacity: 1;
 }
 
 /* On touch / mobile viewports, keep row settings (gear) and section buttons always visible & tappable */
 @media (hover: none), (max-width: 1023px) {
   .imp-ws-mobile-drawer .imp-ws-quiet {
     opacity: 0.85;
+    visibility: visible;
     pointer-events: auto;
   }
   .imp-ws-mobile-drawer .imp-ws-row-actions,
@@ -1184,6 +1203,152 @@ html[data-theme='light'] .imp-login-scrim {
   background: color-mix(in srgb, var(--imp-color-surface-0) 70%, transparent);
 }
 
+.imp-remote-agent-guide {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 28%, var(--imp-color-border-subtle));
+  background: color-mix(in srgb, var(--imp-color-primary) 9%, var(--imp-color-surface-0));
+}
+
+.imp-remote-agent-thinking {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: color-mix(in srgb, var(--imp-color-surface-0) 64%, transparent);
+}
+
+.imp-hub-alert-card {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-warning) 42%, transparent);
+  background: color-mix(in srgb, var(--imp-color-warning) 10%, var(--imp-color-surface-card));
+}
+
+.imp-hub-alert-card--danger {
+  border-color: color-mix(in srgb, var(--imp-color-danger) 45%, transparent);
+  background: color-mix(in srgb, var(--imp-color-danger) 10%, var(--imp-color-surface-card));
+}
+
+.imp-hub-agent-pill {
+  border-radius: var(--imp-radius-full, 9999px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-card);
+  color: var(--imp-color-text-muted);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.imp-hub-agent-pill.is-focused {
+  border-color: color-mix(in srgb, var(--imp-color-primary) 55%, var(--imp-color-border-subtle));
+  background: color-mix(in srgb, var(--imp-color-primary) 14%, var(--imp-color-surface-card));
+  color: var(--imp-color-text);
+}
+
+.imp-hub-agent-pill-name {
+  max-width: 120px;
+}
+
+.imp-hub-webbee-icon {
+  border-radius: var(--imp-radius-full, 9999px);
+}
+
+.imp-hub-live-toggle {
+  border-radius: var(--imp-radius-full, 9999px);
+  border: 1px solid var(--imp-color-border-subtle);
+  background: var(--imp-color-surface-card);
+  color: var(--imp-color-text-muted);
+}
+
+/* Canonical Hub Live Thought Stream Card (1:1 mirror of iOS Dynamic Island) */
+.imp-hub-island-card {
+  border-radius: var(--imp-radius-2xl, 20px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 26%, var(--imp-color-border-subtle));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--imp-color-primary) 7%, var(--imp-color-surface-card)) 0%,
+    var(--imp-color-surface-card) 100%
+  );
+  box-shadow: var(--imp-shadow-sm);
+}
+
+.imp-hub-island-card--attention {
+  border-color: color-mix(in srgb, var(--imp-color-warning) 44%, var(--imp-color-border-subtle));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--imp-color-warning) 9%, var(--imp-color-surface-card)) 0%,
+    var(--imp-color-surface-card) 100%
+  );
+}
+
+.imp-hub-island-card--error {
+  border-color: color-mix(in srgb, var(--imp-color-danger) 44%, var(--imp-color-border-subtle));
+}
+
+.imp-hub-island-badge-ring {
+  border-radius: var(--imp-radius-full, 9999px);
+  border: 1.5px solid color-mix(in srgb, var(--imp-color-primary) 78%, transparent);
+  padding: 1.5px;
+}
+
+.imp-hub-island-badge-ring--attention {
+  border-color: var(--imp-color-warning);
+}
+
+.imp-hub-island-badge-ring--error {
+  border-color: var(--imp-color-danger);
+}
+
+.imp-hub-island-badge-ring--guide {
+  border-color: var(--imp-color-accent, var(--imp-color-primary));
+}
+
+.imp-hub-island-badge-ring--success {
+  border-color: var(--imp-color-success);
+}
+
+.imp-hub-island-mode-pill {
+  border-radius: var(--imp-radius-full, 9999px);
+  background: color-mix(in srgb, var(--imp-color-primary) 16%, transparent);
+  color: var(--imp-color-primary);
+  letter-spacing: 0.04em;
+}
+
+.imp-hub-island-mode-pill--attention {
+  background: color-mix(in srgb, var(--imp-color-warning) 20%, transparent);
+  color: var(--imp-color-warning);
+}
+
+.imp-hub-island-mode-pill--error {
+  background: color-mix(in srgb, var(--imp-color-danger) 20%, transparent);
+  color: var(--imp-color-danger);
+}
+
+.imp-hub-island-mode-pill--success {
+  background: color-mix(in srgb, var(--imp-color-success) 18%, transparent);
+  color: var(--imp-color-success);
+}
+
+.imp-hub-island-beats {
+  border-radius: var(--imp-radius-lg, 12px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 20%, var(--imp-color-border-subtle));
+  background: color-mix(in srgb, var(--imp-color-surface-0) 76%, transparent);
+}
+
+.imp-hub-island-action-btn {
+  border-radius: var(--imp-radius-full, 9999px);
+  border: 1px solid color-mix(in srgb, var(--imp-color-primary) 30%, var(--imp-color-border-subtle));
+  background: color-mix(in srgb, var(--imp-color-primary) 12%, transparent);
+  color: var(--imp-color-primary);
+}
+
+.imp-hub-island-action-btn--neutral {
+  border-color: var(--imp-color-border-subtle);
+  background: color-mix(in srgb, var(--imp-color-surface-0) 76%, transparent);
+  color: var(--imp-color-text);
+}
+
+.imp-hub-island-action-btn--warning {
+  border-color: color-mix(in srgb, var(--imp-color-warning) 44%, transparent);
+  background: color-mix(in srgb, var(--imp-color-warning) 16%, transparent);
+  color: var(--imp-color-warning);
+}
+
 .imp-remote-agent-stream {
   border-radius: var(--imp-radius-lg, 12px);
   border: 1px solid color-mix(in srgb, var(--imp-color-primary) 22%, var(--imp-color-border-subtle));
@@ -1201,6 +1366,10 @@ html[data-theme='light'] .imp-login-scrim {
 
 .imp-remote-agent-stream-dot--danger {
   background: var(--imp-color-danger);
+}
+
+.imp-remote-agent-stream-dot--success {
+  background: var(--imp-color-success);
 }
 
 .imp-remote-agent-open-btn {

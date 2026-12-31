@@ -53,6 +53,7 @@ function collectFiles(dir: string, exts: Set<string>, out: string[] = []): strin
       const ext = path.extname(entry.name);
       if (!exts.has(ext)) continue;
       if (/\.(test|spec)\.[cm]?[jt]sx?$/.test(entry.name)) continue;
+      if (/_test\.rs$/.test(entry.name)) continue;
       if (entry.name === 'gatewayContractManifest.ts') continue;
       out.push(full);
     }
@@ -305,11 +306,13 @@ describe('Static Cross-Language Gateway Contract Guard (TS + Rust + Watch Swift)
     expect(apiTs).toContain('/reviews?per_page=');
   });
 
-  it('matches local OpenAPI dump (/tmp/imperal-gateway-openapi-live.json or /tmp/imperal-gateway-openapi.json) for methods, queryParams, bodyRequired, and strictBodyAllowed when present', () => {
-    const dumpPath = fs.existsSync('/tmp/imperal-gateway-openapi-live.json')
-      ? '/tmp/imperal-gateway-openapi-live.json'
-      : '/tmp/imperal-gateway-openapi.json';
-    if (!fs.existsSync(dumpPath)) return;
+  it('matches local OpenAPI dump (/tmp/imperal-gateway-openapi-live-latest.json, /tmp/imperal-gateway-openapi-live.json, or /tmp/imperal-gateway-openapi.json) for methods, queryParams, bodyRequired, and strictBodyAllowed when present', () => {
+    const dumpPath = [
+      '/tmp/imperal-gateway-openapi-live-latest.json',
+      '/tmp/imperal-gateway-openapi-live.json',
+      '/tmp/imperal-gateway-openapi.json',
+    ].find((p) => fs.existsSync(p));
+    if (!dumpPath) return;
 
     type OpenApiSchema = {
       $ref?: string;
@@ -732,11 +735,17 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
     expect(paths.some((p) => p.includes('/wake'))).toBe(false);
   });
 
-  it('Billing subscribe fallback, Marketplace reviews per_page & strict (additionalProperties=false) write routes', async () => {
-    await api.createBillingCheckoutSession('pro', 'monthly');
-    expect(recorded[0].method).toBe('POST');
-    expect(new URL(recorded[0].url).pathname).toBe('/v1/billing/checkout');
-    expect(recorded[0].body).toEqual({ plan: 'pro', period: 'monthly' });
+  it('Billing plans, pricing-schema, subscribe fallback, Marketplace reviews per_page & strict (additionalProperties=false) write routes', async () => {
+    await api.getBillingPlans();
+    await api.getBillingPricingSchema();
+    await api.createBillingCheckoutSession('vault_1gb', 'monthly');
+    expect(recorded[0].method).toBe('GET');
+    expect(new URL(recorded[0].url).pathname).toBe('/v1/billing/plans');
+    expect(recorded[1].method).toBe('GET');
+    expect(new URL(recorded[1].url).pathname).toBe('/v1/billing/pricing-schema');
+    expect(recorded[2].method).toBe('POST');
+    expect(new URL(recorded[2].url).pathname).toBe('/v1/billing/checkout');
+    expect(recorded[2].body).toEqual({ plan: 'vault_1gb', period: 'monthly' });
 
     // Force 404 on /v1/billing/checkout to exercise /v1/billing/subscribe fallback (must send plan_id, not plan)
     gatewayFetchMock.mockImplementationOnce(async (url: string, init?: RequestInit) => {
@@ -746,38 +755,38 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
       assertMatchesLiveContract(url, method, parsedBody);
       return mockJsonResponse({ detail: 'Not Found' }, 404);
     });
-    await api.createBillingCheckoutSession('pro', 'yearly');
-    expect(new URL(recorded[1].url).pathname).toBe('/v1/billing/checkout');
-    expect(recorded[2].method).toBe('POST');
-    expect(new URL(recorded[2].url).pathname).toBe('/v1/billing/subscribe');
-    expect(recorded[2].body).toEqual({ plan_id: 'pro', period: 'yearly' });
+    await api.createBillingCheckoutSession('vault_1gb', 'yearly');
+    expect(new URL(recorded[3].url).pathname).toBe('/v1/billing/checkout');
+    expect(recorded[4].method).toBe('POST');
+    expect(new URL(recorded[4].url).pathname).toBe('/v1/billing/subscribe');
+    expect(recorded[4].body).toEqual({ plan_id: 'vault_1gb', period: 'yearly' });
 
     // Marketplace reviews must use canonical `per_page` query parameter (OpenAPI rejects unknown `limit`)
     await api.getMarketplaceAppReviews('notes', 15);
-    const reviewsUrl = new URL(recorded[3].url);
+    const reviewsUrl = new URL(recorded[5].url);
     expect(reviewsUrl.pathname).toBe('/v1/marketplace/apps/notes/reviews');
     expect(reviewsUrl.searchParams.get('per_page')).toBe('15');
     expect(reviewsUrl.searchParams.has('limit')).toBe(false);
 
     // Strict additionalProperties=false routes in ApiClient
     await api.createConversation('Contract Check', undefined, 'proj_1');
-    expect(recorded[4].method).toBe('POST');
-    expect(new URL(recorded[4].url).pathname).toBe('/v1/conversations');
-    expect(recorded[4].body).toEqual({
+    expect(recorded[6].method).toBe('POST');
+    expect(new URL(recorded[6].url).pathname).toBe('/v1/conversations');
+    expect(recorded[6].body).toEqual({
       title: 'Contract Check',
       primary_surface: expect.any(String),
       project_id: 'proj_1',
     });
 
     await api.updateCentralShare('shr_1', { right: 'work', expires_at: null });
-    expect(recorded[5].method).toBe('PATCH');
-    expect(new URL(recorded[5].url).pathname).toBe('/v1/shares/shr_1');
-    expect(recorded[5].body).toEqual({ right: 'work', expires_at: null });
+    expect(recorded[7].method).toBe('PATCH');
+    expect(new URL(recorded[7].url).pathname).toBe('/v1/shares/shr_1');
+    expect(recorded[7].body).toEqual({ right: 'work', expires_at: null });
 
     await api.actOrchestraRoom({ op: 'join', room: 'room_1', version: 2, session: 'sess_1', role: 'member' });
-    expect(recorded[6].method).toBe('POST');
-    expect(new URL(recorded[6].url).pathname).toBe('/v1/agents/rooms/act');
-    expect(recorded[6].body).toEqual({
+    expect(recorded[8].method).toBe('POST');
+    expect(new URL(recorded[8].url).pathname).toBe('/v1/agents/rooms/act');
+    expect(recorded[8].body).toEqual({
       op: 'join',
       room: 'room_1',
       version: 2,

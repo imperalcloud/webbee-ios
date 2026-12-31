@@ -9,10 +9,15 @@ mod gateway;
 mod http_proxy;
 mod hub_events;
 mod keychain;
+mod local_db_v2;
 mod local_store;
+mod media_cache;
 mod mobile_bridge;
 mod rooms;
 mod settings_store;
+
+#[cfg(test)]
+mod gateway_contracts_test;
 
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -50,6 +55,7 @@ pub fn run() {
             mobile_bridge::ios_voice_audio_end_session,
             mobile_bridge::ios_get_device_key_info,
             mobile_bridge::ios_sign_device_assertion,
+            mobile_bridge::ios_get_runtime_status,
             device_key::get_pq_device_bundle,
             device_key::sign_pq_device_assertion,
             auth::check_auth_status,
@@ -112,6 +118,8 @@ pub fn run() {
             rooms::install_marketplace_app,
             rooms::uninstall_marketplace_app,
             rooms::call_extension_action,
+            rooms::call_extension_batch,
+            rooms::call_extension_batch_stream,
             rooms::get_orchestra_rooms,
             rooms::get_orchestra_session_rooms,
             rooms::act_orchestra_room,
@@ -135,6 +143,19 @@ pub fn run() {
             local_store::local_store_get_cursor,
             local_store::local_store_set_cursor,
             local_store::local_store_wipe,
+            local_store::local_db_search_messages_fts,
+            local_store::local_db_kv_get,
+            local_store::local_db_kv_get_many,
+            local_store::local_db_kv_set,
+            local_store::local_db_kv_delete,
+            local_store::local_db_kv_list_prefix,
+            local_store::local_db_get_balance_snapshot,
+            local_store::local_db_upsert_balance_snapshot,
+            media_cache::media_cache_stats,
+            media_cache::media_cache_clear,
+            media_cache::media_cache_set_paused,
+            media_cache::media_cache_prefetch,
+            media_cache::file_bus_get_content,
         ])
         .setup(|app| {
             keychain::set_app_handle(app.handle().clone());
@@ -143,6 +164,7 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(&data_dir);
                 keychain::set_app_data_dir(data_dir.clone());
                 local_store::set_app_data_dir(data_dir.clone());
+                media_cache::set_app_data_dir(data_dir.clone());
                 settings_store::set_app_data_dir(data_dir);
             }
             if app.get_webview_window("main").is_none() {
