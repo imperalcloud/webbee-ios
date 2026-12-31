@@ -121,10 +121,10 @@ describe('turnActivity — Guide commentary & live action timeline', () => {
     expect(s2.next).toHaveLength(1);
     expect(s2.next[0]).toMatchObject({ id: 'st_1', ok: true, durationMs: 215 });
 
-    expect(formatTurnPhaseLabel('guide', true)).toBe('Гид оценивает задачу…');
-    expect(formatTurnPhaseLabel('opening', true)).toBe('Гид включился…');
-    expect(formatTurnPhaseLabel('beat', false)).toBe('Guide update…');
-    expect(formatTurnPhaseLabel('ack_steer', true)).toBe('Гид учёл уточнение…');
+    expect(formatTurnPhaseLabel('guide', true)).toBe('Webbee оценивает задачу…');
+    expect(formatTurnPhaseLabel('opening', true)).toBe('Webbee включилась…');
+    expect(formatTurnPhaseLabel('beat', false)).toBe('Webbee update…');
+    expect(formatTurnPhaseLabel('ack_steer', true)).toBe('Webbee учла уточнение…');
     expect(formatTurnPhaseLabel('tools', false)).toBe('Running action…');
     expect(formatToolDisplayName('conn-ssh__run_command', true)).toBe('Команда на сервере');
     expect(formatToolDisplayName('web_search', false)).toBe('Web search');

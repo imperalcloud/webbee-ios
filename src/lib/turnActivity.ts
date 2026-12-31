@@ -452,13 +452,13 @@ export function formatTurnPhaseLabel(phase: string | null | undefined, isRu: boo
       return isRu ? 'Читаю контекст…' : 'Reading context…';
     case 'guide':
     case 'routing':
-      return isRu ? 'Гид оценивает задачу…' : 'Guide is reviewing…';
+      return isRu ? 'Webbee оценивает задачу…' : 'Webbee is reviewing…';
     case 'opening':
-      return isRu ? 'Гид включился…' : 'Guide stepped in…';
+      return isRu ? 'Webbee включилась…' : 'Webbee stepped in…';
     case 'beat':
-      return isRu ? 'Гид комментирует ход…' : 'Guide update…';
+      return isRu ? 'Webbee комментирует ход…' : 'Webbee update…';
     case 'ack_steer':
-      return isRu ? 'Гид учёл уточнение…' : 'Guide noted update…';
+      return isRu ? 'Webbee учла уточнение…' : 'Webbee noted update…';
     case 'thinking':
     case 'planning':
     case 'reasoning':
