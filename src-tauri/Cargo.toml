@@ -1,6 +1,6 @@
 [package]
 name = "webbee-ios"
-version = "0.2.2"
+version = "0.2.3"
 description = "Webbee Mobile — Imperal Cloud AI OS for iOS, Dynamic Island & Apple Watch"
 authors = ["Imperal, Inc."]
 edition = "2021"
