@@ -936,7 +936,7 @@ export const localStore = {
     opts?: { conversationId?: string | null; limit?: number }
   ): Promise<
     Array<{
-      id: string;
+      message_id: string;
       conversation_id: string;
       role: string;
       content: string;
@@ -949,7 +949,7 @@ export const localStore = {
     try {
       const hits = await invokeCommand<
         Array<{
-          id: string;
+          message_id: string;
           conversation_id: string;
           role: string;
           content: string;

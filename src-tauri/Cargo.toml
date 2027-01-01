@@ -38,6 +38,7 @@ fips204 = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+imperal-client-core = { git = "https://github.com/imperalcloud/imperal-client-core.git", tag = "v0.1.0" }
 
 # Host-only dependency so `cargo test --lib` compiles keychain.rs on macOS;
 # never compiled into aarch64-apple-ios release builds.

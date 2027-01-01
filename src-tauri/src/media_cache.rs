@@ -1,9 +1,9 @@
 //! Webbee Mobile (iOS) — Isolated Data Plane Media Cache (LRU, ETag, SHA-256, Zero-Trust per-user)
 //!
-//! Architecture invariants (1:1 parity with `webbee-code-desktop`, future `imperal-client-core`):
+//! Architecture invariants (1:1 parity with `webbee-code-desktop` via `imperal-client-core`):
 //! - Per-user Zero-Trust directory: `<app_data_dir>/media_cache/u_<sha256_prefix16>/<file_id>.bin` (0700/0600)
 //!   protected on iOS with `NSFileProtectionCompleteUntilFirstUserAuthentication` and excluded from iCloud backup.
-//! - Metadata + LRU index stored in per-user SQLite `media_cache` table (`local_db_v2.rs`).
+//! - Metadata + LRU index + disk blob primitives delegated to `imperal-client-core::media_cache`.
 //! - Mobile default quota: `512 MB` (configurable via `IMPERAL_MEDIA_CACHE_QUOTA_MB`).
 //! - Bounded Data Plane concurrency (`DATA_PLANE_MAX_CONCURRENT = 4`) so media downloads never
 //!   starve Control Plane SSE, chat send, Stop, or Consent cards.
@@ -13,13 +13,16 @@ use crate::gateway::{b64_decode, b64_encode, http_client, resolve_gateway_url, s
 use crate::local_db_v2::{LocalMediaCacheRow, LocalMediaCacheStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use tokio::sync::Semaphore;
+
+pub use imperal_client_core::media_cache::{
+    file_abs_path_in, file_rel_path, is_data_plane_paused, read_blob_in, read_encrypted_blob_in,
+    remove_blobs_in, set_data_plane_paused, sha256_hex, user_dir_in, user_dir_name,
+    validate_file_id, wipe_user_media_in as wipe_user_in, write_encrypted_blob_atomic_in,
+};
 
 pub const DEFAULT_MOBILE_QUOTA_BYTES: u64 = 512 * 1024 * 1024; // 512 MB
 pub const MAX_CACHED_FILE_BYTES: u64 = 29 * 1024 * 1024; // 29 MB File Bus cap
@@ -27,7 +30,6 @@ pub const DATA_PLANE_MAX_CONCURRENT: usize = 4;
 const MEDIA_CACHE_SUBDIR: &str = "media_cache";
 
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
-static DATA_PLANE_PAUSED: AtomicBool = AtomicBool::new(false);
 static DATA_PLANE_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
 pub fn set_app_data_dir(dir: PathBuf) {
@@ -36,14 +38,6 @@ pub fn set_app_data_dir(dir: PathBuf) {
 
 fn data_plane_semaphore() -> &'static Semaphore {
     DATA_PLANE_SEMAPHORE.get_or_init(|| Semaphore::new(DATA_PLANE_MAX_CONCURRENT))
-}
-
-pub fn set_data_plane_paused(paused: bool) {
-    DATA_PLANE_PAUSED.store(paused, Ordering::SeqCst);
-}
-
-pub fn is_data_plane_paused() -> bool {
-    DATA_PLANE_PAUSED.load(Ordering::SeqCst)
 }
 
 pub fn active_quota_bytes() -> u64 {
@@ -55,40 +49,6 @@ pub fn active_quota_bytes() -> u64 {
         }
     }
     DEFAULT_MOBILE_QUOTA_BYTES
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{:02x}", b);
-    }
-    out
-}
-
-pub fn user_dir_slug(user_id: &str) -> String {
-    let hex = sha256_hex(user_id.trim().as_bytes());
-    format!("u_{}", &hex[..16])
-}
-
-pub fn validate_file_id(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 160 {
-        return Err("Invalid file_id".to_string());
-    }
-    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("Unsafe file_id".to_string());
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        return Err("Unsupported characters in file_id".to_string());
-    }
-    Ok(trimmed.to_string())
 }
 
 fn default_base_dir() -> Result<PathBuf, String> {
@@ -118,119 +78,28 @@ fn default_base_dir() -> Result<PathBuf, String> {
     }
 }
 
-fn protect_path(path: &Path, is_dir: bool) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if is_dir { 0o700 } else { 0o600 };
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = is_dir;
-    }
+fn protect_ios_path(path: &Path) {
     if let Some(s) = path.to_str() {
         let _ = crate::mobile_bridge::ios_protect_local_path(s);
     }
 }
 
-pub fn user_cache_dir_in(base_dir: &Path, user_id: &str) -> Result<PathBuf, String> {
-    let trimmed = user_id.trim();
-    if trimmed.is_empty() {
-        return Err("Empty user_id for media_cache".to_string());
-    }
-    Ok(base_dir.join(user_dir_slug(trimmed)))
-}
-
-pub fn blob_path_in(base_dir: &Path, user_id: &str, rel_path: &str) -> Result<PathBuf, String> {
-    let clean = rel_path.trim();
-    if clean.is_empty() || clean.contains("..") || clean.contains('/') || clean.contains('\\') {
-        return Err("Unsafe media_cache relative path".to_string());
-    }
-    Ok(user_cache_dir_in(base_dir, user_id)?.join(clean))
-}
-
+/// Atomically writes bytes via `imperal-client-core` and applies iOS NSFileProtection +
+/// iCloud backup exclusion on the root, per-user directory, and committed blob.
 pub fn write_blob_atomic_in(
     base_dir: &Path,
     user_id: &str,
     file_id: &str,
     bytes: &[u8],
 ) -> Result<(String, PathBuf), String> {
-    let fid = validate_file_id(file_id)?;
-    let user_dir = user_cache_dir_in(base_dir, user_id)?;
-    fs::create_dir_all(base_dir).map_err(|e| format!("Failed creating media_cache root: {}", e))?;
-    protect_path(base_dir, true);
-    fs::create_dir_all(&user_dir)
-        .map_err(|e| format!("Failed creating user media_cache dir: {}", e))?;
-    protect_path(&user_dir, true);
-
-    let rel_path = format!("{}.bin", fid);
-    let final_path = user_dir.join(&rel_path);
-    let tmp_path = user_dir.join(format!(
-        "{}.tmp.{}.{}",
-        fid,
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("Failed opening media cache temp file: {}", e))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("Failed writing media cache temp file: {}", e))?;
-        file.sync_all()
-            .map_err(|e| format!("Failed syncing media cache temp file: {}", e))?;
+    let (rel_path, final_path) =
+        imperal_client_core::media_cache::write_blob_atomic_in(base_dir, user_id, file_id, bytes)?;
+    protect_ios_path(base_dir);
+    if let Ok(user_dir) = user_dir_in(base_dir, user_id) {
+        protect_ios_path(&user_dir);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(&tmp_path, bytes)
-            .map_err(|e| format!("Failed writing media cache temp file: {}", e))?;
-    }
-
-    fs::rename(&tmp_path, &final_path)
-        .map_err(|e| format!("Failed renaming media cache blob: {}", e))?;
-    protect_path(&final_path, false);
+    protect_ios_path(&final_path);
     Ok((rel_path, final_path))
-}
-
-pub fn read_blob_in(
-    base_dir: &Path,
-    user_id: &str,
-    rel_path: &str,
-) -> Result<Option<Vec<u8>>, String> {
-    let path = blob_path_in(base_dir, user_id, rel_path)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let bytes = fs::read(&path).map_err(|e| format!("Failed reading cached media blob: {}", e))?;
-    Ok(Some(bytes))
-}
-
-pub fn remove_blobs_in(base_dir: &Path, user_id: &str, rows: &[LocalMediaCacheRow]) -> usize {
-    let mut removed = 0usize;
-    for row in rows {
-        if let Ok(path) = blob_path_in(base_dir, user_id, &row.local_rel_path) {
-            if path.exists() && fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-        }
-    }
-    removed
-}
-
-pub fn wipe_user_in(base_dir: &Path, user_id: &str) -> Result<bool, String> {
-    let dir = user_cache_dir_in(base_dir, user_id)?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir)
-            .map_err(|e| format!("Failed wiping user media_cache dir: {}", e))?;
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 pub fn wipe_user_sync(user_id: &str) -> Result<bool, String> {
@@ -270,7 +139,7 @@ pub fn enforce_single_active_user_sync(new_user_id: &str) -> Result<usize, Strin
     if !base.exists() {
         return Ok(0);
     }
-    let keep = user_dir_slug(new_user_id);
+    let keep = user_dir_name(new_user_id)?;
     let mut removed = 0usize;
     if let Ok(entries) = fs::read_dir(&base) {
         for entry in entries.flatten() {

@@ -403,8 +403,8 @@ fn run_migrations(conn: &Connection) -> Result<(), String> {
     }
 
     if current < 3 {
-        conn.execute_batch(crate::local_db_v2::MIGRATION_V2_SQL)
-            .map_err(|e| format!("SQLite migration v3 (local_db_v2) failed: {}", e))?;
+        crate::local_db_v2::migrate_to_v2(conn)
+            .map_err(|e| format!("SQLite migration v3 (imperal-client-core v2) failed: {}", e))?;
 
         conn.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
@@ -2746,7 +2746,12 @@ pub fn media_cache_put_and_enforce_for_active_user(
 }
 
 pub fn media_cache_stats_for_active_user() -> crate::local_db_v2::LocalMediaCacheStats {
-    with_active_user_db(|conn| crate::local_db_v2::media_cache_stats(conn)).unwrap_or_default()
+    with_active_user_db(|conn| crate::local_db_v2::media_cache_stats(conn)).unwrap_or(
+        crate::local_db_v2::LocalMediaCacheStats {
+            entry_count: 0,
+            total_bytes: 0,
+        },
+    )
 }
 
 pub fn media_cache_clear_for_active_user() -> Result<usize, String> {
@@ -2762,13 +2767,13 @@ pub async fn local_db_search_messages_fts(
     query: String,
     conversation_id: Option<String>,
     limit: Option<u32>,
-) -> Result<Vec<crate::local_db_v2::FtsSearchHit>, String> {
+) -> Result<Vec<crate::local_db_v2::LocalMessageSearchHit>, String> {
     with_active_user_db(|conn| {
         crate::local_db_v2::search_messages_fts(
             conn,
             &query,
             conversation_id.as_deref(),
-            limit.unwrap_or(50),
+            Some(limit.unwrap_or(50) as i64),
         )
     })
 }
@@ -3192,9 +3197,9 @@ mod tests {
                     },
                 ],
             )?;
-            let hits = crate::local_db_v2::search_messages_fts(conn, "миграцию", Some("conv_fts"), 10)?;
+            let hits = crate::local_db_v2::search_messages_fts(conn, "миграцию", Some("conv_fts"), Some(10))?;
             assert_eq!(hits.len(), 1);
-            assert_eq!(hits[0].id, "m_fts_1");
+            assert_eq!(hits[0].message_id, "m_fts_1");
 
             // 2. kv_state with Zero-Trust secret rejection
             assert!(crate::local_db_v2::kv_set(conn, "access_token", "\"bad\"", "2026-12-31T22:00:00Z").is_err());
