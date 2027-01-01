@@ -18,6 +18,10 @@ src-tauri/gen/apple/webbee-ios.xcodeproj/xcuserdata/
 .vscode/
 .idea/
 
+# Python cache
+__pycache__/
+*.py[cod]
+
 # Local diagnostic screenshots
 screenshots/
 live-*.png
