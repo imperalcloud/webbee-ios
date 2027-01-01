@@ -44,11 +44,26 @@ function finiteNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+function normalizeBillingFlowType(rawFlow?: string): string {
+  const f = (rawFlow || '').trim().toLowerCase();
+  if (!f) return 'redirect_url';
+  if (f === 'embedded_elements' || f === 'embedded_intent' || f === 'embedded') {
+    return 'embedded_intent';
+  }
+  if (f === 'redirect' || f === 'redirect_url' || f === 'hosted_checkout') {
+    return 'redirect_url';
+  }
+  if (f === 'crypto' || f === 'crypto_invoice' || f === 'crypto_address') {
+    return 'crypto_address';
+  }
+  return rawFlow!.trim();
+}
+
 /**
  * Normalizes `GET /v1/billing/payment-providers` accepting both canonical v1 fields
  * (`provider_id`, `display_name`, `flow_type`, `status`, `capabilities: string[]`)
- * and backward-compatible Gateway fields (`id`, `label`, `name`, `flow`, `is_default`,
- * `capabilities: Record<string, boolean>`).
+ * and live Auth Gateway registry fields (`id`, `label`, `name`, `flow: "embedded_elements"`,
+ * `is_default`, `capabilities: { topup: true, ..., currencies: ["usd"] }`, `client_config`).
  */
 export function normalizePaymentProvidersPayload(raw: unknown): {
   defaultProviderId: string | null;
@@ -83,6 +98,28 @@ export function normalizePaymentProvidersPayload(raw: unknown): {
       nonEmptyString(item.name) ||
       providerId;
 
+    const capabilitiesRec = asRecord(item.capabilities);
+    const normalizedCapabilities: string[] = Array.isArray(item.capabilities)
+      ? item.capabilities.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      : capabilitiesRec
+        ? Object.entries(capabilitiesRec)
+            .filter(([, val]) => val === true)
+            .map(([key]) => key)
+        : [];
+
+    const rawCurrencies = Array.isArray(item.currencies)
+      ? item.currencies
+      : Array.isArray(capabilitiesRec?.currencies)
+        ? capabilitiesRec.currencies
+        : [];
+    const normalizedCurrencies = rawCurrencies
+      .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      .map((c) => c.trim().toUpperCase());
+
+    const normalizedFlow = normalizeBillingFlowType(
+      nonEmptyString(item.flow_type) || nonEmptyString(item.flow)
+    );
+
     descriptors.push({
       provider_id: providerId,
       id: providerId,
@@ -92,16 +129,10 @@ export function normalizePaymentProvidersPayload(raw: unknown): {
       enabled: typeof item.enabled === 'boolean' ? item.enabled : item.status !== 'disabled',
       configured: typeof item.configured === 'boolean' ? item.configured : item.enabled !== false,
       status: nonEmptyString(item.status) || (item.enabled === false ? 'disabled' : 'active'),
-      flow_type: nonEmptyString(item.flow_type) || nonEmptyString(item.flow) || 'redirect_url',
-      flow: nonEmptyString(item.flow) || nonEmptyString(item.flow_type) || 'redirect_url',
-      capabilities: Array.isArray(item.capabilities)
-        ? item.capabilities.filter((c): c is string => typeof c === 'string')
-        : asRecord(item.capabilities)
-          ? (item.capabilities as Record<string, boolean>)
-          : [],
-      currencies: Array.isArray(item.currencies)
-        ? item.currencies.filter((c): c is string => typeof c === 'string')
-        : ['USD'],
+      flow_type: normalizedFlow,
+      flow: normalizedFlow,
+      capabilities: normalizedCapabilities,
+      currencies: normalizedCurrencies.length > 0 ? normalizedCurrencies : ['USD'],
       min_amount_cents: finiteNumber(item.min_amount_cents),
       icon: nonEmptyString(item.icon),
       description: nonEmptyString(item.description) || nonEmptyString(item.badge),
@@ -330,15 +361,15 @@ export function normalizeCheckoutSessionPayload(
   const cryptoAddress = nonEmptyString(rec.crypto_address) || nonEmptyString(rec.address);
 
   const explicitMode = nonEmptyString(rec.mode);
-  const mode =
-    explicitMode ||
-    (cryptoAddress
+  const mode = explicitMode
+    ? normalizeBillingFlowType(explicitMode)
+    : cryptoAddress
       ? 'crypto_address'
       : redirectUrl
         ? 'redirect_url'
         : clientSecret
           ? 'embedded_intent'
-          : 'redirect_url');
+          : 'redirect_url';
 
   return {
     provider,

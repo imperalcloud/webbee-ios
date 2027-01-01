@@ -2,11 +2,11 @@
   "schemaVersion": 2,
   "source": "imperal-auth-gateway OpenAPI + FastAPI route_registry + AST response/SSE/WS contracts",
   "stats": {
-    "normalizedRoutes": 458,
-    "openapiPaths": 454,
-    "registryEntries": 546,
+    "normalizedRoutes": 473,
+    "openapiPaths": 469,
+    "registryEntries": 570,
     "doorTypes": {
-      "rest": 450,
+      "rest": 465,
       "sse": 7,
       "websocket": 1
     },
@@ -5191,7 +5191,8 @@
       "operations": {
         "GET": {
           "responseCodes": [
-            "200"
+            "200",
+            "422"
           ],
           "responseSchema": {
             "properties": [],
@@ -5371,7 +5372,8 @@
       "operations": {
         "POST": {
           "responseCodes": [
-            "200"
+            "200",
+            "422"
           ],
           "responseSchema": {
             "properties": [
@@ -7480,6 +7482,148 @@
         }
       }
     },
+    "/v1/conversations/{param}/outline": {
+      "path": "/v1/conversations/{conversation_id}/outline",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "expected_version",
+              "items"
+            ],
+            "additionalProperties": false,
+            "strict": true
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/conversations/{param}/pins": {
+      "path": "/v1/conversations/{conversation_id}/pins",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "POST",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "POST": {
+          "requestBody": {
+            "required": [
+              "message_id"
+            ],
+            "properties": [
+              "label",
+              "message_id",
+              "role",
+              "sort_order"
+            ],
+            "additionalProperties": false,
+            "strict": true
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "pins",
+              "reason"
+            ],
+            "additionalProperties": false,
+            "strict": true
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/conversations/{param}/pins/{param}": {
+      "path": "/v1/conversations/{conversation_id}/pins/{message_id}",
+      "doorType": "rest",
+      "methods": [
+        "DELETE"
+      ],
+      "deps": [],
+      "operations": {
+        "DELETE": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
     "/v1/conversations/{param}/steer": {
       "path": "/v1/conversations/{conversation_id}/steer",
       "doorType": "rest",
@@ -8177,8 +8321,11 @@
               "conversation_sse_path",
               "sample_access_revoked",
               "sample_account_control",
+              "sample_agent_live_activity_event",
               "sample_envelope",
               "sample_live_activity",
+              "sample_outline_updated",
+              "sample_pins_updated",
               "sample_send_response",
               "sample_session_revoked",
               "sample_stream_reconnect",
@@ -8783,6 +8930,70 @@
         }
       }
     },
+    "/v1/images/config": {
+      "path": "/v1/images/config",
+      "doorType": "rest",
+      "methods": [
+        "GET"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/images/generate": {
+      "path": "/v1/images/generate",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "prompt"
+            ],
+            "properties": [
+              "aspect_ratio",
+              "conversation_id",
+              "filename",
+              "n",
+              "owner_id",
+              "project_id",
+              "prompt",
+              "quality",
+              "size",
+              "style"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
     "/v1/internal/actions": {
       "path": "/v1/internal/actions",
       "doorType": "rest",
@@ -9370,6 +9581,180 @@
       "deps": [],
       "operations": {
         "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/image-config": {
+      "path": "/v1/internal/billing/image-config",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "allow_user_override",
+              "api",
+              "base_url",
+              "default_aspect_ratio",
+              "default_quality",
+              "default_size",
+              "default_style",
+              "max_per_day",
+              "max_per_turn",
+              "model",
+              "output_format"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/image-config/models": {
+      "path": "/v1/internal/billing/image-config/models",
+      "doorType": "rest",
+      "methods": [
+        "GET"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/image-costs": {
+      "path": "/v1/internal/billing/image-costs",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "billing_mode",
+              "cost_usd_per_image",
+              "fallback_usd_per_image",
+              "fixed_credits",
+              "floor_credits",
+              "high_quality_multiplier",
+              "markup_override"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/image-enabled": {
+      "path": "/v1/internal/billing/image-enabled",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "enabled"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
           "responseCodes": [
             "200",
             "422"
@@ -10486,6 +10871,179 @@
               "action",
               "enabled"
             ],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/voice-gen-config": {
+      "path": "/v1/internal/billing/voice-gen-config",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "allow_user_override",
+              "api",
+              "base_url",
+              "default_format",
+              "default_instructions",
+              "default_speed",
+              "default_voice",
+              "max_chars",
+              "max_per_day",
+              "max_per_turn",
+              "model",
+              "voices"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/voice-gen-config/models": {
+      "path": "/v1/internal/billing/voice-gen-config/models",
+      "doorType": "rest",
+      "methods": [
+        "GET"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/voice-gen-costs": {
+      "path": "/v1/internal/billing/voice-gen-costs",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "billing_mode",
+              "cost_usd_per_1k_chars",
+              "fixed_credits",
+              "floor_credits",
+              "markup_override"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/voice-gen-enabled": {
+      "path": "/v1/internal/billing/voice-gen-enabled",
+      "doorType": "rest",
+      "methods": [
+        "GET",
+        "PUT"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        },
+        "PUT": {
+          "requestBody": {
+            "required": [],
+            "properties": [
+              "enabled"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
             "contentTypes": [
               "application/json"
             ]
@@ -17158,6 +17716,69 @@
           "errorStatuses": [
             404
           ]
+        }
+      }
+    },
+    "/v1/voice-gen/config": {
+      "path": "/v1/voice-gen/config",
+      "doorType": "rest",
+      "methods": [
+        "GET"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/voice-gen/generate": {
+      "path": "/v1/voice-gen/generate",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "text"
+            ],
+            "properties": [
+              "conversation_id",
+              "filename",
+              "format",
+              "owner_id",
+              "project_id",
+              "speed",
+              "style",
+              "text",
+              "voice"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
         }
       }
     },

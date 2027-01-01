@@ -167,6 +167,81 @@ describe('billingPayments — modular payment providers & checkout normalization
     expect(crypto.crypto_network).toBe('TRC20');
   });
 
+  it('normalizes exact live Auth Gateway 0ed42389 payment-providers response without capability drift', () => {
+    const res = normalizePaymentProvidersPayload({
+      default_provider: 'stripe',
+      providers: [
+        {
+          id: 'stripe',
+          label: 'Credit / Debit Card',
+          kind: 'card',
+          flow: 'embedded_elements',
+          enabled: true,
+          is_default: true,
+          capabilities: {
+            topup: true,
+            subscriptions: true,
+            saved_methods: true,
+            off_session: true,
+            auto_topup: true,
+            setup_intent: true,
+            billing_portal: true,
+            refunds: true,
+            currencies: ['usd', 'eur'],
+          },
+          client_config: {
+            publishable_key: 'pk_live_test_123',
+          },
+        },
+        {
+          id: 'paypal',
+          label: 'PayPal',
+          kind: 'wallet',
+          flow: 'redirect',
+          enabled: true,
+          capabilities: {
+            hosted_checkout: true,
+            refunds: true,
+            currencies: ['usd'],
+          },
+        },
+        {
+          id: 'cryptomus',
+          label: 'Cryptomus',
+          kind: 'crypto',
+          flow: 'crypto_invoice',
+          enabled: true,
+          capabilities: {
+            crypto_invoice: true,
+            currencies: ['usdt', 'btc'],
+          },
+        },
+      ],
+    });
+
+    expect(res.defaultProviderId).toBe('stripe');
+    expect(res.providers).toHaveLength(3);
+    expect(res.providers[0]).toMatchObject({
+      provider_id: 'stripe',
+      display_name: 'Credit / Debit Card',
+      flow_type: 'embedded_intent',
+      currencies: ['USD', 'EUR'],
+    });
+    expect(res.providers[0].capabilities).toContain('saved_methods');
+    expect(res.providers[0].capabilities).toContain('auto_topup');
+    expect(res.providers[0].capabilities).not.toContain('currencies');
+    expect(res.providers[1]).toMatchObject({
+      provider_id: 'paypal',
+      flow_type: 'redirect_url',
+      currencies: ['USD'],
+    });
+    expect(res.providers[2]).toMatchObject({
+      provider_id: 'cryptomus',
+      flow_type: 'crypto_address',
+      currencies: ['USDT', 'BTC'],
+    });
+  });
+
   it('builds a clean preview snapshot with Stripe, PayPal, and Cryptomus providers', () => {
     const snap = buildPreviewBillingSnapshot();
     expect(snap.defaultProviderId).toBe('stripe');
