@@ -22,23 +22,15 @@ import {
 } from '../../lib/clientKv';
 import { api } from '../../lib/api';
 import {
-  applyChannelAConversationDelta,
-  createClientMsgId,
   createDraftConversationId,
   isDraftConversationId,
   localStore,
-  mergeMessagesCanonical,
-  parseChannelBUserMessage,
   sortConversationsCanonical,
-  type ConversationStreamFrame,
-  type HubConversationEventPayload,
 } from '../../lib/localStore';
-import { notifyWebbeeAttention, unlockWebbeeNotificationAudio } from '../../lib/notifications';
+import { unlockWebbeeNotificationAudio } from '../../lib/notifications';
 import { useI18n, isPreviewRuntime } from '../../lib/ui-helpers';
-import { classifyConversationChannel } from '../../lib/channelGroups';
 import {
   mobileAudioPlayer,
-  sanitizeSpeakText,
 } from '../mobile/mobileVoice';
 import {
   ChatBubble,
@@ -62,17 +54,10 @@ import { MobileRemoteAgentBar, type LiveAgentStreamLine } from '../../components
 import { MobileHubLiveSection } from '../../components/MobileHubLiveSection';
 import {
   buildLiveActivityFeed,
-  finishWebbeeLiveTurn,
-  ingestWebbeeTurnEvent,
-  startWebbeeLiveTurn,
-  updateWebbeeLivePhase,
   useLiveActivityStore,
   type LiveActivityFeed,
 } from '../../lib/liveActivityStream';
-import { MobileShareAccessSheet, type MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
-import { MobileSharedWithMeSheet } from '../../components/MobileSharedWithMeSheet';
-import { MobileProjectFilesSheet } from '../../components/MobileProjectFilesSheet';
-import { NewProjectDialog } from '../../components/NewProjectDialog';
+import type { MobileShareAccessTarget } from '../../components/MobileShareAccessSheet';
 import {
   formatAccessRoleLabel,
   formatAccessViaLabel,
@@ -84,48 +69,29 @@ import { coalesceConversationFeedMessages } from '../../lib/remoteAgentMessages'
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
 import {
-  applyParsedTurnEvent,
-  extractPersistedMessageActivity,
   formatTurnPhaseLabel,
-  mergeActivityEntries,
-  parseTurnStreamEvent,
-  resolveChannelBEventName,
   type ActivityGroupEntry,
 } from '../../lib/turnActivity';
 import {
-  blobToBase64,
-  buildPreviewConversations,
   getChannelLabel,
   getMessageChips,
-  normalizeStructuredChips,
   type NextStepChip,
-  type SseStreamEventPayload,
   type TurnActionItem,
 } from './conversationHelpers';
 import { ConversationMessageItem } from './ConversationMessageItem';
-import { TelegramConnectModal } from './TelegramConnectModal';
+import { ConversationOverlays, type ShareSheetState } from './ConversationOverlays';
 import { useChatAttachments } from './useChatAttachments';
+import { useConversationCloudData } from './useConversationCloudData';
+import { useConversationCrud } from './useConversationCrud';
+import { useConversationLiveSync } from './useConversationLiveSync';
+import { useConversationTurnSend } from './useConversationTurnSend';
 import { useTelegramConnect } from './useTelegramConnect';
 import { useVoiceDictationRecorder } from './useVoiceDictationRecorder';
 import {
-  assignCloudConversationProject,
-  assignConversationToProject,
-  createCloudChatProject,
-  createProject,
-  deleteCloudChatProject,
-  deleteProject,
   loadChatProjectsState,
-  mergeServerPinnedIds,
-  removeConversationFromProjects,
-  renameCloudChatProject,
-  renameProject,
   saveChatProjectsState,
-  setConversationPinnedLocal,
-  syncCloudChatProjects,
   type ChatProjectsState,
 } from './chatProjectsStore';
-import { formatConversationForShare, shareTextContent, type ShareResult } from '../../lib/shareChat';
-import { ShareChatSheet } from './ShareChatSheet';
 import {
   isRealLiveAgent,
   resolveDesktopAgentName,
@@ -133,17 +99,12 @@ import {
 } from '../verification/verificationApi';
 import type {
   CentralShareGrant,
-  ChatAttachmentRef,
   ChatProject,
-  ChatSendResponse,
   PresenceParticipant,
   ConversationMessage,
   ConversationSummary,
   DesktopSettings,
   NavSection,
-  RoomGroup,
-  RoomsSnapshot,
-  SharedWithMeItem,
   VoiceReplyPref,
   WorkspaceProject,
 } from '../../types';
@@ -287,9 +248,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   messagesRef.current = messages;
   const sendingRef = useRef(false);
   const activeAssistantMsgIdRef = useRef<string | null>(null);
-  const outboxDrainingRef = useRef(false);
-  const remoteStreamAccumRef = useRef<string>('');
-  const remoteActivityRef = useRef<ActivityGroupEntry[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(initialSidebarOpen);
   const [composerMode, setComposerMode] = useState<MobileComposerMode>('default');
   const [composerModel, setComposerModel] = useState<MobileComposerModel>('auto');
@@ -331,12 +289,7 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [sharedWithMeOpen, setSharedWithMeOpen] = useState(false);
   const [sharedWithMeCount, setSharedWithMeCount] = useState(0);
   const [projectFilesTarget, setProjectFilesTarget] = useState<ChatProject | null>(null);
-  const [shareSheetState, setShareSheetState] = useState<{
-    open: boolean;
-    title: string;
-    messages: ConversationMessage[];
-    loading: boolean;
-  }>({
+  const [shareSheetState, setShareSheetState] = useState<ShareSheetState>({
     open: false,
     title: '',
     messages: [],
@@ -481,602 +434,40 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     onActiveSessionChange(selectedConv?.id || null);
   }, [selectedConv?.id, onActiveSessionChange]);
 
-  const loadConversations = useCallback(async (selectId?: string) => {
-    if (isPreviewRuntime()) {
-      const previewList = buildPreviewConversations(isRu);
-      setConversations(previewList);
-      setSelectedConv((prev) => {
-        if (initialEmptyChat && !selectId) return null;
-        return prev || previewList[0] || null;
-      });
-      setError(null);
-      setLoadingList(false);
-      return;
-    }
-    setError(null);
-    try {
-      const raw = await invokeCommand<RoomGroup[] | RoomsSnapshot>('list_rooms_and_conversations');
-      const ownList = Array.isArray(raw)
-        ? raw.flatMap((r) => r.conversations || [])
-        : raw?.conversations || [];
-      // In Tauri, Rust list_rooms_and_conversations already fetches /v1/conversations and /v1/conversations/shared in parallel.
-      const sharedList = isTauriEnvironment()
-        ? []
-        : await api.listSharedConversations(100).catch(() => []);
-      const list = [...ownList, ...sharedList];
-
-      const dedup = new Map<string, ConversationSummary>();
-      for (const item of list) {
-        if (!item?.id) continue;
-        const prev = dedup.get(item.id);
-        if (!prev) {
-          dedup.set(item.id, item);
-        } else {
-          dedup.set(item.id, {
-            ...prev,
-            ...item,
-            owner_id: item.owner_id || prev.owner_id || null,
-            owner_label: item.owner_label || prev.owner_label || null,
-            access: item.access ?? prev.access ?? null,
-            my_role: item.my_role || prev.my_role || null,
-            my_right: item.my_right || prev.my_right || null,
-            direction: item.direction || prev.direction || null,
-            via: item.via || prev.via || null,
-            share_id: item.share_id || prev.share_id || null,
-            project_id: item.project_id || prev.project_id || null,
-            shared: Boolean(item.shared || prev.shared),
-          });
-        }
-      }
-      const sorted = sortConversationsCanonical(Array.from(dedup.values()));
-      setConversations((prev) => {
-        const localDrafts = prev.filter((c) => c.is_draft || isDraftConversationId(c.id));
-        const merged = localDrafts.length > 0 ? [...localDrafts, ...sorted] : sorted;
-        return sortConversationsCanonical(merged);
-      });
-      void localStore.upsertConversations(sorted);
-      updateProjectsState((prev) => mergeServerPinnedIds(prev, sorted));
-      void syncCloudChatProjects(projectsStateRef.current, sorted)
-        .then((synced) => {
-          projectsStateRef.current = synced;
-          setProjectsState(synced);
-          void localStore.replaceEntityCache('projects', synced.projects);
-        })
-        .catch(() => {});
-      setSelectedConv((prev) => {
-        if (selectId) {
-          didInitialAutoSelectRef.current = true;
-          return sorted.find((c) => c.id === selectId) || prev;
-        }
-        if (prev) {
-          if (prev.room_id === 'agent' && prev.surface === 'agent') {
-            return prev;
-          }
-          return sorted.find((c) => c.id === prev.id) || prev;
-        }
-        if (didInitialAutoSelectRef.current || initialEmptyChat) {
-          return null;
-        }
-        didInitialAutoSelectRef.current = true;
-        const preferredKind = clientSurface === 'ios' ? 'ios' : clientSurface === 'android-phone' ? 'mobile' : 'desktop';
-        return sorted.find((c) => classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).kind === preferredKind) || sorted[0] || null;
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingList(false);
-    }
-  }, [clientSurface, initialEmptyChat, isRu, updateProjectsState]);
-
-  const loadCloudShares = useCallback(async () => {
-    if (isPreviewRuntime()) {
-      setSharedWithMeCount(2);
-      setCloudShares([
-        {
-          id: 'shr_preview_proj_ag_1',
-          resource_type: 'project',
-          resource_id: 'proj_preview_core',
-          resource_label: 'Imperal Core',
-          grantee_kind: 'agent',
-          grantee_id: 'marathon-master-sa584e1',
-          grantee_label: 'Webbee Master',
-          right: 'work',
-          role: 'work',
-          direction: 'outgoing',
-          status: 'active',
-        },
-        {
-          id: 'shr_preview_proj_u_1',
-          resource_type: 'project',
-          resource_id: 'proj_preview_core',
-          resource_label: 'Imperal Core',
-          grantee_kind: 'user',
-          grantee_id: 'alex@imperal.io',
-          grantee_label: 'Alex',
-          right: 'work',
-          role: 'work',
-          direction: 'outgoing',
-          status: 'active',
-        },
-      ]);
-      updateProjectsState((prev) => {
-        if (prev.projects.length > 0) return prev;
-        return {
-          ...prev,
-          projects: [
-            {
-              id: 'proj_preview_core',
-              name: 'Imperal Core',
-              shared: true,
-              member_count: 1,
-            },
-          ],
-          convProjectMap: {
-            ...prev.convProjectMap,
-            preview_desktop_1: 'proj_preview_core',
-          },
-        };
-      });
-      return;
-    }
-    try {
-      const [res, swm] = await Promise.all([
-        api.listCentralShares({ direction: 'all' }),
-        api.listSharedWithMe(),
-      ]);
-      if (res.ok) {
-        const activeShares = res.shares.filter(
-          (s) => !s.revoked && s.status !== 'revoked' && s.status !== 'expired'
-        );
-        setCloudShares(activeShares);
-        void localStore.replaceEntityCache('cloud_shares', activeShares);
-      }
-      if (swm.ok) {
-        setSharedWithMeCount(swm.items.length);
-        void localStore.replaceEntityCache('shared_with_me', swm.items);
-      }
-    } catch {
-      // keep previous shares on transient network failure
-    }
-  }, [updateProjectsState]);
-
-  const handleAssignAgentProject = useCallback(
-    async (agent: LiveAgentSession, projectId: string | null) => {
-      const targetProj = projectId
-        ? projectsStateRef.current.projects.find((p) => p.id === projectId) || null
-        : null;
-      const agentIds = new Set([agent.id, agent.conversation_id].filter((x): x is string => Boolean(x)));
-      const existingShares = cloudShares.filter(
-        (s) =>
-          s.resource_type === 'project' &&
-          s.grantee_kind === 'agent' &&
-          typeof s.grantee_id === 'string' &&
-          agentIds.has(s.grantee_id) &&
-          !s.revoked &&
-          s.status !== 'revoked' &&
-          s.status !== 'expired'
-      );
-
-      if (isPreviewRuntime()) {
-        setCloudShares((prev) => {
-          const kept = prev.filter(
-            (s) =>
-              !(
-                s.resource_type === 'project' &&
-                s.grantee_kind === 'agent' &&
-                typeof s.grantee_id === 'string' &&
-                agentIds.has(s.grantee_id)
-              )
-          );
-          if (!projectId) return kept;
-          return [
-            ...kept,
-            {
-              id: `shr_local_ag_${Date.now()}`,
-              resource_type: 'project',
-              resource_id: projectId,
-              resource_label: targetProj?.name || projectId,
-              grantee_kind: 'agent',
-              grantee_id: agent.id,
-              grantee_label: resolveDesktopAgentName(agent),
-              right: 'work',
-              role: 'work',
-              direction: 'outgoing',
-              status: 'active',
-            },
-          ];
-        });
-        showShareToast(
-          projectId
-            ? isRu
-              ? `Агент назначен в «${targetProj?.name || 'проект'}»`
-              : `Agent assigned to “${targetProj?.name || 'project'}”`
-            : isRu
-              ? 'Агент перенесён в Чаты'
-              : 'Agent moved to Chats'
-        );
-        return;
-      }
-
-      try {
-        for (const sh of existingShares) {
-          if (sh.resource_id !== projectId) {
-            await api.revokeCentralShare(sh.id);
-          }
-        }
-        const alreadyInTarget =
-          projectId !== null && existingShares.some((s) => s.resource_id === projectId);
-        if (projectId && !alreadyInTarget) {
-          const created = await api.createCentralShare({
-            resource_type: 'project',
-            resource_id: projectId,
-            resource_label: targetProj?.name || projectId,
-            grantee_kind: 'agent',
-            grantee_id: agent.id,
-            grantee_label: resolveDesktopAgentName(agent),
-            right: 'work',
-          });
-          if (!created.ok) {
-            setError(created.error || (isRu ? 'Не удалось назначить агента в проект' : 'Failed to assign agent'));
-            return;
-          }
-        }
-        await loadCloudShares();
-        showShareToast(
-          projectId
-            ? isRu
-              ? `Агент назначен в «${targetProj?.name || 'проект'}»`
-              : `Agent assigned to “${targetProj?.name || 'project'}”`
-            : isRu
-              ? 'Агент перенесён в Чаты'
-              : 'Agent moved to Chats'
-        );
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [cloudShares, isRu, loadCloudShares, showShareToast]
-  );
-
-  const agentProjectMap = useMemo<Record<string, string>>(() => {
-    const map: Record<string, string> = {};
-    for (const s of cloudShares) {
-      if (
-        s.resource_type === 'project' &&
-        s.grantee_kind === 'agent' &&
-        s.resource_id &&
-        s.grantee_id &&
-        !s.revoked &&
-        s.status !== 'revoked' &&
-        s.status !== 'expired'
-      ) {
-        map[s.grantee_id] = s.resource_id;
-      }
-    }
-    return map;
-  }, [cloudShares]);
-
-  const loadProjectMemberCounts = useCallback(async (projects: ChatProjectsState['projects']) => {
-    if (isPreviewRuntime() || projects.length === 0) return;
-    const entries = await Promise.all(
-      projects.map(async (proj) => {
-        const res = await api.getProjectMembers(proj.id).catch(() => null);
-        if (!res?.ok) return null;
-        const activeCount = res.members.filter(
-          (m) => m.status !== 'revoked' && m.status !== 'expired'
-        ).length;
-        // Show unified member count (people + agents) for shared projects or projects with >1 member
-        if (activeCount > 1 || proj.shared || (res.my_role && res.my_role !== 'owner')) {
-          return [proj.id, activeCount] as const;
-        }
-        return [proj.id, 0] as const;
-      })
-    );
-    const next: Record<string, number> = {};
-    for (const pair of entries) {
-      if (pair && pair[1] > 0) {
-        next[pair[0]] = pair[1];
-      }
-    }
-    setProjectMemberCounts(next);
-  }, []);
-
-  useEffect(() => {
-    void loadProjectMemberCounts(projectsState.projects);
-  }, [projectsState.projects, loadProjectMemberCounts]);
-
-  const projectShareCounts = useMemo<Record<string, number>>(() => {
-    const sets = new Map<string, Set<string>>();
-    for (const s of cloudShares) {
-      if (
-        s.resource_type === 'project' &&
-        (s.grantee_kind === 'user' || s.grantee_kind === 'agent') &&
-        s.resource_id &&
-        !s.revoked &&
-        s.status !== 'revoked' &&
-        s.status !== 'expired'
-      ) {
-        const key = `${s.grantee_kind}:${(s.grantee_id || s.invite_email || s.id).toLowerCase()}`;
-        const cur = sets.get(s.resource_id) ?? new Set<string>();
-        cur.add(key);
-        sets.set(s.resource_id, cur);
-      }
-    }
-    const counts: Record<string, number> = {};
-    for (const [pid, set] of sets.entries()) {
-      counts[pid] = set.size;
-    }
-    // Canonical GET /v1/chat/projects/{project_id}/members count (unified people + agents) takes precedence
-    for (const [pid, count] of Object.entries(projectMemberCounts)) {
-      if (count > 0) {
-        counts[pid] = count;
-      }
-    }
-    return counts;
-  }, [cloudShares, projectMemberCounts]);
-
-  /**
-   * Resolves the canonical cross-account `owner_id` for a conversation or agent,
-   * inheriting from its parent shared project or active incoming share when the
-   * child conversation row lacks an explicit owner_id.
-   */
-  const resolveThreadOwnerId = useCallback(
-    (conv?: ConversationSummary | null, agent?: LiveAgentSession | null): string | null => {
-      const cleanCurrentUid = typeof currentUserId === 'string' ? currentUserId.trim() : '';
-      const isForeign = (id: string | null | undefined): string | null => {
-        const trimmed = typeof id === 'string' ? id.trim() : '';
-        if (!trimmed) return null;
-        if (cleanCurrentUid && trimmed === cleanCurrentUid) return null;
-        return trimmed;
-      };
-      const fromConv = isForeign(resolveCrossAccountOwnerId(conv, cleanCurrentUid));
-      if (fromConv) return fromConv;
-      const fromAgent = isForeign(resolveCrossAccountOwnerId(agent, cleanCurrentUid));
-      if (fromAgent) return fromAgent;
-      const pid =
-        conv?.project_id ||
-        (conv?.id ? projectsStateRef.current.convProjectMap[conv.id] : undefined) ||
-        agent?.project_id ||
-        null;
-      if (pid) {
-        const proj = projectsStateRef.current.projects.find((p) => p.id === pid);
-        const fromProj = isForeign(resolveCrossAccountOwnerId(proj, cleanCurrentUid));
-        if (fromProj) return fromProj;
-        if (proj?.shared) {
-          const projOwner = isForeign(proj.owner_id);
-          if (projOwner) return projOwner;
-        }
-      }
-      // Fallback to active incoming share grants (covers chats inside shared projects before backend attaches access.owner_id)
-      const matchingShare = cloudShares.find((s) => {
-        if (s.revoked || s.status === 'revoked' || s.status === 'expired') return false;
-        if (s.direction === 'outgoing') return false;
-        if (conv?.id && s.resource_type === 'conversation' && s.resource_id === conv.id) return true;
-        if (pid && s.resource_type === 'project' && s.resource_id === pid) return true;
-        if (agent?.id && s.resource_type === 'agent' && s.resource_id === agent.id) return true;
-        return false;
-      });
-      if (matchingShare) {
-        const shareOwner = isForeign(
-          (typeof matchingShare.owner_id === 'string' && matchingShare.owner_id.trim()) ||
-            (typeof matchingShare.granted_by === 'string' && matchingShare.granted_by.trim()) ||
-            (typeof matchingShare.access?.owner_id === 'string' && matchingShare.access.owner_id.trim()) ||
-            ''
-        );
-        if (shareOwner) return shareOwner;
-      }
-      if (conv?.shared) {
-        const convOwner = isForeign(conv.owner_id);
-        if (convOwner) return convOwner;
-      }
-      if (agent?.shared) {
-        const agentOwner = isForeign(agent.owner_id);
-        if (agentOwner) return agentOwner;
-      }
-      return null;
-    },
-    [cloudShares, currentUserId]
-  );
-
-  const loadMessages = useCallback(async (convId: string, ownerId?: string | null, silent = false) => {
-    if (isPreviewRuntime()) {
-      const now = Date.now();
-      setMessages([
-        {
-          id: 'prev_msg_1',
-          role: 'user',
-          content: isRu
-            ? 'Проверь статус **cloud-агентов** и покажи короткий список задач:\n- 2-step confirmation без девайсов\n- Логи в Activity Center'
-            : 'Check **cloud agents** status and summarize:\n- 2-step confirmation without devices\n- Logs in Activity Center',
-          created_at: new Date(now - 5 * 60_000).toISOString(),
-          surface: 'ios',
-        },
-        {
-          id: 'prev_msg_2',
-          role: 'user',
-          surface: 'agent',
-          content: isRu
-            ? '[MESSAGE FROM ANOTHER AGENT -- Webbee, conversation=marathon-master-sa584e1]\n(about: Контракт Activity Center и статусы сессий)\nВсе 4 префикса Redis ACL обновлены. Простаивающие сессии теперь отдают `busy=false` и `activity_state="idle"`.'
-            : '[MESSAGE FROM ANOTHER AGENT -- Webbee, conversation=marathon-master-sa584e1]\n(about: Activity Center contract & session states)\nAll 4 Redis ACL prefixes updated. Idle sessions now report `busy=false` and `activity_state="idle"`.',
-          created_at: new Date(now - 3 * 60_000).toISOString(),
-        },
-        {
-          id: 'prev_msg_3',
-          role: 'assistant',
-          content: isRu
-            ? 'Готово! Проверила оба контура:\n\n1. **2-Step Confirmation Gate** теперь отвечает только за подтверждения AI-действий.\n2. **Activity Center** показывает живых агентов (с честным статусом `Простаивает` / `Работает` / `Ждёт ответа`) и журнал решений.'
-            : 'Done! Verified both flows:\n\n1. **2-Step Confirmation Gate** now focuses strictly on AI action approvals.\n2. **Activity Center** shows live agents (`Idle` / `Working` / `Waiting`) and the decisions log.',
-          created_at: new Date(now - 60_000).toISOString(),
-          surface: 'ios',
-        },
-      ]);
-      setError(null);
-      setLoadingMessages(false);
-      return;
-    }
-    const cleanOwner = typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : null;
-
-    // 1. 0 ms Local-First SQLite hydration before network
-    let localMaxSeq = 0;
-    let hydratedFromCache = false;
-    if (isTauriEnvironment()) {
-      const [cached, storedMaxSeq] = await Promise.all([
-        localStore.listMessages(convId, cleanOwner, 150),
-        localStore.maxSeq(convId, cleanOwner),
-      ]);
-      localMaxSeq = storedMaxSeq;
-      if (cached.length > 0) {
-        hydratedFromCache = true;
-        setMessages((prev) => (selectedConvRef.current?.id === convId && prev.length > 0 ? mergeMessagesCanonical(prev, cached) : cached));
-        for (const m of cached) {
-          if (typeof m.seq === 'number' && m.seq > localMaxSeq) localMaxSeq = m.seq;
-        }
-      }
-    }
-
-    if (isDraftConversationId(convId)) {
-      if (!hydratedFromCache) setMessages([]);
-      setError(null);
-      setLoadingMessages(false);
-      return;
-    }
-
-    if (!silent && !hydratedFromCache) {
-      setLoadingMessages(true);
-      setError(null);
-    }
-    try {
-      // 2. Channel C incremental delta catch-up (`after_seq`) ONLY when local SQLite actually hydrated messages
-      const afterSeqParam = hydratedFromCache && localMaxSeq > 0 ? localMaxSeq : null;
-      const fetchMessagesWithOwner = async (targetOwner: string | null) =>
-        isTauriEnvironment()
-          ? await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
-              conversation_id: convId,
-              limit: 100,
-              owner_id: targetOwner,
-              ...(afterSeqParam ? { after_seq: afterSeqParam } : {}),
-            })
-          : await api.getConversationMessages(
-              convId,
-              100,
-              targetOwner,
-              afterSeqParam ? { after_seq: afterSeqParam } : undefined
-            );
-
-      let effectiveOwner = cleanOwner;
-      let list: ConversationMessage[];
-      try {
-        list = await fetchMessagesWithOwner(effectiveOwner);
-      } catch (primaryErr) {
-        const errText = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-        const isNotFoundOrForbidden = /\b(403|404)\b|not\s*found|forbidden/i.test(errText);
-        if (!isNotFoundOrForbidden) throw primaryErr;
-        // Fallback for shared-project chats: if owner_id was missing or mismatched, retry with alternate owner scope
-        const fallbackOwner = effectiveOwner
-          ? null
-          : resolveThreadOwnerId(selectedConvRef.current, null);
-        if (fallbackOwner === effectiveOwner) throw primaryErr;
-        effectiveOwner = fallbackOwner;
-        list = await fetchMessagesWithOwner(effectiveOwner);
-      }
-      const incoming = Array.isArray(list) ? list : [];
-      if (incoming.length > 0) {
-        void localStore.upsertMessages(convId, incoming, effectiveOwner);
-      }
-      if (afterSeqParam) {
-        if (incoming.length > 0) {
-          setMessages((prev) => mergeMessagesCanonical(prev, incoming));
-        }
-      } else {
-        setMessages((prev) => {
-          const pendingLocal = prev.filter((m) => m.optimistic_state === 'pending' || m.optimistic_state === 'failed');
-          return pendingLocal.length > 0 ? mergeMessagesCanonical(pendingLocal, incoming) : incoming;
-        });
-      }
-      let nextMaxSeq = localMaxSeq;
-      for (const m of incoming) {
-        if (typeof m.seq === 'number' && m.seq > nextMaxSeq) nextMaxSeq = m.seq;
-      }
-      if (nextMaxSeq > 0) {
-        void localStore.markRead(convId, effectiveOwner, nextMaxSeq);
-      }
-    } catch (err) {
-      if (silent || hydratedFromCache) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/\b404\b|not\s*found/i.test(msg)) {
-        setMessages([]);
-        setError(null);
-      } else {
-        setMessages([]);
-        setError(msg);
-      }
-    } finally {
-      if (!silent) {
-        setLoadingMessages(false);
-      }
-    }
-  }, [isRu, resolveThreadOwnerId]);
-
-  // 0 ms Cold-Start Hydration from Local-First SQLite before network completes
-  useEffect(() => {
-    if (isPreviewRuntime() || !isTauriEnvironment()) return;
-    let cancelled = false;
-    void (async () => {
-      const [cachedConvs, cachedProjects, cachedSwm, cachedShares] = await Promise.all([
-        localStore.listConversations(false, currentUserId),
-        localStore.getEntityCache<ChatProject>('projects'),
-        localStore.getEntityCache<SharedWithMeItem>('shared_with_me'),
-        localStore.getEntityCache<CentralShareGrant>('cloud_shares'),
-      ]);
-      if (cancelled) return;
-      if (cachedConvs.length > 0) {
-        setConversations((prev) => (prev.length > 0 ? prev : cachedConvs));
-        setLoadingList(false);
-        setSelectedConv((prev) => {
-          if (prev || didInitialAutoSelectRef.current || initialEmptyChat) return prev;
-          didInitialAutoSelectRef.current = true;
-          const preferredKind =
-            clientSurface === 'ios' ? 'ios' : clientSurface === 'android-phone' ? 'mobile' : 'desktop';
-          return (
-            cachedConvs.find(
-              (c) => classifyConversationChannel(c as Partial<ConversationSummary> & Record<string, unknown>).kind === preferredKind
-            ) ||
-            cachedConvs[0] ||
-            null
-          );
-        });
-      }
-      if (cachedProjects.length > 0) {
-        updateProjectsState((prev) => (prev.projects.length > 0 ? prev : { ...prev, projects: cachedProjects }));
-      }
-      if (cachedSwm.length > 0) {
-        setSharedWithMeCount((prev) => (prev > 0 ? prev : cachedSwm.length));
-      }
-      if (cachedShares.length > 0) {
-        setCloudShares((prev) => (prev.length > 0 ? prev : cachedShares));
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [clientSurface, initialEmptyChat, updateProjectsState]);
-
-  useEffect(() => {
-    loadConversations();
-    void loadCloudShares();
-    if (!isPreviewRuntime()) {
-      invokeCommand<VoiceReplyPref>('voice_get_reply_pref')
-        .then((pref) => {
-          if (pref && typeof pref === 'object') {
-            const canonicalMode = pref.voice_reply_mode || pref.reply_mode;
-            if (canonicalMode) {
-              setVoicePref({ ...pref, reply_mode: canonicalMode });
-            }
-          }
-        })
-        .catch(() => {});
-    }
-  }, [loadConversations, loadCloudShares]);
+  const {
+    loadConversations,
+    loadCloudShares,
+    handleAssignAgentProject,
+    agentProjectMap,
+    loadProjectMemberCounts,
+    projectShareCounts,
+    resolveThreadOwnerId,
+    loadMessages,
+  } = useConversationCloudData({
+    currentUserId,
+    clientSurface,
+    initialEmptyChat,
+    isRu,
+    selectedConvRef,
+    didInitialAutoSelectRef,
+    projectsState,
+    projectsStateRef,
+    setProjectsState,
+    updateProjectsState,
+    cloudShares,
+    setCloudShares,
+    projectMemberCounts,
+    setProjectMemberCounts,
+    setSharedWithMeCount,
+    setConversations,
+    setSelectedConv,
+    setMessages,
+    setLoadingList,
+    setLoadingMessages,
+    setError,
+    setVoicePref,
+    showShareToast,
+  });
 
   // Deep-link from OS/push notification tap -> jump straight to the conversation
   const lastHandledOpenConvSeqRef = useRef(0);
@@ -1185,1500 +576,124 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     };
   }, []);
 
-  // Channel B — Active Thread Live SSE: GET /v1/conversations/{id}/events
-  // + Live coding-remote mirror stream (`hub_coding_remote_mirror`) for active coding/terminal/cloud agents
-  useEffect(() => {
-    if (isPreviewRuntime() || !isTauriEnvironment()) return;
-    const convId = selectedConv?.id?.trim();
-    if (!convId || isDraftConversationId(convId)) return;
-    const cleanOwner = resolveThreadOwnerId(selectedConv);
+  useConversationLiveSync({
+    selectedConv,
+    selectedConvRef,
+    selectedAgentId,
+    currentUserId,
+    clientSurface,
+    isRu,
+    sendingRef,
+    activeAssistantMsgIdRef,
+    resolveThreadOwnerId,
+    updateProjectsState,
+    loadMessages,
+    loadConversations,
+    loadCloudShares,
+    setRemoteStreaming,
+    setStreamingText,
+    setLiveActivityEntries,
+    setTypingPhase,
+    setTurnActivityByMsgId,
+    setAgentLiveStreams,
+    setConversations,
+    setSelectedConv,
+    setMessages,
+    setSending,
+    setError,
+  });
 
-    let disposed = false;
-    let sawDisconnect = false;
-    const offs: Array<() => void> = [];
-    remoteStreamAccumRef.current = '';
+  const {
+    handleCreateNewChat,
+    handleRenameConversation,
+    handleDeleteConversation,
+    handleTogglePinConversation,
+    handleCreateProjectByName,
+    handleRenameProjectSubmit,
+    handleDeleteProject,
+    handleAssignConversationProject,
+    handleShareConversation,
+    handleShareSheetComplete,
+    handleShareMessage,
+  } = useConversationCrud({
+    isRu,
+    t,
+    clientSurface,
+    isMobileSurface,
+    selectedConv,
+    selectedConvRef,
+    selectedProjectId,
+    setSelectedProjectId,
+    messages,
+    projectsState,
+    projectsStateRef,
+    setProjectsState,
+    updateProjectsState,
+    setConversations,
+    setSelectedConv,
+    setMessages,
+    setError,
+    setCreatingProject,
+    setShareSheetState,
+    setShareAccessTarget,
+    skipNextLoadForConvIdRef,
+    shareChatSignal,
+    showShareToast,
+  });
 
-    void (async () => {
-      const offFrame = await listenEvent<ConversationStreamFrame>('conversation_events_frame', (frame) => {
-        if (disposed || !frame || frame.conversation_id !== convId) return;
-        const data = (frame.data && typeof frame.data === 'object' ? frame.data : {}) as Record<string, unknown>;
-        const ev = resolveChannelBEventName(frame.event, data);
-
-        if (ev === 'session_revoked' || ev === 'stream_revoked') {
-          void localStore.stopConversationEventsStream(convId);
-          setRemoteStreaming(false);
-          setStreamingText('');
-          setLiveActivityEntries([]);
-          setTypingPhase(null);
-          return;
-        }
-
-        if (ev === 'access_revoked') {
-          void localStore.purgeRevoked('conversation', convId, cleanOwner);
-          void localStore.stopConversationEventsStream(convId);
-          setConversations((prev) => prev.filter((c) => c.id !== convId));
-          updateProjectsState((prev) => removeConversationFromProjects(prev, convId));
-          setSelectedConv((prev) => (prev?.id === convId ? null : prev));
-          setMessages([]);
-          setStreamingText('');
-          setSending(false);
-          const reason = typeof data.reason === 'string' ? data.reason : 'access_revoked';
-          setError(
-            reason === 'conversation_deleted'
-              ? isRu
-                ? 'Чат был удалён'
-                : 'Conversation was deleted'
-              : isRu
-                ? 'Доступ к чату отозван'
-                : 'Access to this conversation was revoked'
-          );
-          return;
-        }
-
-        if (ev === 'user_message' || ev === 'user') {
-          const parsed = parseChannelBUserMessage(data);
-          if (parsed) {
-            setMessages((prev) => mergeMessagesCanonical(prev, [parsed]));
-            void localStore.upsertMessages(convId, [parsed], cleanOwner);
-          }
-          return;
-        }
-
-        // Cross-device / co-author live assistant turn streaming when this device is not owning the active turn
-        const frameAsstId =
-          typeof data.assistant_message_id === 'string'
-            ? data.assistant_message_id
-            : typeof data.turn_id === 'string'
-              ? data.turn_id
-              : null;
-        const ownedLocally =
-          sendingRef.current &&
-          (!frameAsstId || !activeAssistantMsgIdRef.current || frameAsstId === activeAssistantMsgIdRef.current);
-        if (ownedLocally) return;
-
-        if (ev === 'token' || ev === 'text_delta' || ev === 'delta' || ev === 'assistant_delta') {
-          const delta = String(data.delta ?? data.text ?? '');
-          if (delta) {
-            const wasEmpty = remoteStreamAccumRef.current.length === 0;
-            setRemoteStreaming(true);
-            remoteStreamAccumRef.current += delta;
-            setStreamingText(remoteStreamAccumRef.current);
-            if (wasEmpty) {
-              updateWebbeeLivePhase(
-                'drafting',
-                isRu ? 'Пишет ответ…' : 'Drafting reply…',
-                { conversationId: convId, isRu }
-              );
-            }
-          }
-        } else if (
-          ev === 'status' ||
-          ev === 'thinking' ||
-          ev === 'thinking_delta' ||
-          ev === 'guide' ||
-          ev === 'progress' ||
-          ev === 'tool_call' ||
-          ev === 'tool_use' ||
-          ev === 'tool_result' ||
-          ev === 'step' ||
-          ev === 'step_started' ||
-          ev === 'step_finished'
-        ) {
-          setRemoteStreaming(true);
-          ingestWebbeeTurnEvent(ev, data, { conversationId: convId, isRu });
-          const parsedAct = parseTurnStreamEvent(ev, data);
-          if (parsedAct.phase) {
-            setTypingPhase(parsedAct.phase);
-          } else if (ev === 'status' || ev === 'thinking' || ev === 'thinking_delta') {
-            setTypingPhase(typeof data.phase === 'string' ? data.phase : ev === 'thinking_delta' ? 'thinking' : ev);
-          }
-          const { next: nextEntries } = applyParsedTurnEvent(remoteActivityRef.current, parsedAct);
-          if (nextEntries !== remoteActivityRef.current) {
-            remoteActivityRef.current = nextEntries;
-            setLiveActivityEntries(nextEntries);
-          }
-        } else if (ev === 'done' || ev === 'turn_done' || ev === 'error') {
-          if (ev === 'error') {
-            finishWebbeeLiveTurn({
-              error: typeof data.error === 'string' ? data.error : undefined,
-              isRu,
-            });
-          } else {
-            finishWebbeeLiveTurn();
-          }
-          const finalText = (
-            typeof data.content === 'string'
-              ? data.content
-              : typeof data.text === 'string'
-                ? data.text
-                : remoteStreamAccumRef.current
-          ).trim();
-          const finalAsstId =
-            frameAsstId ||
-            (typeof data.message_id === 'string' ? data.message_id : null) ||
-            (typeof data.id === 'string' ? data.id : null) ||
-            (frame.id ? `turn_${frame.id}` : null);
-          const completedSteps = remoteActivityRef.current;
-          const isSuccessDone = ev === 'done' || ev === 'turn_done';
-          if (isSuccessDone && finalAsstId && completedSteps.length > 0) {
-            setTurnActivityByMsgId((prev) => ({ ...prev, [finalAsstId]: completedSteps }));
-          }
-          if (isSuccessDone && finalText) {
-            const msgId = finalAsstId || `turn_${Date.now()}`;
-            const doneMsg: ConversationMessage = {
-              id: msgId,
-              role: 'assistant',
-              content: finalText,
-              created_at:
-                typeof data.ts === 'string' && data.ts.trim() ? data.ts : new Date().toISOString(),
-              surface: typeof data.surface === 'string' ? data.surface : undefined,
-              seq:
-                typeof data.seq === 'number'
-                  ? data.seq
-                  : typeof data.assistant_seq === 'number'
-                    ? data.assistant_seq
-                    : null,
-              optimistic_state: 'sent',
-            };
-            setMessages((prev) => mergeMessagesCanonical(prev, [doneMsg]));
-            void localStore.upsertMessages(convId, [doneMsg], cleanOwner);
-          }
-          remoteStreamAccumRef.current = '';
-          remoteActivityRef.current = [];
-          setRemoteStreaming(false);
-          setStreamingText('');
-          setLiveActivityEntries([]);
-          setTypingPhase(null);
-          void loadMessages(convId, cleanOwner, true);
-        }
-      });
-      if (disposed) {
-        offFrame();
-        return;
-      }
-      offs.push(offFrame);
-
-      // Live coding-remote mirror stream (terminal/desktop/cloud coding agent real-time full thread + guide & steps)
-      const offMirror = await listenEvent<{ session_id?: string | null; data?: Record<string, unknown> }>(
-        'hub_coding_remote_mirror',
-        (payload) => {
-          if (disposed || !payload) return;
-          const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<string, unknown>;
-          const sid =
-            (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
-            (typeof data.session_id === 'string' && data.session_id.trim()) ||
-            (typeof data.conversation_id === 'string' && data.conversation_id.trim()) ||
-            '';
-          const matchesActive =
-            Boolean(sid) &&
-            (sid === convId ||
-              (selectedAgentId && sid === selectedAgentId));
-          if (!matchesActive) return;
-
-          const rawKind = String(data.kind ?? data.event ?? data.type ?? '').trim().toLowerCase();
-
-          // Mirror user message injected from another surface / owner terminal
-          if (rawKind === 'user' || rawKind === 'user_message') {
-            const parsedUser = parseChannelBUserMessage(data);
-            if (parsedUser) {
-              setMessages((prev) => mergeMessagesCanonical(prev, [parsedUser]));
-              void localStore.upsertMessages(convId, [parsedUser], cleanOwner);
-            }
-            return;
-          }
-
-          // Mirror streaming assistant token deltas directly into the main ChatFeed
-          if (rawKind === 'token' || rawKind === 'delta' || rawKind === 'assistant_delta') {
-            const delta = String(data.delta ?? data.text ?? '');
-            if (delta) {
-              setRemoteStreaming(true);
-              remoteStreamAccumRef.current += delta;
-              setStreamingText(remoteStreamAccumRef.current);
-            }
-            return;
-          }
-
-          // Mirror completed assistant turn: finalize bubble + attach steps + refresh full thread
-          if (rawKind === 'done' || rawKind === 'assistant' || rawKind === 'assistant_message' || rawKind === 'final' || rawKind === 'error') {
-            const finalText = (
-              typeof data.content === 'string'
-                ? data.content
-                : typeof data.text === 'string'
-                  ? data.text
-                  : remoteStreamAccumRef.current
-            ).trim();
-            const finalMsgId =
-              (typeof data.assistant_message_id === 'string' && data.assistant_message_id.trim()) ||
-              (typeof data.message_id === 'string' && data.message_id.trim()) ||
-              (typeof data.id === 'string' && data.id.trim()) ||
-              `mirror_${Date.now()}`;
-            const completedSteps = remoteActivityRef.current;
-            if (rawKind !== 'error' && completedSteps.length > 0) {
-              setTurnActivityByMsgId((prev) => ({ ...prev, [finalMsgId]: completedSteps }));
-            }
-            if (rawKind !== 'error' && finalText) {
-              const doneMsg: ConversationMessage = {
-                id: finalMsgId,
-                role: 'assistant',
-                content: finalText,
-                created_at:
-                  typeof data.ts === 'string' && data.ts.trim() ? data.ts : new Date().toISOString(),
-                surface: typeof data.surface === 'string' ? data.surface : 'agent',
-                seq: typeof data.seq === 'number' ? data.seq : null,
-                optimistic_state: 'sent',
-              };
-              setMessages((prev) => mergeMessagesCanonical(prev, [doneMsg]));
-              void localStore.upsertMessages(convId, [doneMsg], cleanOwner);
-            }
-            remoteStreamAccumRef.current = '';
-            remoteActivityRef.current = [];
-            setRemoteStreaming(false);
-            setStreamingText('');
-            setLiveActivityEntries([]);
-            setTypingPhase(null);
-            void loadMessages(convId, cleanOwner, true);
-            return;
-          }
-
-          const text =
-            (typeof data.text === 'string' && data.text.trim()) ||
-            (typeof data.line === 'string' && data.line.trim()) ||
-            (typeof data.summary === 'string' && data.summary.trim()) ||
-            (typeof data.message === 'string' && data.message.trim()) ||
-            '';
-          if (!text) return;
-
-          const isGuide = data.guide === true || rawKind === 'guide';
-          const mirrorEventName = isGuide
-            ? 'guide'
-            : rawKind === 'tool' || rawKind === 'tool_call'
-              ? 'tool_call'
-              : rawKind === 'tool_result'
-                ? 'tool_result'
-                : rawKind === 'thinking'
-                  ? 'thinking'
-                  : 'progress';
-
-          setRemoteStreaming(true);
-          const parsedMirror = parseTurnStreamEvent(mirrorEventName, {
-            ...data,
-            text,
-            summary: text,
-            phase: typeof data.phase === 'string' ? data.phase : isGuide ? 'guide' : 'tools',
-          });
-          if (parsedMirror.phase) setTypingPhase(parsedMirror.phase);
-          const { next: nextEntries } = applyParsedTurnEvent(remoteActivityRef.current, parsedMirror);
-          if (nextEntries !== remoteActivityRef.current) {
-            remoteActivityRef.current = nextEntries;
-            setLiveActivityEntries(nextEntries);
-          }
-        }
-      );
-      if (disposed) {
-        offMirror();
-        return;
-      }
-      offs.push(offMirror);
-
-      const offStatus = await listenEvent<{ conversation_id?: string; connected?: boolean }>(
-        'conversation_events_status',
-        (st) => {
-          if (disposed || st?.conversation_id !== convId) return;
-          if (st.connected === false) {
-            sawDisconnect = true;
-          } else if (st.connected === true && sawDisconnect) {
-            sawDisconnect = false;
-            void loadMessages(convId, cleanOwner, true);
-          }
-        }
-      );
-      if (disposed) {
-        offStatus();
-        return;
-      }
-      offs.push(offStatus);
-
-      await localStore.startConversationEventsStream(convId, { ownerId: cleanOwner });
-    })();
-
-    return () => {
-      disposed = true;
-      remoteStreamAccumRef.current = '';
-      remoteActivityRef.current = [];
-      setRemoteStreaming(false);
-      offs.forEach((u) => u());
-      void localStore.stopConversationEventsStream(convId);
-    };
-  }, [selectedConv?.id, selectedConv?.owner_id, selectedConv?.project_id, selectedAgentId, isRu, loadMessages, resolveThreadOwnerId, updateProjectsState]);
-
-  useEffect(() => {
-    if (isPreviewRuntime() || typeof window === 'undefined') return;
-    let lastRefreshAt = 0;
-    let hubWasDisconnected = false;
-
-    const drainPendingOutbox = async () => {
-      if (!isTauriEnvironment() || outboxDrainingRef.current) return;
-      outboxDrainingRef.current = true;
-      try {
-        const pending = await localStore.listOutbox();
-        for (const item of pending) {
-          if (!item?.client_msg_id || !item.text?.trim()) continue;
-          if (item.status === 'sent' || item.status === 'sending') continue;
-          if (!item.conversation_id || isDraftConversationId(item.conversation_id)) continue;
-          await localStore.updateOutboxStatus(item.client_msg_id, 'sending', null, true);
-          try {
-            const res = await invokeCommand<ChatSendResponse>('chat_send_message', {
-              text: item.text,
-              conversation_id: item.conversation_id,
-              client_msg_id: item.client_msg_id,
-              attachments: item.attachments ?? undefined,
-              ...(item.owner_id ? { owner_id: item.owner_id } : {}),
-            });
-            if (res.ok) {
-              await localStore.removeOutbox(item.client_msg_id);
-              const active = selectedConvRef.current;
-              if (active?.id === item.conversation_id) {
-                const serverUserId = res.user_message_id || res.message_id || item.client_msg_id;
-                setMessages((prev) =>
-                  mergeMessagesCanonical(prev, [
-                    {
-                      id: serverUserId,
-                      role: 'user',
-                      content: item.text,
-                      created_at: new Date().toISOString(),
-                      surface: clientSurface,
-                      client_msg_id: item.client_msg_id,
-                      seq: typeof res.user_seq === 'number' ? res.user_seq : null,
-                      optimistic_state: 'sent',
-                    },
-                  ])
-                );
-              }
-            } else {
-              await localStore.updateOutboxStatus(item.client_msg_id, 'failed', res.error || 'Retry failed', false);
-            }
-          } catch (err) {
-            await localStore.updateOutboxStatus(
-              item.client_msg_id,
-              'failed',
-              err instanceof Error ? err.message : String(err),
-              false
-            );
-          }
-        }
-      } finally {
-        outboxDrainingRef.current = false;
-      }
-    };
-
-    const runForegroundCatchUp = (force = false) => {
-      if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      const now = Date.now();
-      if (!force && now - lastRefreshAt < 2500) return;
-      lastRefreshAt = now;
-      void loadConversations();
-      void loadCloudShares();
-      void drainPendingOutbox();
-      const active = selectedConvRef.current;
-      if (active?.id && !isDraftConversationId(active.id)) {
-        void loadMessages(active.id, resolveThreadOwnerId(active), true);
-      }
-    };
-
-    const onFocus = () => {
-      runForegroundCatchUp(false);
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') runForegroundCatchUp(false);
-    };
-    const onForegroundResume = () => {
-      runForegroundCatchUp(true);
-    };
-    window.addEventListener('focus', onFocus);
-    window.addEventListener('webbee-foreground-resume', onForegroundResume);
-    document.addEventListener('visibilitychange', onVisibility);
-
-    let gone = false;
-    const offs: Array<() => void> = [];
-    if (isTauriEnvironment()) {
-      // Channel A — Real-time conversation O(1) delta events from /v1/events/stream
-      void listenEvent<HubConversationEventPayload>('hub_conversation_event', (evt) => {
-        if (gone || !evt?.action) return;
-        const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
-        const activeId = selectedConvRef.current?.id ?? null;
-        let deletedId: string | null = null;
-        setConversations((prev) => {
-          const applied = applyChannelAConversationDelta(prev, evt.action, data, activeId, currentUserId);
-          deletedId = applied.deletedId ?? null;
-          return applied.next;
-        });
-
-        const cid = String(data.conversation_id ?? evt.id ?? '').trim();
-        if (evt.action === 'deleted' || (deletedId && deletedId === activeId)) {
-          if (cid && cid === activeId) {
-            void localStore.stopConversationEventsStream(cid);
-            setSelectedConv(null);
-            setMessages([]);
-            setStreamingText('');
-          }
-          if (cid) {
-            updateProjectsState((prev) => removeConversationFromProjects(prev, cid));
-          }
-          return;
-        }
-
-        if (evt.action === 'updated' && cid && cid === activeId) {
-          const patch =
-            data.patch && typeof data.patch === 'object' && !Array.isArray(data.patch)
-              ? (data.patch as Record<string, unknown>)
-              : data;
-          setSelectedConv((prev) => {
-            if (!prev || prev.id !== cid) return prev;
-            return {
-              ...prev,
-              ...(typeof patch.title === 'string' && patch.title.trim() ? { title: patch.title.trim() } : {}),
-              ...(typeof patch.pinned === 'boolean' ? { pinned: patch.pinned } : {}),
-              ...(typeof patch.archived === 'boolean' ? { archived: patch.archived } : {}),
-              ...(Object.prototype.hasOwnProperty.call(patch, 'project_id')
-                ? {
-                    project_id:
-                      typeof patch.project_id === 'string' && patch.project_id.trim()
-                        ? patch.project_id.trim()
-                        : null,
-                  }
-                : {}),
-            };
-          });
-        }
-
-        if (
-          (evt.action === 'message_created' || evt.action === 'message_delivered') &&
-          cid &&
-          cid === activeId &&
-          !sendingRef.current
-        ) {
-          void loadMessages(cid, resolveThreadOwnerId(selectedConvRef.current), true);
-        }
-      }).then((unlisten) => {
-        if (gone) unlisten();
-        else offs.push(unlisten);
-      });
-
-      // Channel A reconnect catch-up
-      void listenEvent<{ connected?: boolean }>('hub_events_status', (st) => {
-        if (gone) return;
-        if (st?.connected === false) {
-          hubWasDisconnected = true;
-        } else if (st?.connected === true && hubWasDisconnected) {
-          hubWasDisconnected = false;
-          runForegroundCatchUp(true);
-        }
-      }).then((unlisten) => {
-        if (gone) unlisten();
-        else offs.push(unlisten);
-      });
-
-      // Zero-Trust revocation on collab share events
-      void listenEvent<{ action?: string; data?: Record<string, unknown> }>('hub_collab_share', (evt) => {
-        if (gone) return;
-        const action = (evt?.action || '').toLowerCase();
-        const data = (evt?.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
-        if (action === 'revoked' || action === 'deleted' || action === 'access_revoked') {
-          const rType = String(data.resource_type ?? '').trim();
-          const rId = String(data.resource_id ?? data.conversation_id ?? '').trim();
-          if (rType === 'conversation' && rId) {
-            setConversations((prev) => prev.filter((c) => c.id !== rId));
-            updateProjectsState((prev) => removeConversationFromProjects(prev, rId));
-            if (selectedConvRef.current?.id === rId) {
-              void localStore.stopConversationEventsStream(rId);
-              setSelectedConv(null);
-              setMessages([]);
-            }
-          }
-        }
-        void loadConversations();
-        void loadCloudShares();
-      }).then((unlisten) => {
-        if (gone) unlisten();
-        else offs.push(unlisten);
-      });
-
-      // Channel A already carries O(1) conversation deltas; avoid full list reload storms on presence heartbeats.
-      void listenEvent('hub_presence_updated', () => {
-        // Presence updates are handled by useVerificationCenter without reloading all conversations
-      }).then((unlisten) => {
-        if (gone) unlisten();
-        else offs.push(unlisten);
-      });
-
-      // Global live agent stream collector for Home (Hub) live agent cards & active agent bar
-      const pushAgentStreamLine = (sid: string, line: LiveAgentStreamLine) => {
-        if (!sid || !line.text.trim()) return;
-        setAgentLiveStreams((prev) => {
-          const cur = prev[sid] ?? [];
-          if (cur.length > 0 && cur[cur.length - 1].text === line.text) return prev;
-          const next = [...cur, line].slice(-8);
-          return { ...prev, [sid]: next };
-        });
-      };
-
-      void listenEvent<{ session_id?: string | null; data?: Record<string, unknown> }>(
-        'hub_coding_remote_mirror',
-        (payload) => {
-          if (gone || !payload) return;
-          const data = (payload.data && typeof payload.data === 'object' ? payload.data : {}) as Record<string, unknown>;
-          const sid =
-            (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
-            (typeof data.session_id === 'string' && data.session_id.trim()) ||
-            (typeof data.conversation_id === 'string' && data.conversation_id.trim()) ||
-            '';
-          if (!sid) return;
-          const rawKind = String(data.kind ?? data.event ?? data.type ?? '').trim().toLowerCase();
-          if (rawKind === 'token' || rawKind === 'delta') return;
-          const text =
-            (typeof data.text === 'string' && data.text.trim()) ||
-            (typeof data.line === 'string' && data.line.trim()) ||
-            (typeof data.summary === 'string' && data.summary.trim()) ||
-            (typeof data.message === 'string' && data.message.trim()) ||
-            (typeof data.tool === 'string' && data.tool.trim()) ||
-            '';
-          if (!text) return;
-          const lineKind: LiveAgentStreamLine['kind'] =
-            data.guide === true || rawKind === 'guide'
-              ? 'guide'
-              : rawKind === 'tool' || rawKind === 'tool_call' || rawKind === 'tool_result'
-                ? 'tool'
-                : 'step';
-          const okVal = typeof data.ok === 'boolean' ? data.ok : rawKind === 'error' ? false : undefined;
-          pushAgentStreamLine(sid, {
-            id: `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            kind: lineKind,
-            text: text.slice(0, 140),
-            ok: okVal,
-          });
-        }
-      ).then((unlisten) => {
-        if (gone) unlisten();
-        else offs.push(unlisten);
-      });
-
-      void listenEvent<{ action?: string; data?: Record<string, unknown> }>(
-        'hub_agents_poke',
-        (evt) => {
-          if (gone || !evt) return;
-          const data = (evt.data && typeof evt.data === 'object' ? evt.data : {}) as Record<string, unknown>;
-          const sid = String(data.session_id ?? data.agent_id ?? data.id ?? '').trim();
-          const text =
-            (typeof data.current_action === 'string' && data.current_action.trim()) ||
-            (typeof data.step === 'string' && data.step.trim()) ||
-            (typeof data.summary === 'string' && data.summary.trim()) ||
-            (typeof data.task === 'string' && data.task.trim()) ||
-            '';
-          if (!sid || !text) return;
-          pushAgentStreamLine(sid, {
-            id: `p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            kind: 'step',
-            text: text.slice(0, 140),
-          });
-        }
-      ).then((unlisten) => {
-        if (gone) unlisten();
-        else offs.push(unlisten);
-      });
+  const onClearSentAttachments = useCallback(() => {
+    for (const att of uploadedAttachments) {
+      revokeAttachmentPreviewUrl(att.previewUrl);
     }
-    return () => {
-      gone = true;
-      offs.forEach((u) => u());
-      window.removeEventListener('focus', onFocus);
-      window.removeEventListener('webbee-foreground-resume', onForegroundResume);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [clientSurface, loadConversations, loadCloudShares, loadMessages, updateProjectsState]);
+    setUploadedAttachments([]);
+    setUploadStatuses({});
+    setAttachOpen(false);
+    setUploadRevision((r) => r + 1);
+  }, [uploadedAttachments, setUploadedAttachments, setUploadStatuses, setAttachOpen, setUploadRevision]);
 
-  const handleCreateNewChat = useCallback(
-    async (
-      initialTitle?: string,
-      projectIdOverride?: string | null,
-      skipInitialMessagesLoad = false,
-      draftIdToPromote?: string | null
-    ): Promise<ConversationSummary | null> => {
-      const brandTitle = isMobileSurface ? 'Webbee Mobile' : 'Webbee Desktop';
-      const title = (initialTitle || '').trim() || `${brandTitle} · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-      const activeProjectId =
-        projectIdOverride !== undefined ? (projectIdOverride || undefined) : (selectedProjectId || undefined);
-      const cleanDraftId =
-        draftIdToPromote && isDraftConversationId(draftIdToPromote) ? draftIdToPromote.trim() : null;
-
-      let created: ConversationSummary;
-      if (isTauriEnvironment()) {
-        created = await invokeCommand<ConversationSummary>('create_conversation', {
-          title,
-          project_id: activeProjectId ?? null,
-        });
-      } else {
-        const raw = await api.createConversation(title, undefined, activeProjectId ?? null);
-        created = {
-          id: String(raw.id || raw.conversation_id || ''),
-          title: String(raw.title || title),
-          room_id: '',
-          room_name: '',
-          surface: String(raw.primary_surface || raw.surface || clientSurface),
-          updated_at: new Date().toISOString(),
-          message_count: 0,
-          project_id: activeProjectId ?? null,
-        };
-      }
-      if (!created.id) throw new Error('Server did not return conversation id');
-      if (activeProjectId) {
-        updateProjectsState((prev) => assignConversationToProject(prev, created.id, activeProjectId));
-      }
-      if (skipInitialMessagesLoad) {
-        skipNextLoadForConvIdRef.current = created.id;
-      }
-      if (cleanDraftId) {
-        void localStore.promoteDraft(cleanDraftId, created);
-        setConversations((prev) =>
-          sortConversationsCanonical([
-            created,
-            ...prev.filter((c) => c.id !== cleanDraftId && c.id !== created.id),
-          ])
-        );
-      } else {
-        void localStore.upsertConversations([created]);
-        setConversations((prev) =>
-          sortConversationsCanonical([created, ...prev.filter((c) => c.id !== created.id)])
-        );
-      }
-      setSelectedConv(created);
-      return created;
-    },
-    [clientSurface, isMobileSurface, selectedProjectId, updateProjectsState]
-  );
-
-  const handleRenameConversation = async (convId: string, nextTitleInput: string) => {
-    const nextTitle = nextTitleInput.trim();
-    if (!nextTitle) return;
-    try {
-      if (!isDraftConversationId(convId)) {
-        await invokeCommand('rename_conversation', {
-          conversation_id: convId,
-          title: nextTitle,
-        });
-      }
-      void localStore.patchConversation(convId, { title: nextTitle });
-      setConversations((prev) =>
-        prev.map((c) => (c.id === convId ? { ...c, title: nextTitle } : c))
-      );
-      if (selectedConv?.id === convId) {
-        setSelectedConv((prev) => (prev ? { ...prev, title: nextTitle } : null));
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleDeleteConversation = async (convId: string, skipConfirm = false) => {
-    if (!skipConfirm && typeof window !== 'undefined' && !window.confirm(t('chat.delete_confirm'))) {
-      return;
-    }
-    try {
-      if (!isDraftConversationId(convId)) {
-        await invokeCommand('delete_conversation', { conversation_id: convId });
-      }
-      void localStore.deleteConversation(convId);
-      setConversations((prev) => prev.filter((c) => c.id !== convId));
-      updateProjectsState((prev) => removeConversationFromProjects(prev, convId));
-      if (selectedConv?.id === convId) {
-        void localStore.stopConversationEventsStream(convId);
-        setSelectedConv(null);
-        setMessages([]);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleTogglePinConversation = useCallback(
-    async (conv: ConversationSummary) => {
-      const currentlyPinned = Boolean(conv.pinned) || projectsState.pinnedIds.includes(conv.id);
-      const nextPinned = !currentlyPinned;
-      updateProjectsState((prev) => setConversationPinnedLocal(prev, conv.id, nextPinned));
-      setConversations((prev) =>
-        sortConversationsCanonical(prev.map((c) => (c.id === conv.id ? { ...c, pinned: nextPinned } : c)))
-      );
-      if (selectedConv?.id === conv.id) {
-        setSelectedConv((prev) => (prev ? { ...prev, pinned: nextPinned } : null));
-      }
-      void localStore.patchConversation(conv.id, { pinned: nextPinned }, conv.owner_id ?? null);
-      if (isPreviewRuntime() || isDraftConversationId(conv.id)) return;
-      try {
-        if (isTauriEnvironment()) {
-          await invokeCommand('update_conversation', {
-            conversation_id: conv.id,
-            pinned: nextPinned,
-          });
-        } else {
-          await api.updateConversation(conv.id, { pinned: nextPinned });
-        }
-      } catch (err) {
-        // Revert optimistic pin on server failure
-        updateProjectsState((prev) => setConversationPinnedLocal(prev, conv.id, currentlyPinned));
-        setConversations((prev) =>
-          sortConversationsCanonical(prev.map((c) => (c.id === conv.id ? { ...c, pinned: currentlyPinned } : c)))
-        );
-        void localStore.patchConversation(conv.id, { pinned: currentlyPinned }, conv.owner_id ?? null);
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [projectsState.pinnedIds, selectedConv?.id, updateProjectsState]
-  );
-
-  const handleCreateProjectByName = useCallback(
-    (name: string) => {
-      const trimmed = name.trim();
-      setCreatingProject(false);
-      if (!trimmed) return;
-      if (isPreviewRuntime()) {
-        updateProjectsState((prev) => createProject(prev, trimmed).state);
-        return;
-      }
-      void createCloudChatProject(projectsStateRef.current, trimmed)
-        .then((res) => {
-          projectsStateRef.current = res.state;
-          setProjectsState(res.state);
-        })
-        .catch(() => {
-          updateProjectsState((prev) => createProject(prev, trimmed).state);
-        });
-    },
-    [updateProjectsState]
-  );
-
-  const handleRenameProjectSubmit = useCallback(
-    (projectId: string, nextName: string) => {
-      const trimmed = nextName.trim();
-      if (!trimmed) return;
-      if (isPreviewRuntime()) {
-        updateProjectsState((prev) => renameProject(prev, projectId, trimmed));
-        return;
-      }
-      void renameCloudChatProject(projectsStateRef.current, projectId, trimmed)
-        .then((res) => {
-          projectsStateRef.current = res.state;
-          setProjectsState(res.state);
-        })
-        .catch(() => {
-          updateProjectsState((prev) => renameProject(prev, projectId, trimmed));
-        });
-    },
-    [updateProjectsState]
-  );
-
-  const handleDeleteProject = useCallback(
-    (projectId: string) => {
-      if (selectedProjectId === projectId) {
-        setSelectedProjectId(null);
-      }
-      setConversations((prev) =>
-        prev.map((c) => (c.project_id === projectId ? { ...c, project_id: null } : c))
-      );
-      if (isPreviewRuntime()) {
-        updateProjectsState((prev) => deleteProject(prev, projectId));
-        return;
-      }
-      void deleteCloudChatProject(projectsStateRef.current, projectId)
-        .then((res) => {
-          projectsStateRef.current = res.state;
-          setProjectsState(res.state);
-        })
-        .catch(() => {
-          updateProjectsState((prev) => deleteProject(prev, projectId));
-        });
-    },
-    [selectedProjectId, updateProjectsState]
-  );
-
-  const handleAssignConversationProject = useCallback(
-    (convId: string, projectId: string | null) => {
-      setConversations((prev) =>
-        prev.map((c) => (c.id === convId ? { ...c, project_id: projectId } : c))
-      );
-      if (selectedConv?.id === convId) {
-        setSelectedConv((prev) => (prev ? { ...prev, project_id: projectId } : null));
-      }
-      if (isPreviewRuntime()) {
-        updateProjectsState((prev) => assignConversationToProject(prev, convId, projectId));
-        return;
-      }
-      void assignCloudConversationProject(projectsStateRef.current, convId, projectId)
-        .then((res) => {
-          projectsStateRef.current = res.state;
-          setProjectsState(res.state);
-        })
-        .catch(() => {
-          updateProjectsState((prev) => assignConversationToProject(prev, convId, projectId));
-        });
-    },
-    [selectedConv?.id, updateProjectsState]
-  );
-
-  const handleShareConversation = useCallback(
-    async (convOverride?: ConversationSummary | null) => {
-      const targetConv = convOverride ?? selectedConv;
-      const title = targetConv?.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat');
-      const needsFetch = Boolean(convOverride && convOverride.id !== selectedConv?.id && !isPreviewRuntime());
-      setShareSheetState({
-        open: true,
-        title,
-        messages: needsFetch ? [] : messages,
-        loading: needsFetch,
-      });
-      if (needsFetch && convOverride) {
-        try {
-          const fetched = await invokeCommand<ConversationMessage[]>('get_conversation_messages', {
-            conversation_id: convOverride.id,
-            limit: 100,
-          });
-          setShareSheetState((prev) =>
-            prev.open
-              ? {
-                  ...prev,
-                  messages: Array.isArray(fetched) ? fetched : [],
-                  loading: false,
-                }
-              : prev
-          );
-        } catch {
-          setShareSheetState((prev) => (prev.open ? { ...prev, messages: [], loading: false } : prev));
-        }
-      }
-    },
-    [isRu, messages, selectedConv]
-  );
-
-  const handleShareSheetComplete = useCallback(
-    (res: ShareResult) => {
-      if (!res.ok) return;
-      showShareToast(
-        res.method === 'clipboard'
-          ? isRu
-            ? 'Чат скопирован для отправки'
-            : 'Chat copied for sharing'
-          : isRu
-            ? 'Чат готов к отправке'
-            : 'Chat shared'
-      );
-    },
-    [isRu, showShareToast]
-  );
-
-  const handleShareMessage = useCallback(
-    async (msg: ConversationMessage) => {
-      const text = formatConversationForShare({
-        title: selectedConv?.title || (isRu ? 'Сообщение Webbee' : 'Webbee message'),
-        messages: [msg],
-        isRu,
-      });
-      const res = await shareTextContent({
-        title: selectedConv?.title || 'Webbee',
-        text,
-      });
-      if (res.ok) {
-        showShareToast(
-          res.method === 'clipboard'
-            ? isRu
-              ? 'Сообщение скопировано'
-              : 'Message copied'
-            : isRu
-              ? 'Сообщение отправлено в Share'
-              : 'Message shared'
-        );
-      }
-    },
-    [isRu, selectedConv?.title, showShareToast]
-  );
-
-  const lastHandledShareSignalRef = useRef(shareChatSignal);
-  const handleShareConversationRef = useRef(handleShareConversation);
-  handleShareConversationRef.current = handleShareConversation;
-
-  useEffect(() => {
-    if (shareChatSignal > 0 && shareChatSignal !== lastHandledShareSignalRef.current) {
-      lastHandledShareSignalRef.current = shareChatSignal;
-      const cur = selectedConvRef.current;
-      if (cur?.id && !isPreviewRuntime()) {
-        setShareAccessTarget({
-          resourceType: 'conversation',
-          resourceId: cur.id,
-          title: cur.title || (isRu ? 'Чат с Webbee' : 'Webbee Chat'),
-          access: cur.access ?? null,
-          ownerId: cur.owner_id ?? null,
-          ownerLabel: cur.owner_label ?? null,
-          myRole: cur.my_role ?? null,
-          myRight: cur.my_right ?? null,
-          shared: Boolean(cur.shared),
-        });
-      } else {
-        void handleShareConversationRef.current();
-      }
-    }
-  }, [shareChatSignal, isRu]);
-
-  const handleSpeakMessage = useCallback(
-    async (msgId: string, text: string) => {
-      // Unlock iOS WKWebView AudioContext synchronously on user gesture before awaiting TTS
-      mobileAudioPlayer.unlock();
-      if (speakingMsgId === msgId) {
-        mobileAudioPlayer.stop();
-        audioElRef.current?.pause();
-        setSpeakingMsgId(null);
-        return;
-      }
-      mobileAudioPlayer.stop();
-      audioElRef.current?.pause();
-      const speakable = sanitizeSpeakText(text);
-      if (!speakable) {
-        setSpeakingMsgId(null);
-        return;
-      }
-      try {
-        setSpeakingMsgId(msgId);
-
-        if (isTauriEnvironment()) {
-          const res = await invokeCommand<{ audio_base64?: string; content_type?: string }>(
-            'voice_speak',
-            {
-              message_id: msgId.startsWith('local_') ? undefined : msgId,
-              text: speakable,
-              voice: voicePref.voice,
-            }
-          );
-          if (!res?.audio_base64) {
-            setSpeakingMsgId(null);
-            return;
-          }
-          const mime = res.content_type || 'audio/mpeg';
-          await mobileAudioPlayer.playBase64(res.audio_base64, mime);
-          setSpeakingMsgId(null);
-          return;
-        }
-
-        const res = await api.speakText({
-          message_id: msgId.startsWith('local_') ? undefined : msgId,
-          text: speakable,
-          voice: voicePref.voice,
-        });
-        const b64 = await blobToBase64(res.audio_blob);
-        if (!b64) {
-          setSpeakingMsgId(null);
-          return;
-        }
-        await mobileAudioPlayer.playBase64(b64, res.content_type || 'audio/mpeg');
-        setSpeakingMsgId(null);
-      } catch (err) {
-        setSpeakingMsgId(null);
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [speakingMsgId, voicePref.voice]
-  );
-
-  const handleCycleVoicePref = async () => {
-    const order: Array<'off' | 'when_spoken' | 'always'> = ['off', 'when_spoken', 'always'];
-    const idx = order.indexOf(voicePref.reply_mode as 'off' | 'when_spoken' | 'always');
-    const nextMode = order[(idx + 1) % order.length];
-    setVoicePref((prev) => ({ ...prev, reply_mode: nextMode }));
-    try {
-      await invokeCommand('voice_set_reply_pref', {
-        reply_mode: nextMode,
-        voice: voicePref.voice,
-      });
-    } catch {
-      // Keep local toggle responsive even if offline
-    }
-  };
-
-  const handleSendText = useCallback(
-    async (rawText: string, attachments?: Array<{ name: string; size?: number; type?: string }>, usedVoiceInput = false) => {
-      const text = rawText.trim();
-      const readyAttachments: ChatAttachmentRef[] = uploadedAttachments
-        .filter((a) => a.status === 'ready' && Boolean(a.file_id))
-        .map((a) => ({
-          file_id: a.file_id,
-          name: a.name,
-          mime_type: a.mime_type,
-          size: a.size,
-        }));
-      if (hasPendingUploads) {
-        setError(t('chat.attach_waiting'));
-        return;
-      }
-      if (selectedConv && !hasCapability(selectedConv, 'write', currentUserId)) {
-        const owner = resolveResourceAccess(selectedConv, currentUserId).owner_label;
-        setError(
-          isRu
-            ? owner
-              ? `Только просмотр · ${owner}`
-              : 'Только просмотр: нет права на отправку сообщений'
-            : owner
-              ? `View only · ${owner}`
-              : 'View only: you do not have permission to send messages'
-        );
-        return;
-      }
-      if (!text && readyAttachments.length === 0 && (!attachments || attachments.length === 0)) return;
-      if (sending) return;
-
-      setError(null);
-      setSending(true);
-      setTypingPhase('context');
-      setStreamingText('');
-      setLiveActions([]);
-      setLiveActivityEntries([]);
-      setLastTurnChips([]);
-      setTurnCreditsUsed(null);
-
-      const fallbackAttachNames = readyAttachments.length > 0
-        ? readyAttachments.map((a) => a.name).join(', ')
-        : attachments?.map((a) => a.name).join(', ') ?? '';
-      const outboundText = `${text || (readyAttachments.length > 0 ? `[Attached: ${fallbackAttachNames}]` : '')}`.trim();
-
-      const displayAttachments = readyAttachments.length > 0
-        ? `\n\n📎 ${readyAttachments.map((a) => a.name).join(', ')}`
-        : '';
-      const clientMsgId = createClientMsgId();
-      const optimisticUserMsg: ConversationMessage = {
-        id: `local_${clientMsgId}`,
-        client_msg_id: clientMsgId,
-        role: 'user',
-        content: `${text}${displayAttachments}`.trim() || fallbackAttachNames,
-        created_at: new Date().toISOString(),
-        surface: clientSurface,
-        optimistic_state: 'pending',
-      };
-      setMessages((prev) => mergeMessagesCanonical(prev, [optimisticUserMsg]));
-
-      let unlisten: (() => void) | null = null;
-      let resolvedConvId: string | null = null;
-      let resolvedOwnerId: string | null = null;
-
-      try {
-        let conv = selectedConv;
-        if (!conv || isDraftConversationId(conv.id)) {
-          const draftId = conv && isDraftConversationId(conv.id) ? conv.id : null;
-          conv = await handleCreateNewChat(
-            text.slice(0, 48) || fallbackAttachNames.slice(0, 48) || (isMobileSurface ? 'Webbee Mobile Chat' : 'Webbee Desktop Chat'),
-            conv?.project_id ?? undefined,
-            true,
-            draftId
-          );
-        }
-        if (!conv?.id) {
-          throw new Error('Could not resolve active conversation');
-        }
-        resolvedConvId = conv.id;
-
-        const sendAttachments = readyAttachments.length > 0 ? readyAttachments.slice(0, 20) : undefined;
-        const voiceModeParam = usedVoiceInput ? ('live' as const) : undefined;
-        const crossAccountOwnerId = resolveThreadOwnerId(conv);
-        resolvedOwnerId = crossAccountOwnerId ?? null;
-
-        // Write-through optimistic bubble + outbox entry to Local-First SQLite before network send
-        void localStore.upsertMessages(conv.id, [optimisticUserMsg], crossAccountOwnerId);
-        void localStore.enqueueOutbox({
-          client_msg_id: clientMsgId,
-          conversation_id: conv.id,
-          owner_id: crossAccountOwnerId ?? '',
-          text: outboundText,
-          attachments: sendAttachments ?? null,
-          status: 'sending',
-          attempts: 1,
-          last_error: null,
-        });
-
-        const sendRes = isTauriEnvironment()
-          ? await invokeCommand<ChatSendResponse>('chat_send_message', {
-              text: outboundText,
-              conversation_id: conv.id,
-              client_msg_id: clientMsgId,
-              attachments: sendAttachments,
-              ...(crossAccountOwnerId ? { owner_id: crossAccountOwnerId } : {}),
-              ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
-            })
-          : await api.sendChatMessage({
-              text: outboundText,
-              conversation_id: conv.id,
-              client_msg_id: clientMsgId,
-              attachments: sendAttachments,
-              ...(crossAccountOwnerId ? { owner_id: crossAccountOwnerId } : {}),
-              ...(voiceModeParam ? { voice_mode: voiceModeParam } : {}),
-            });
-
-        if (!sendRes.ok || !sendRes.assistant_message_id) {
-          throw new Error((sendRes as { error?: string }).error || 'Failed to send message');
-        }
-
-        // Reconcile optimistic user message with server id + user_seq and remove from outbox
-        void localStore.removeOutbox(clientMsgId);
-        const serverUserId = sendRes.user_message_id || sendRes.message_id || optimisticUserMsg.id;
-        const reconciledUserMsg: ConversationMessage = {
-          ...optimisticUserMsg,
-          id: serverUserId,
-          client_msg_id: sendRes.client_msg_id || clientMsgId,
-          seq: typeof sendRes.user_seq === 'number' ? sendRes.user_seq : optimisticUserMsg.seq ?? null,
-          optimistic_state: 'sent',
-        };
-        setMessages((prev) => mergeMessagesCanonical(prev, [reconciledUserMsg]));
-        void localStore.upsertMessages(conv.id, [reconciledUserMsg], crossAccountOwnerId);
-
-        if (readyAttachments.length > 0) {
-          for (const att of uploadedAttachments) {
-            revokeAttachmentPreviewUrl(att.previewUrl);
-          }
-          setUploadedAttachments([]);
-          setUploadStatuses({});
-          setAttachOpen(false);
-          setUploadRevision((r) => r + 1);
-        }
-
-        const asstId = sendRes.assistant_message_id;
-        setActiveAssistantMsgId(asstId);
-        setActiveWorkflowId(sendRes.workflow_id || null);
-
-        startWebbeeLiveTurn({
-          conversationId: conv.id,
-          task: outboundText || conv.title || '',
-          isRu,
-        });
-
-        let accumulated = '';
-        let resolved = false;
-        let draftingMarked = false;
-        const turnTools: TurnActionItem[] = [];
-        let turnActivity: ActivityGroupEntry[] = [];
-
-        const recordStreamEvent = (eventName: string, data: Record<string, unknown>) => {
-          ingestWebbeeTurnEvent(eventName, data, { conversationId: conv!.id, isRu });
-          const parsed = parseTurnStreamEvent(eventName, data);
-          if (parsed.phase) {
-            setTypingPhase(parsed.phase);
-          }
-          const { next: nextEntries } = applyParsedTurnEvent(turnActivity, parsed);
-          if (nextEntries !== turnActivity) {
-            turnActivity = nextEntries;
-            setLiveActivityEntries(turnActivity);
-          }
-          if (parsed.toolUpdate) {
-            const existingIdx = turnTools.findIndex((a) => a.tool === parsed.toolUpdate!.tool && a.ok === undefined);
-            if (existingIdx >= 0) {
-              turnTools[existingIdx] = {
-                ...turnTools[existingIdx],
-                ok: parsed.toolUpdate.ok ?? turnTools[existingIdx].ok,
-                summary: parsed.toolUpdate.summary ?? turnTools[existingIdx].summary,
-              };
-            } else {
-              turnTools.push({
-                id: parsed.toolUpdate.id || `${Date.now()}_${turnTools.length}`,
-                tool: parsed.toolUpdate.tool,
-                ok: parsed.toolUpdate.ok,
-                summary: parsed.toolUpdate.summary,
-              });
-            }
-            setLiveActions([...turnTools]);
-          }
-        };
-
-        const finalizeTurn = async (finalContent?: string, credits?: number | null) => {
-          if (resolved) return;
-          resolved = true;
-          finishWebbeeLiveTurn();
-          unlisten?.();
-          if (pollTimerRef.current) {
-            clearTimeout(pollTimerRef.current);
-            pollTimerRef.current = null;
-          }
-          const finalText = (finalContent ?? accumulated).trim();
-          const capturedGuideLines = turnActivity
-            .filter((entry) => entry.kind === 'guide' && entry.text?.trim())
-            .map((entry) => entry.text!.trim());
-          if (finalText) {
-            const assistantMsg: ConversationMessage = {
-              id: asstId,
-              role: 'assistant',
-              content: finalText,
-              created_at: new Date().toISOString(),
-              surface: clientSurface,
-              seq: typeof sendRes.assistant_seq === 'number' ? sendRes.assistant_seq : null,
-              optimistic_state: 'sent',
-              ...(capturedGuideLines.length > 0 ? { guide: capturedGuideLines } : {}),
-            };
-            setMessages((prev) => mergeMessagesCanonical(prev, [assistantMsg]));
-            void localStore.upsertMessages(conv!.id, [assistantMsg], conv!.owner_id ?? null);
-          }
-          if (turnTools.length > 0) {
-            setLastTurnActions([...turnTools]);
-          }
-          if (turnActivity.length > 0) {
-            const finalizedEntries = turnActivity.map((entry) =>
-              entry.kind === 'tool' && entry.ok === undefined ? { ...entry, ok: true } : entry
-            );
-            setTurnActivityByMsgId((prev) => ({ ...prev, [asstId]: finalizedEntries }));
-          }
-          if (typeof credits === 'number') {
-            setTurnCreditsUsed(credits);
-          }
-          setStreamingText('');
-          setLiveActivityEntries([]);
-          setTypingPhase(null);
-          setSending(false);
-          setActiveAssistantMsgId(null);
-          setActiveWorkflowId(null);
-
-          await loadMessages(conv!.id, conv!.owner_id ?? null, true);
-
-          const willAutoSpeak = Boolean(
-            finalText &&
-              (voicePref.reply_mode === 'always' ||
-                (voicePref.reply_mode === 'when_spoken' && usedVoiceInput))
-          );
-          if (willAutoSpeak) {
-            handleSpeakMessage(asstId, finalText).catch(() => {});
-          } else if (finalText) {
-            void notifyWebbeeAttention({
-              kind: 'reply',
-              preview: finalText,
-              settings: notificationSettingsRef.current,
-              isRu,
-            });
-          }
-        };
-
-        if (isTauriEnvironment()) {
-          let cursor = '0-0';
-          unlisten = await listenEvent<SseStreamEventPayload>('chat_stream_event', (evt) => {
-            if (evt.assistant_message_id && evt.assistant_message_id !== asstId) return;
-            if (evt.id && /^[0-9]+-[0-9]+$/.test(evt.id)) {
-              cursor = evt.id;
-            }
-            const data = evt.data || {};
-            const evName = evt.event || '';
-            if (evName === 'token') {
-              const delta = String(data.delta || data.text || '');
-              if (delta) {
-                if (!draftingMarked) {
-                  draftingMarked = true;
-                  updateWebbeeLivePhase(
-                    'drafting',
-                    isRu ? 'Пишет ответ…' : 'Drafting reply…',
-                    { conversationId: conv!.id, isRu }
-                  );
-                }
-                accumulated += delta;
-                setStreamingText(accumulated);
-              }
-            } else if (evName === 'done') {
-              const donePersisted = extractPersistedMessageActivity({
-                id: asstId,
-                guide: Array.isArray(data.guide)
-                  ? (data.guide as string[])
-                  : typeof data.guide === 'string'
-                    ? [data.guide]
-                    : undefined,
-                metadata: (data._action_meta as Record<string, unknown>) || undefined,
-              });
-              if (donePersisted.length > 0) {
-                turnActivity = mergeActivityEntries(turnActivity, donePersisted);
-              }
-              const fnList = Array.isArray(data._functions_called)
-                ? (data._functions_called as unknown[])
-                : [];
-              for (const fn of fnList) {
-                const name = typeof fn === 'string' ? fn : String((fn as { name?: string })?.name || 'action');
-                if (!turnTools.some((a) => a.tool === name)) {
-                  turnTools.push({ id: `fn_${turnTools.length}`, tool: name, ok: true });
-                }
-                if (!turnActivity.some((e) => e.kind === 'tool' && e.tool === name)) {
-                  turnActivity = [
-                    ...turnActivity,
-                    { id: `fn_act_${turnActivity.length}`, kind: 'tool', tool: name, ok: true },
-                  ];
-                }
-              }
-              const meta = (data._action_meta as Record<string, unknown>) || {};
-              const credits =
-                typeof meta.credits === 'number'
-                  ? meta.credits
-                  : typeof data.credits === 'number'
-                    ? data.credits
-                    : null;
-              const doneChips = normalizeStructuredChips(
-                data.next_steps ?? data.suggestions ?? data.chips ?? meta.next_steps ?? meta.suggestions
-              );
-              if (doneChips.length > 0) {
-                setLastTurnChips(doneChips);
-              }
-              const content = typeof data.content === 'string' ? data.content : accumulated;
-              finalizeTurn(content, credits);
-            } else if (evName === 'error') {
-              setError(String(data.error || 'Stream error'));
-              finalizeTurn(accumulated);
-            } else if (evName === 'stream_closed' && !resolved) {
-              // Fallback poll if stream closed without done
-              invokeCommand<{ text?: string; content?: string; done?: boolean; guide?: string[] | string }>(
-                'chat_poll_turn_live',
-                {
-                  assistant_message_id: asstId,
-                  after: cursor,
-                }
-              )
-                .then((p) => {
-                  const pollGuides = extractPersistedMessageActivity({
-                    id: asstId,
-                    guide: Array.isArray(p?.guide)
-                      ? p.guide
-                      : typeof p?.guide === 'string'
-                        ? [p.guide]
-                        : undefined,
-                  });
-                  if (pollGuides.length > 0) {
-                    turnActivity = mergeActivityEntries(turnActivity, pollGuides);
-                  }
-                  return finalizeTurn(p?.text || p?.content || accumulated);
-                })
-                .catch(() => finalizeTurn(accumulated));
-            } else if (evName) {
-              recordStreamEvent(evName, data);
-            }
-          });
-
-          await invokeCommand('chat_start_turn_stream', {
-            assistant_message_id: asstId,
-            after: '0-0',
-          });
-        } else {
-          const controller = new AbortController();
-          streamAbortRef.current = controller;
-          await api.streamChatTurn(asstId, {
-            signal: controller.signal,
-            onEvent: (evt) => {
-              const data = evt.data || {};
-              const evName = evt.event || '';
-              if (evName === 'token') {
-                const delta = String(data.delta || data.text || '');
-                if (delta) {
-                  if (!draftingMarked) {
-                    draftingMarked = true;
-                    updateWebbeeLivePhase(
-                      'drafting',
-                      isRu ? 'Пишет ответ…' : 'Drafting reply…',
-                      { conversationId: conv!.id, isRu }
-                    );
-                  }
-                  accumulated += delta;
-                  setStreamingText(accumulated);
-                }
-              } else if (evName === 'done') {
-                const donePersisted = extractPersistedMessageActivity({
-                  id: asstId,
-                  guide: Array.isArray(data.guide)
-                    ? (data.guide as string[])
-                    : typeof data.guide === 'string'
-                      ? [data.guide]
-                      : undefined,
-                  metadata: (data._action_meta as Record<string, unknown>) || undefined,
-                });
-                if (donePersisted.length > 0) {
-                  turnActivity = mergeActivityEntries(turnActivity, donePersisted);
-                }
-                const fnList = Array.isArray(data._functions_called)
-                  ? (data._functions_called as unknown[])
-                  : [];
-                for (const fn of fnList) {
-                  const name = typeof fn === 'string' ? fn : String((fn as { name?: string })?.name || 'action');
-                  if (!turnActivity.some((e) => e.kind === 'tool' && e.tool === name)) {
-                    turnActivity = [
-                      ...turnActivity,
-                      { id: `fn_act_${turnActivity.length}`, kind: 'tool', tool: name, ok: true },
-                    ];
-                  }
-                }
-                const doneChips = normalizeStructuredChips(
-                  data.next_steps ?? data.suggestions ?? data.chips
-                );
-                if (doneChips.length > 0) {
-                  setLastTurnChips(doneChips);
-                }
-                const content = typeof data.content === 'string' ? data.content : accumulated;
-                finalizeTurn(content, null);
-              } else if (evName === 'error') {
-                setError(String(data.error || 'Stream error'));
-                finalizeTurn(accumulated);
-              } else if (evName) {
-                recordStreamEvent(evName, data);
-              }
-            },
-            onError: (err) => {
-              setError(err.message);
-              finalizeTurn(accumulated);
-            },
-            onDone: () => {
-              if (!resolved) finalizeTurn(accumulated);
-            },
-          });
-        }
-      } catch (err) {
-        unlisten?.();
-        const errMsg = err instanceof Error ? err.message : String(err);
-        void localStore.updateOutboxStatus(clientMsgId, 'failed', errMsg, false);
-        const failedUserMsg: ConversationMessage = {
-          ...optimisticUserMsg,
-          optimistic_state: 'failed',
-        };
-        setMessages((prev) => mergeMessagesCanonical(prev, [failedUserMsg]));
-        if (resolvedConvId) {
-          void localStore.upsertMessages(resolvedConvId, [failedUserMsg], resolvedOwnerId);
-        }
-        setError(errMsg);
-        finishWebbeeLiveTurn({ error: errMsg, isRu });
-        setSending(false);
-        setTypingPhase(null);
-        setActiveAssistantMsgId(null);
-        setActiveWorkflowId(null);
-      }
-    },
-    [
-      sending,
-      hasPendingUploads,
-      uploadedAttachments,
-      selectedConv,
-      handleCreateNewChat,
-      loadMessages,
-      voicePref.reply_mode,
-      handleSpeakMessage,
-      isRu,
-      t,
-    ]
-  );
-
-  const handleStopTurn = async () => {
-    streamAbortRef.current?.abort();
-    finishWebbeeLiveTurn();
-    try {
-      await invokeCommand('chat_stop_turn_stream', {
-        assistant_message_id: activeAssistantMsgId || undefined,
-      });
-      await invokeCommand('chat_stop_turn', {
-        assistant_message_id: activeAssistantMsgId || undefined,
-        workflow_id: activeWorkflowId || undefined,
-        conversation_id: selectedConv?.id || undefined,
-      });
-    } catch {
-      // ignore stop errors
-    } finally {
-      setSending(false);
-      setTypingPhase(null);
-    }
-  };
+  const {
+    handleSpeakMessage,
+    handleCycleVoicePref,
+    handleSendText,
+    handleStopTurn,
+  } = useConversationTurnSend({
+    currentUserId,
+    clientSurface,
+    isMobileSurface,
+    isRu,
+    t,
+    selectedConv,
+    sending,
+    setSending,
+    hasPendingUploads,
+    uploadedAttachments,
+    onClearSentAttachments,
+    voicePref,
+    setVoicePref,
+    speakingMsgId,
+    setSpeakingMsgId,
+    audioElRef,
+    streamAbortRef,
+    pollTimerRef,
+    notificationSettingsRef,
+    activeAssistantMsgId,
+    setActiveAssistantMsgId,
+    activeWorkflowId,
+    setActiveWorkflowId,
+    setMessages,
+    setError,
+    setTypingPhase,
+    setStreamingText,
+    setLiveActions,
+    setLiveActivityEntries,
+    setTurnActivityByMsgId,
+    setLastTurnActions,
+    setLastTurnChips,
+    setTurnCreditsUsed,
+    handleCreateNewChat,
+    resolveThreadOwnerId,
+    loadMessages,
+  });
 
   const {
     recording,
@@ -3839,151 +1854,45 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
         )}
       </div>
 
-      {/* Unified Shared With Me Sheet (GET /v1/shared-with-me + accept/decline/open) */}
-      <MobileSharedWithMeSheet
-        open={sharedWithMeOpen}
+      <ConversationOverlays
         isRu={isRu}
-        onClose={() => setSharedWithMeOpen(false)}
-        onChanged={() => {
-          void loadCloudShares();
-          void loadConversations();
-          _onRefreshLiveAgents?.();
-        }}
-        onOpenResource={(item: SharedWithMeItem) => {
-          setSharedWithMeOpen(false);
-          if (item.resource_type === 'conversation') {
-            const existing = conversations.find((c) => c.id === item.resource_id);
-            if (existing) {
-              setSelectedAgentId(null);
-              setSelectedConv(existing);
-            } else {
-              void loadConversations(item.resource_id);
-            }
-          } else if (item.resource_type === 'project') {
-            const proj = projectsState.projects.find((p) => p.id === item.resource_id);
-            if (proj) {
-              setSelectedProjectId(proj.id);
-              setProjectFilesTarget(proj);
-            } else {
-              setSelectedProjectId(item.resource_id);
-              setDrawerOpen(true);
-            }
-          } else if (item.resource_type === 'agent') {
-            const ag = realLiveAgents.find(
-              (a) => a.id === item.resource_id || a.conversation_id === item.resource_id
-            );
-            if (ag) {
-              handleSelectSidebarAgent(ag);
-            } else {
-              _onRefreshLiveAgents?.();
-            }
-          } else if (item.resource_type === 'file') {
-            void (async () => {
-              try {
-                const { fetchFileContent } = await import('../../lib/files');
-                const dl = await fetchFileContent(item.resource_id, {
-                  ownerId: item.owner_id,
-                });
-                if (!dl.ok || !dl.blob) {
-                  setError(dl.error || (isRu ? 'Не удалось открыть файл' : 'Failed to open file'));
-                  return;
-                }
-                const url = URL.createObjectURL(dl.blob);
-                window.open(url, '_blank', 'noopener,noreferrer');
-                setTimeout(() => URL.revokeObjectURL(url), 60_000);
-              } catch (err) {
-                setError(err instanceof Error ? err.message : String(err));
-              }
-            })();
-          }
-        }}
-      />
-
-      {/* Mobile Project Files Sheet (GET /v1/files + /v1/projects/{pid}/sources* with owner_id) */}
-      <MobileProjectFilesSheet
-        open={Boolean(projectFilesTarget)}
-        project={projectFilesTarget}
-        isRu={isRu}
-        onClose={() => setProjectFilesTarget(null)}
-        onShareFile={(file) => {
-          setProjectFilesTarget(null);
-          setShareAccessTarget({
-            resourceType: 'file',
-            resourceId: file.file_id,
-            title: file.filename || file.name || file.file_id,
-            access: file.access ?? null,
-            ownerId: file.owner_id ?? projectFilesTarget?.owner_id ?? null,
-            ownerLabel: file.owner_label ?? projectFilesTarget?.owner_label ?? null,
-            shared: Boolean(file.access && file.access.kind !== 'own'),
-          });
-        }}
-      />
-
-      {/* Centralized Sharing & Access Sheet (view who has access, grant/update/revoke, create share link) */}
-      <MobileShareAccessSheet
-        open={Boolean(shareAccessTarget)}
-        target={shareAccessTarget}
-        isRu={isRu}
-        liveAgents={realLiveAgents}
-        onClose={() => setShareAccessTarget(null)}
-        onChanged={() => {
-          void loadCloudShares();
-          void loadProjectMemberCounts(projectsStateRef.current.projects);
-          void loadConversations();
-        }}
-        onExportTranscript={
-          shareAccessTarget?.resourceType === 'conversation'
-            ? () => {
-                setShareAccessTarget(null);
-                void handleShareConversation();
-              }
-            : undefined
-        }
-      />
-
-      {/* Full-width Share Chat Transcript Export Sheet */}
-      <ShareChatSheet
-        open={shareSheetState.open}
-        title={shareSheetState.title}
-        messages={shareSheetState.messages}
-        loading={shareSheetState.loading}
-        isRu={isRu}
-        onClose={() => setShareSheetState((prev) => ({ ...prev, open: false }))}
-        onShared={handleShareSheetComplete}
-      />
-
-      {/* Canonical New Project Dialog (1:1 with Webbee Desktop) */}
-      <NewProjectDialog
-        open={creatingProject}
-        needsFolder={false}
-        onClose={() => setCreatingProject(false)}
-        onCreate={(name) => handleCreateProjectByName(name)}
-      />
-
-      {/* Share Feedback Toast */}
-      {shareToast && (
-        <div
-          data-testid="chat-share-toast"
-          role="status"
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 rounded-full border border-[var(--imp-color-primary)]/40 bg-panel px-4 py-1.5 text-xs font-medium text-body shadow-xl"
-        >
-          {shareToast}
-        </div>
-      )}
-
-      {/* Telegram Quick Connect Modal (1-to-1 with Panel /v1/connectors/telegram/*) */}
-      <TelegramConnectModal
-        open={telegramModalOpen}
-        isRu={isRu}
-        linked={Boolean(telegramLinked)}
-        busy={telegramBusy}
-        error={telegramError}
-        deepLink={telegramDeepLink}
-        copied={telegramCopied}
-        onClose={() => setTelegramModalOpen(false)}
-        onConnect={() => void handleConnectTelegram()}
-        onUnlink={() => void handleUnlinkTelegram()}
-        onCopyDeepLink={handleCopyTelegramLink}
+        conversations={conversations}
+        projects={projectsState.projects}
+        realLiveAgents={realLiveAgents}
+        sharedWithMeOpen={sharedWithMeOpen}
+        setSharedWithMeOpen={setSharedWithMeOpen}
+        projectFilesTarget={projectFilesTarget}
+        setProjectFilesTarget={setProjectFilesTarget}
+        shareAccessTarget={shareAccessTarget}
+        setShareAccessTarget={setShareAccessTarget}
+        shareSheetState={shareSheetState}
+        onCloseShareSheet={() => setShareSheetState((prev) => ({ ...prev, open: false }))}
+        onShareSheetComplete={handleShareSheetComplete}
+        creatingProject={creatingProject}
+        setCreatingProject={setCreatingProject}
+        onCreateProjectByName={handleCreateProjectByName}
+        shareToast={shareToast}
+        telegramModalOpen={telegramModalOpen}
+        setTelegramModalOpen={setTelegramModalOpen}
+        telegramLinked={Boolean(telegramLinked)}
+        telegramBusy={telegramBusy}
+        telegramError={telegramError}
+        telegramDeepLink={telegramDeepLink}
+        telegramCopied={telegramCopied}
+        onConnectTelegram={() => void handleConnectTelegram()}
+        onUnlinkTelegram={() => void handleUnlinkTelegram()}
+        onCopyTelegramLink={handleCopyTelegramLink}
+        setSelectedAgentId={setSelectedAgentId}
+        setSelectedConv={setSelectedConv}
+        setSelectedProjectId={setSelectedProjectId}
+        setDrawerOpen={setDrawerOpen}
+        setError={setError}
+        loadConversations={loadConversations}
+        loadCloudShares={loadCloudShares}
+        loadProjectMemberCounts={loadProjectMemberCounts}
+        onRefreshLiveAgents={_onRefreshLiveAgents}
+        onSelectSidebarAgent={handleSelectSidebarAgent}
+        onExportConversationTranscript={() => void handleShareConversation()}
       />
     </div>
   );

@@ -11,8 +11,12 @@ import { sanitizeExternalHttpsUrl } from './extUrlSafety';
 import {
   extractBatchCallResponses,
   getCachedExtPanel,
+  getCachedExtViewSpec,
+  resolveViewSpecSlots,
   runDeduplicatedExtPrefetch,
   setCachedExtPanel,
+  setCachedExtViewSpec,
+  touchCachedExtViewSpec,
 } from './extPanelCache';
 
 export interface ExtensionRuntimeMeta {
@@ -53,26 +57,47 @@ function normalizePanelSlot(raw: unknown): ExtensionPanelSlotConfig | undefined 
   };
 }
 
-export function normalizeExtensionUiManifest(raw: unknown): ExtensionUiManifest | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const obj = raw as Record<string, unknown>;
-  const rawPanels = obj.panels;
-  if (!rawPanels || typeof rawPanels !== 'object') return undefined;
-  const panelsObj = rawPanels as Record<string, unknown>;
-  const panels: NonNullable<ExtensionUiManifest['panels']> = {};
-  let hasAny = false;
-  for (const [slot, cfg] of Object.entries(panelsObj)) {
-    const parsed = normalizePanelSlot(cfg);
-    if (parsed) {
-      panels[slot] = parsed;
-      hasAny = true;
+export function normalizeExtensionUiManifest(
+  raw: unknown,
+  topLevelFallback?: unknown
+): ExtensionUiManifest | undefined {
+  const candidates: Array<Record<string, unknown>> = [];
+  if (raw && typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    candidates.push(rec);
+    if (rec.ui && typeof rec.ui === 'object') {
+      candidates.push(rec.ui as Record<string, unknown>);
     }
   }
-  if (!hasAny) return undefined;
-  return {
-    panels,
-    refresh: typeof obj.refresh === 'string' ? obj.refresh : undefined,
-  };
+  if (topLevelFallback && typeof topLevelFallback === 'object') {
+    const fallbackRec = topLevelFallback as Record<string, unknown>;
+    candidates.push(fallbackRec);
+    if (fallbackRec.manifest && typeof fallbackRec.manifest === 'object') {
+      candidates.push(fallbackRec.manifest as Record<string, unknown>);
+    }
+  }
+
+  for (const obj of candidates) {
+    const rawPanels = obj.panels;
+    if (!rawPanels || typeof rawPanels !== 'object') continue;
+    const panelsObj = rawPanels as Record<string, unknown>;
+    const panels: NonNullable<ExtensionUiManifest['panels']> = {};
+    let hasAny = false;
+    for (const [slot, cfg] of Object.entries(panelsObj)) {
+      const parsed = normalizePanelSlot(cfg);
+      if (parsed) {
+        panels[slot] = parsed;
+        hasAny = true;
+      }
+    }
+    if (hasAny) {
+      return {
+        panels,
+        refresh: typeof obj.refresh === 'string' ? obj.refresh : undefined,
+      };
+    }
+  }
+  return undefined;
 }
 
 function normalizeTools(raw: unknown): MarketplaceToolInfo[] {
@@ -157,7 +182,7 @@ export async function fetchInstalledExtensionMetaMap(
       category: typeof item.category === 'string' ? item.category : undefined,
       version: typeof item.version === 'string' ? item.version : undefined,
       enabled: item.enabled !== false && item.disabled !== true,
-      ui: normalizeExtensionUiManifest(item.ui),
+      ui: normalizeExtensionUiManifest(item.ui, item),
       tools: normalizeTools(item.tools),
     });
   }
@@ -253,7 +278,10 @@ export function extractActionRedirectUrl(res: Record<string, unknown> | null | u
 
 /**
  * 0ms SWR prewarm for an installed extension (triggered on touch/hover/focus of an AppCard).
- * Uses strictly mounted Auth Gateway routes (`/v1/extensions/{app_id}/batch` with `/call` fallback).
+ * Strictly ViewSpec-first: probes `GET /v1/extensions/{ext_id}/view-spec` with ETag/If-None-Match
+ * and skips waking extension workers when `has_view_spec` is true (`ui_mode === 'view_spec'`).
+ * Falls back to mounted legacy panel routes (`/v1/extensions/{app_id}/batch` -> `/call`) only
+ * for extensions without Zero-Worker ViewSpec.
  */
 export function prefetchExtensionApp(
   appId: string,
@@ -265,6 +293,49 @@ export function prefetchExtensionApp(
   const ownerId = opts?.ownerId ?? opts?.userId ?? null;
   const dedupKey = `${ownerId || 'anon'}::${cleanId.toLowerCase()}`;
   return runDeduplicatedExtPrefetch(dedupKey, async () => {
+    // 1. Zero-Worker ViewSpec-first prewarm with ETag/304 conditional revalidation
+    const cachedSpec = getCachedExtViewSpec(cleanId, { ownerId });
+    if (cachedSpec?.fresh) {
+      if (cachedSpec.response.has_view_spec && cachedSpec.response.ui_mode === 'view_spec') {
+        const slots = resolveViewSpecSlots(cachedSpec.response);
+        if (slots.left || slots.center || slots.right) {
+          return;
+        }
+      }
+    } else {
+      try {
+        const specRes = await api.getExtensionViewSpec(cleanId, {
+          ifNoneMatch: cachedSpec?.etag || undefined,
+          silent: true,
+        });
+        if (specRes.not_modified) {
+          const refreshed = touchCachedExtViewSpec(cleanId, specRes.etag, { ownerId });
+          if (refreshed?.has_view_spec && refreshed.ui_mode === 'view_spec') {
+            const slots = resolveViewSpecSlots(refreshed);
+            if (slots.left || slots.center || slots.right) {
+              return;
+            }
+          }
+        } else if (specRes.response) {
+          setCachedExtViewSpec(
+            cleanId,
+            specRes.etag || specRes.response.etag,
+            specRes.response,
+            { ownerId }
+          );
+          if (specRes.response.has_view_spec && specRes.response.ui_mode === 'view_spec') {
+            const slots = resolveViewSpecSlots(specRes.response);
+            if (slots.left || slots.center || slots.right) {
+              return;
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: fall through to legacy panel prewarm when view-spec is unavailable
+      }
+    }
+
+    // 2. Legacy Declarative UI fallback (only for extensions without Zero-Worker ViewSpec)
     const meta = await resolveExtensionRuntimeMeta(cleanId, apps);
     const resolved = resolveExtensionPanels(cleanId, meta?.ui);
     const calls: Array<{ function: string; params: Record<string, unknown> }> = [];

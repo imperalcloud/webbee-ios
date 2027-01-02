@@ -28,7 +28,12 @@ import {
   EXT_PANEL_FRESH_TTL_MS,
   EXT_PANEL_STALE_MAX_AGE_MS,
 } from '../extPanelCache';
-import { extractActionRedirectUrl } from '../extensionPanels';
+import {
+  extractActionRedirectUrl,
+  normalizeExtensionUiManifest,
+  prefetchExtensionApp,
+} from '../extensionPanels';
+import { api } from '../api';
 import * as filesModule from '../files';
 
 describe('extUrlSafety (WKWebView & Declarative UI URL contract)', () => {
@@ -366,5 +371,142 @@ describe('extPanelCache (SWR, Zero-Trust owner isolation, File Bus upload, Batch
     // Owner switch wipes ViewSpec cache (Zero-Trust)
     setExtPanelCacheOwner('user_b');
     expect(getCachedExtViewSpec('billing', { ownerId: 'user_a', now: t0 })).toBeNull();
+  });
+
+  it('normalizes legacy ui.panels and canonical top-level SDK manifest.panels', () => {
+    const nested = normalizeExtensionUiManifest({
+      panels: {
+        center: { panel_id: 'dashboard', title: 'Main' },
+      },
+      refresh: 'manual',
+    });
+    expect(nested?.panels?.center?.panel_id).toBe('dashboard');
+    expect(nested?.refresh).toBe('manual');
+
+    const topLevel = normalizeExtensionUiManifest(undefined, {
+      app_id: 'notes',
+      panels: {
+        left: { panel_id: 'sidebar', title: 'Notes' },
+        center: { panel_id: 'editor', title: 'Editor' },
+      },
+    });
+    expect(topLevel?.panels?.left?.panel_id).toBe('sidebar');
+    expect(topLevel?.panels?.center?.panel_id).toBe('editor');
+
+    const wrappedManifest = normalizeExtensionUiManifest(undefined, {
+      app_id: 'tasks',
+      manifest: {
+        panels: {
+          center: { panel_id: 'board', title: 'Tasks Board' },
+        },
+      },
+    });
+    expect(wrappedManifest?.panels?.center?.panel_id).toBe('board');
+  });
+
+  it('prefetchExtensionApp is Zero-Worker ViewSpec-first with ETag/304 and skips worker /call when has_view_spec is true', async () => {
+    clearExtPanelCache();
+    setExtPanelCacheOwner('user_a');
+
+    const centerSpec = {
+      schema_version: 1 as const,
+      view_id: 'notes-main',
+      title: 'Notes',
+      layout: 'list' as const,
+      blocks: [],
+    };
+    const getViewSpecSpy = vi.spyOn(api, 'getExtensionViewSpec').mockResolvedValueOnce({
+      not_modified: false,
+      app_id: 'notes',
+      etag: '"vs-notes-1"',
+      response: {
+        app_id: 'notes',
+        etag: '"vs-notes-1"',
+        has_view_spec: true,
+        ui_mode: 'view_spec',
+        slots: ['center'],
+        view_spec: centerSpec,
+        views: { center: centerSpec },
+      },
+    });
+    const callExtSpy = vi.spyOn(api, 'callExtension');
+    const callBatchSpy = vi.spyOn(api, 'callExtensionBatch');
+
+    const apps = [
+      {
+        app_id: 'notes',
+        name: 'Notes',
+        display_name: 'Notes',
+        short_description: '',
+        description: '',
+        category: 'system',
+        pricing_model: 'free',
+        install_count: 0,
+        total_actions: 0,
+        avg_rating: 0,
+        review_count: 0,
+        featured: false,
+        tags: [],
+        developer_id: 'sys',
+        developer_name: 'Imperal',
+        created_at: '',
+        ui: {
+          panels: {
+            center: { panel_id: 'main', title: 'Notes' },
+          },
+        },
+      },
+    ];
+
+    try {
+      // 1. First prefetch fetches GET /v1/extensions/notes/view-spec and skips worker /call & /batch
+      await prefetchExtensionApp('notes', apps, { ownerId: 'user_a' });
+      expect(getViewSpecSpy).toHaveBeenCalledTimes(1);
+      expect(getViewSpecSpy).toHaveBeenCalledWith('notes', {
+        ifNoneMatch: undefined,
+        silent: true,
+      });
+      expect(callExtSpy).not.toHaveBeenCalled();
+      expect(callBatchSpy).not.toHaveBeenCalled();
+
+      // 2. Second prefetch within fresh TTL serves directly from ViewSpec cache (0 network calls)
+      await prefetchExtensionApp('notes', apps, { ownerId: 'user_a' });
+      expect(getViewSpecSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Stale cache sends If-None-Match and refreshes TTL cleanly on 304 without waking worker
+      setCachedExtViewSpec(
+        'notes',
+        '"vs-notes-1"',
+        {
+          app_id: 'notes',
+          etag: '"vs-notes-1"',
+          has_view_spec: true,
+          ui_mode: 'view_spec',
+          slots: ['center'],
+          view_spec: centerSpec,
+          views: { center: centerSpec },
+        },
+        { ownerId: 'user_a', now: Date.now() - EXT_PANEL_FRESH_TTL_MS - 5_000 }
+      );
+      getViewSpecSpy.mockResolvedValueOnce({
+        not_modified: true,
+        app_id: 'notes',
+        etag: '"vs-notes-1"',
+        response: null,
+      });
+
+      await prefetchExtensionApp('notes', apps, { ownerId: 'user_a' });
+      expect(getViewSpecSpy).toHaveBeenCalledTimes(2);
+      expect(getViewSpecSpy).toHaveBeenLastCalledWith('notes', {
+        ifNoneMatch: '"vs-notes-1"',
+        silent: true,
+      });
+      expect(callExtSpy).not.toHaveBeenCalled();
+      expect(callBatchSpy).not.toHaveBeenCalled();
+    } finally {
+      getViewSpecSpy.mockRestore();
+      callExtSpy.mockRestore();
+      callBatchSpy.mockRestore();
+    }
   });
 });

@@ -74,7 +74,7 @@ function parseInstalledList(raw: unknown): InstalledExtensionItem[] {
         hidden: typeof item.hidden === 'boolean' ? item.hidden : undefined,
         is_hidden: typeof item.is_hidden === 'boolean' ? item.is_hidden : undefined,
         visibility: typeof item.visibility === 'string' ? item.visibility : undefined,
-        ui: normalizeExtensionUiManifest(item.ui),
+        ui: normalizeExtensionUiManifest(item.ui, item),
         tools: Array.isArray(item.tools)
           ? (item.tools as Array<Record<string, unknown>>)
               .filter((t) => t && typeof t === 'object' && typeof t.name === 'string')
