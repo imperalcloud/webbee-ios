@@ -13,13 +13,17 @@ import {
   extractBatchCallResponses,
   extractViewSpec,
   getCachedExtPanel,
+  getCachedExtViewSpec,
   invalidateExtPanelCache,
   mergeDeclarativeActionParams,
   parseNdjsonBatchLine,
   resolveSlotSkeletonHint,
+  resolveViewSpecSlots,
   runDeduplicatedExtPrefetch,
   setCachedExtPanel,
+  setCachedExtViewSpec,
   setExtPanelCacheOwner,
+  touchCachedExtViewSpec,
   uploadDeclarativeFiles,
   EXT_PANEL_FRESH_TTL_MS,
   EXT_PANEL_STALE_MAX_AGE_MS,
@@ -285,5 +289,82 @@ describe('extPanelCache (SWR, Zero-Trust owner isolation, File Bus upload, Batch
       calls += 1;
     });
     expect(calls).toBe(2);
+  });
+
+  it('caches Zero-Worker ViewSpec by owner with ETag/304 touch and resolves left/center/right slots', () => {
+    const t0 = 1_700_000_000_000;
+    const centerSpec = {
+      schema_version: 1 as const,
+      view_id: 'billing-main',
+      title: 'Billing',
+      layout: 'dashboard' as const,
+      blocks: [],
+    };
+    const rightSpec = {
+      schema_version: 1 as const,
+      view_id: 'billing-secrets',
+      title: 'Secrets',
+      layout: 'form' as const,
+      blocks: [],
+    };
+
+    const payload = {
+      app_id: 'billing',
+      etag: '"vs-etag-1"',
+      has_view_spec: true,
+      ui_mode: 'view_spec' as const,
+      slots: ['center', 'right'],
+      version: '1.0.0',
+      view_spec: centerSpec,
+      views: {
+        center: centerSpec,
+        right: rightSpec,
+      },
+    };
+
+    setCachedExtViewSpec('billing', '"vs-etag-1"', payload, { ownerId: 'user_a', now: t0 });
+
+    const fresh = getCachedExtViewSpec('billing', {
+      ownerId: 'user_a',
+      now: t0 + EXT_PANEL_FRESH_TTL_MS - 10,
+    });
+    expect(fresh?.fresh).toBe(true);
+    expect(fresh?.etag).toBe('"vs-etag-1"');
+
+    const stale = getCachedExtViewSpec('billing', {
+      ownerId: 'user_a',
+      now: t0 + EXT_PANEL_FRESH_TTL_MS + 1_000,
+    });
+    expect(stale?.stale).toBe(true);
+
+    const touched = touchCachedExtViewSpec('billing', '"vs-etag-1"', {
+      ownerId: 'user_a',
+      now: t0 + EXT_PANEL_FRESH_TTL_MS + 2_000,
+    });
+    expect(touched?.app_id).toBe('billing');
+    expect(
+      getCachedExtViewSpec('billing', {
+        ownerId: 'user_a',
+        now: t0 + EXT_PANEL_FRESH_TTL_MS + 2_500,
+      })?.fresh
+    ).toBe(true);
+
+    const slots = resolveViewSpecSlots(payload);
+    expect(slots.left).toBeNull();
+    expect(slots.center?.view_id).toBe('billing-main');
+    expect(slots.right?.view_id).toBe('billing-secrets');
+
+    // Legacy panel mode must return all-null ViewSpec slots so ExtAppView falls back cleanly
+    expect(
+      resolveViewSpecSlots({
+        ...payload,
+        has_view_spec: false,
+        ui_mode: 'legacy_panel',
+      })
+    ).toEqual({ left: null, center: null, right: null });
+
+    // Owner switch wipes ViewSpec cache (Zero-Trust)
+    setExtPanelCacheOwner('user_b');
+    expect(getCachedExtViewSpec('billing', { ownerId: 'user_a', now: t0 })).toBeNull();
   });
 });

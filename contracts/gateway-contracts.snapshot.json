@@ -2,15 +2,15 @@
   "schemaVersion": 2,
   "source": "imperal-auth-gateway OpenAPI + FastAPI route_registry + AST response/SSE/WS contracts",
   "stats": {
-    "normalizedRoutes": 473,
-    "openapiPaths": 469,
-    "registryEntries": 570,
+    "normalizedRoutes": 484,
+    "openapiPaths": 480,
+    "registryEntries": 581,
     "doorTypes": {
-      "rest": 465,
+      "rest": 476,
       "sse": 7,
       "websocket": 1
     },
-    "operationsWithResponseSchema": 343
+    "operationsWithResponseSchema": 344
   },
   "enums": {
     "voice_reply_mode": [
@@ -8738,6 +8738,38 @@
         }
       }
     },
+    "/v1/extensions/{param}/view-spec": {
+      "path": "/v1/extensions/{ext_id}/view-spec",
+      "doorType": "rest",
+      "methods": [
+        "GET"
+      ],
+      "deps": [],
+      "operations": {
+        "GET": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [
+              "app_id",
+              "etag",
+              "has_view_spec",
+              "slots",
+              "ui_mode",
+              "version",
+              "view_spec",
+              "views"
+            ],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
     "/v1/file-sources/signed/{param}": {
       "path": "/v1/file-sources/signed/{token}",
       "doorType": "rest",
@@ -11239,6 +11271,142 @@
         }
       }
     },
+    "/v1/internal/billing/wallet/hold/expire": {
+      "path": "/v1/internal/billing/wallet/hold/expire",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/wallet/hold/release": {
+      "path": "/v1/internal/billing/wallet/hold/release",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "hold_key"
+            ],
+            "properties": [
+              "hold_key",
+              "reason"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/wallet/hold/reserve": {
+      "path": "/v1/internal/billing/wallet/hold/reserve",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "amount",
+              "hold_key",
+              "user_id"
+            ],
+            "properties": [
+              "amount",
+              "app_id",
+              "hold_key",
+              "metadata",
+              "reason",
+              "ttl_seconds",
+              "turn_id",
+              "user_id"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/billing/wallet/hold/settle": {
+      "path": "/v1/internal/billing/wallet/hold/settle",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "actual_amount",
+              "hold_key"
+            ],
+            "properties": [
+              "actual_amount",
+              "hold_key",
+              "metadata",
+              "reason"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
     "/v1/internal/billing/wallet/list": {
       "path": "/v1/internal/billing/wallet/list",
       "doorType": "rest",
@@ -12815,6 +12983,213 @@
           "errorStatuses": [
             422
           ]
+        }
+      }
+    },
+    "/v1/internal/panel-sessions": {
+      "path": "/v1/internal/panel-sessions",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "session_data"
+            ],
+            "properties": [
+              "session_data",
+              "token",
+              "ttl_seconds"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "201",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/panel-sessions/revoke": {
+      "path": "/v1/internal/panel-sessions/revoke",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "token"
+            ],
+            "properties": [
+              "token"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/panel-sessions/verify": {
+      "path": "/v1/internal/panel-sessions/verify",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "token"
+            ],
+            "properties": [
+              "token"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/panel-setup-tokens": {
+      "path": "/v1/internal/panel-setup-tokens",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "access_token",
+              "email",
+              "imperial_id",
+              "pending_plan"
+            ],
+            "properties": [
+              "access_token",
+              "email",
+              "imperial_id",
+              "pending_plan",
+              "ttl_seconds"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "201",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/panel-setup-tokens/consume": {
+      "path": "/v1/internal/panel-setup-tokens/consume",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "token"
+            ],
+            "properties": [
+              "token"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
+        }
+      }
+    },
+    "/v1/internal/panel-setup-tokens/read": {
+      "path": "/v1/internal/panel-setup-tokens/read",
+      "doorType": "rest",
+      "methods": [
+        "POST"
+      ],
+      "deps": [],
+      "operations": {
+        "POST": {
+          "requestBody": {
+            "required": [
+              "token"
+            ],
+            "properties": [
+              "token"
+            ],
+            "additionalProperties": false,
+            "strict": false
+          },
+          "responseCodes": [
+            "200",
+            "422"
+          ],
+          "responseSchema": {
+            "properties": [],
+            "contentTypes": [
+              "application/json"
+            ]
+          },
+          "doorType": "rest"
         }
       }
     },

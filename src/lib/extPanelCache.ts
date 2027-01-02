@@ -6,6 +6,7 @@ import type {
   ViewSkeletonHint,
 } from '@imperal/ui-kit';
 import type { ViewSpec } from '@imperal/ui-kit/view-spec';
+import type { ExtensionViewSpecResponse } from './api/types';
 import { uploadFile, type UnifiedFileUploadOptions } from './files';
 
 export interface CachedExtPanelEntry {
@@ -27,7 +28,28 @@ export const EXT_PANEL_STALE_MAX_AGE_MS = 5 * 60_000;
 const EXT_PANEL_MAX_ENTRIES = 64;
 const SESSION_STORAGE_PREFIX = 'webbee.extPanelCache.v1:';
 
+export interface CachedExtViewSpecEntry {
+  etag: string;
+  response: ExtensionViewSpecResponse;
+  updatedAt: number;
+}
+
+export interface CachedExtViewSpecLookup {
+  etag: string;
+  response: ExtensionViewSpecResponse;
+  updatedAt: number;
+  fresh: boolean;
+  stale: boolean;
+}
+
+export interface ResolvedViewSpecSlots {
+  left: ViewSpec | null;
+  center: ViewSpec | null;
+  right: ViewSpec | null;
+}
+
 const memoryCache = new Map<string, CachedExtPanelEntry>();
+const viewSpecMemoryCache = new Map<string, CachedExtViewSpecEntry>();
 let activeOwnerId: string | null = null;
 
 function stableSerialize(value: unknown): string {
@@ -218,12 +240,129 @@ export function invalidateExtPanelCache(appId?: string, ownerId?: string | null)
       memoryCache.delete(key);
     }
   }
+  for (const key of Array.from(viewSpecMemoryCache.keys())) {
+    if (matches(key)) {
+      viewSpecMemoryCache.delete(key);
+    }
+  }
   removeSessionKeysMatching(matches);
 }
 
 export function clearExtPanelCache(): void {
   memoryCache.clear();
+  viewSpecMemoryCache.clear();
   removeSessionKeysMatching(() => true);
+}
+
+function buildExtViewSpecCacheKey(appId: string, ownerId?: string | null): string {
+  const owner = normalizeCacheOwner(ownerId ?? activeOwnerId);
+  const app = appId.trim().toLowerCase();
+  return `${owner}::${app}::__view_spec__`;
+}
+
+export function getCachedExtViewSpec(
+  appId: string,
+  opts?: { ownerId?: string | null; now?: number }
+): CachedExtViewSpecLookup | null {
+  const now = opts?.now ?? Date.now();
+  const key = buildExtViewSpecCacheKey(appId, opts?.ownerId);
+  const entry = viewSpecMemoryCache.get(key);
+  if (!entry) return null;
+  const age = now - entry.updatedAt;
+  if (age < 0 || age > EXT_PANEL_STALE_MAX_AGE_MS) {
+    viewSpecMemoryCache.delete(key);
+    return null;
+  }
+  viewSpecMemoryCache.delete(key);
+  viewSpecMemoryCache.set(key, entry);
+  const fresh = age <= EXT_PANEL_FRESH_TTL_MS;
+  return {
+    etag: entry.etag,
+    response: entry.response,
+    updatedAt: entry.updatedAt,
+    fresh,
+    stale: !fresh,
+  };
+}
+
+export function setCachedExtViewSpec(
+  appId: string,
+  etag: string,
+  response: ExtensionViewSpecResponse,
+  opts?: { ownerId?: string | null; now?: number }
+): void {
+  const key = buildExtViewSpecCacheKey(appId, opts?.ownerId);
+  const entry: CachedExtViewSpecEntry = {
+    etag: etag.trim() || response.etag || '',
+    response,
+    updatedAt: opts?.now ?? Date.now(),
+  };
+  if (viewSpecMemoryCache.has(key)) {
+    viewSpecMemoryCache.delete(key);
+  }
+  viewSpecMemoryCache.set(key, entry);
+  while (viewSpecMemoryCache.size > EXT_PANEL_MAX_ENTRIES) {
+    const oldest = viewSpecMemoryCache.keys().next().value;
+    if (!oldest) break;
+    viewSpecMemoryCache.delete(oldest);
+  }
+}
+
+export function touchCachedExtViewSpec(
+  appId: string,
+  etag?: string,
+  opts?: { ownerId?: string | null; now?: number }
+): ExtensionViewSpecResponse | null {
+  const key = buildExtViewSpecCacheKey(appId, opts?.ownerId);
+  const entry = viewSpecMemoryCache.get(key);
+  if (!entry) return null;
+  const updated: CachedExtViewSpecEntry = {
+    etag: (etag && etag.trim()) || entry.etag,
+    response: entry.response,
+    updatedAt: opts?.now ?? Date.now(),
+  };
+  viewSpecMemoryCache.delete(key);
+  viewSpecMemoryCache.set(key, updated);
+  return updated.response;
+}
+
+/**
+ * Resolves left / center / right Zero-Worker `ViewSpec` slots from a Gateway
+ * `GET /v1/extensions/{ext_id}/view-spec` response. Returns all-null slots when
+ * `ui_mode !== 'view_spec'` or `has_view_spec` is false so callers fall back to legacy panels.
+ */
+export function resolveViewSpecSlots(
+  payload: ExtensionViewSpecResponse | null | undefined
+): ResolvedViewSpecSlots {
+  if (!payload || !payload.has_view_spec || payload.ui_mode !== 'view_spec') {
+    return { left: null, center: null, right: null };
+  }
+  const views = payload.views && typeof payload.views === 'object' ? payload.views : {};
+  const pickSlot = (keys: string[]): ViewSpec | null => {
+    for (const k of keys) {
+      if (Object.prototype.hasOwnProperty.call(views, k)) {
+        const spec = extractViewSpec(views[k]);
+        if (spec) return spec;
+      }
+    }
+    return null;
+  };
+  const left = pickSlot(['left', 'sidebar']);
+  let center = pickSlot(['center', 'main', 'dashboard', 'overlay', 'primary']);
+  const right = pickSlot(['right', 'drawer', 'settings', 'inspector']);
+  if (!center && payload.view_spec) {
+    center = extractViewSpec(payload.view_spec);
+  }
+  if (!center && !left && !right) {
+    for (const rawSpec of Object.values(views)) {
+      const spec = extractViewSpec(rawSpec);
+      if (spec) {
+        center = spec;
+        break;
+      }
+    }
+  }
+  return { left, center, right };
 }
 
 /**

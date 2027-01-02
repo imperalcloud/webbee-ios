@@ -318,12 +318,21 @@ describe('Static Cross-Language Gateway Contract Guard (TS + Rust + Watch Swift)
     expect(apiTs).toContain('/reviews?per_page=');
   });
 
-  it('matches local OpenAPI dump (/tmp/imperal-gateway-openapi-live-latest.json, /tmp/imperal-gateway-openapi-live.json, or /tmp/imperal-gateway-openapi.json) for methods, queryParams, bodyRequired, and strictBodyAllowed when present', () => {
-    const dumpPath = [
+  it('matches local OpenAPI dump (../phase0/gateway-openapi-*.json or /tmp/imperal-gateway-openapi*.json) for methods, queryParams, bodyRequired, and strictBodyAllowed when present', () => {
+    const phase0Dir = path.resolve(REPO_ROOT, '..', 'phase0');
+    const phase0Dumps = fs.existsSync(phase0Dir)
+      ? fs
+          .readdirSync(phase0Dir)
+          .filter((name) => /^gateway-openapi-.*\.json$/.test(name))
+          .map((name) => path.join(phase0Dir, name))
+          .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)
+      : [];
+    const tmpDumps = [
       '/tmp/imperal-gateway-openapi-live-latest.json',
       '/tmp/imperal-gateway-openapi-live.json',
       '/tmp/imperal-gateway-openapi.json',
-    ].find((p) => fs.existsSync(p));
+    ].filter((p) => fs.existsSync(p));
+    const dumpPath = phase0Dumps[0] ?? tmpDumps[0];
     if (!dumpPath) return;
 
     type OpenApiSchema = {
@@ -805,5 +814,49 @@ describe('Runtime Gateway Contract Tests (ApiClient, voicePrefs, VerificationApi
       session: 'sess_1',
       role: 'member',
     });
+
+    // Zero-Worker GET /v1/extensions/{ext_id}/view-spec (200 with ETag + 304 Not Modified with If-None-Match)
+    gatewayFetchMock.mockImplementationOnce(async (url: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      const headers = (init?.headers as Record<string, string>) || {};
+      recorded.push({ url, method, body: undefined, headers });
+      assertMatchesLiveContract(url, method, undefined);
+      return new Response(
+        JSON.stringify({
+          app_id: 'billing',
+          etag: '"vs-748b43fe"',
+          has_view_spec: true,
+          ui_mode: 'view_spec',
+          slots: ['center'],
+          version: '1.0.0',
+          view_spec: { schema_version: 1, view_id: 'overview', title: 'Billing', layout: 'dashboard', blocks: [] },
+          views: { center: { schema_version: 1, view_id: 'overview', title: 'Billing', layout: 'dashboard', blocks: [] } },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"vs-748b43fe"' } }
+      );
+    });
+    const firstSpec = await api.getExtensionViewSpec('billing', { slot: 'center' });
+    const specUrl1 = new URL(recorded[9].url);
+    expect(recorded[9].method).toBe('GET');
+    expect(specUrl1.pathname).toBe('/v1/extensions/billing/view-spec');
+    expect(specUrl1.searchParams.get('slot')).toBe('center');
+    expect(firstSpec.not_modified).toBe(false);
+    expect(firstSpec.etag).toBe('"vs-748b43fe"');
+    expect(firstSpec.response?.ui_mode).toBe('view_spec');
+
+    gatewayFetchMock.mockImplementationOnce(async (url: string, init?: RequestInit) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      const headers = (init?.headers as Record<string, string>) || {};
+      recorded.push({ url, method, body: undefined, headers });
+      assertMatchesLiveContract(url, method, undefined);
+      return new Response(null, { status: 304, headers: { ETag: '"vs-748b43fe"' } });
+    });
+    const cachedSpec = await api.getExtensionViewSpec('billing', { ifNoneMatch: '"vs-748b43fe"' });
+    expect(recorded[10].method).toBe('GET');
+    expect(new URL(recorded[10].url).pathname).toBe('/v1/extensions/billing/view-spec');
+    expect(recorded[10].headers['If-None-Match']).toBe('"vs-748b43fe"');
+    expect(cachedSpec.not_modified).toBe(true);
+    expect(cachedSpec.etag).toBe('"vs-748b43fe"');
+    expect(cachedSpec.response).toBeNull();
   });
 });

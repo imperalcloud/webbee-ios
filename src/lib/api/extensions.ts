@@ -1,5 +1,6 @@
-import { applyBrowserAuthHeader } from '../bridge';
+import { applyBrowserAuthHeader, gatewayFetch } from '../bridge';
 import { getClientSurface } from '../../features/mobile/platform';
+import { buildDeviceIdentityHeaders } from '../deviceIdentity';
 import {
   filterMarketplaceCatalogApps,
   filterMarketplaceCategories,
@@ -11,7 +12,11 @@ import type {
   MarketplaceReview,
   UserAccount,
 } from '../../types';
-import type { ApiTransport } from './types';
+import type {
+  ApiTransport,
+  ExtensionViewSpecFetchResult,
+  ExtensionViewSpecResponse,
+} from './types';
 
 function sanitizeHttpUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -265,6 +270,95 @@ export function createExtensionsApi(t: ApiTransport, getMe: () => Promise<UserAc
           if (app.is_installed === false && !isOwner && !isSystem) return false;
           return true;
         });
+    },
+
+    async getExtensionViewSpec(
+      appId: string,
+      opts?: {
+        slot?: string;
+        ifNoneMatch?: string;
+        signal?: AbortSignal;
+        silent?: boolean;
+      }
+    ): Promise<ExtensionViewSpecFetchResult> {
+      const cleanId = appId.trim();
+      const qs = new URLSearchParams();
+      if (opts?.slot && opts.slot.trim()) {
+        qs.set('slot', opts.slot.trim());
+      }
+      const querySuffix = qs.toString() ? `?${qs.toString()}` : '';
+      const url = `${t.getBaseUrl()}/v1/extensions/${encodeURIComponent(cleanId)}/view-spec${querySuffix}`;
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'X-Imperal-Surface': getClientSurface(),
+        ...buildDeviceIdentityHeaders(),
+      };
+      if (opts?.ifNoneMatch && opts.ifNoneMatch.trim()) {
+        headers['If-None-Match'] = opts.ifNoneMatch.trim();
+      }
+      applyBrowserAuthHeader(headers, t.getToken());
+
+      let response = await gatewayFetch(url, {
+        method: 'GET',
+        headers,
+        signal: opts?.signal,
+      });
+
+      if (response.status === 401) {
+        const fresh = await t.refreshTokenOnUnauthorized();
+        if (fresh) {
+          applyBrowserAuthHeader(headers, fresh, { overwrite: true });
+          response = await gatewayFetch(url, {
+            method: 'GET',
+            headers,
+            signal: opts?.signal,
+          });
+        }
+      }
+
+      const headerEtag = response.headers.get('etag')?.trim() || '';
+      if (response.status === 304) {
+        return {
+          not_modified: true,
+          app_id: cleanId,
+          etag: headerEtag || opts?.ifNoneMatch?.trim() || '',
+          response: null,
+        };
+      }
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} fetching view-spec for ${cleanId}`);
+      }
+
+      const raw = (await response.json()) as Partial<ExtensionViewSpecResponse>;
+      const etag = (typeof raw.etag === 'string' && raw.etag.trim()) || headerEtag;
+      const normalized: ExtensionViewSpecResponse = {
+        app_id: typeof raw.app_id === 'string' && raw.app_id.trim() ? raw.app_id.trim() : cleanId,
+        etag,
+        has_view_spec: Boolean(raw.has_view_spec),
+        ui_mode:
+          raw.ui_mode === 'view_spec' || raw.ui_mode === 'legacy_panel' || raw.ui_mode === 'none'
+            ? raw.ui_mode
+            : raw.has_view_spec
+              ? 'view_spec'
+              : 'none',
+        slots: Array.isArray(raw.slots) ? raw.slots.map(String) : [],
+        version: typeof raw.version === 'string' ? raw.version : raw.version === null ? null : undefined,
+        view_spec:
+          raw.view_spec && typeof raw.view_spec === 'object'
+            ? (raw.view_spec as Record<string, unknown>)
+            : null,
+        views:
+          raw.views && typeof raw.views === 'object' && !Array.isArray(raw.views)
+            ? (raw.views as Record<string, Record<string, unknown>>)
+            : {},
+      };
+      return {
+        not_modified: false,
+        app_id: normalized.app_id,
+        etag,
+        response: normalized,
+      };
     },
 
     async callExtension(

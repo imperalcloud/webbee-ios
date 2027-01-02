@@ -165,6 +165,26 @@ export interface AuthSessionItem {
   scopes?: string[];
 }
 
+export type ExtensionViewSpecUiMode = 'view_spec' | 'legacy_panel' | 'none';
+
+export interface ExtensionViewSpecResponse {
+  app_id: string;
+  etag: string;
+  has_view_spec: boolean;
+  ui_mode: ExtensionViewSpecUiMode;
+  slots: string[];
+  version?: string | null;
+  view_spec?: Record<string, unknown> | null;
+  views: Record<string, Record<string, unknown>>;
+}
+
+export interface ExtensionViewSpecFetchResult {
+  not_modified: boolean;
+  app_id: string;
+  etag: string;
+  response: ExtensionViewSpecResponse | null;
+}
+
 export interface ApiTransport {
   request<T = unknown>(
     path: string,

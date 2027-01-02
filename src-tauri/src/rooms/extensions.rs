@@ -270,6 +270,89 @@ pub async fn uninstall_marketplace_app(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub async fn get_extension_view_spec(
+    app_id: String,
+    slot: Option<String>,
+    if_none_match: Option<String>,
+    gateway_url: Option<String>,
+) -> Result<Value, String> {
+    validate_safe_id(&app_id, "app_id")?;
+    let clean_slot = slot
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_etag = if_none_match
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let resp = send_authed_opt(gateway_url.as_deref(), |gw| {
+        let client = http_client()?;
+        let url = format!("{}/v1/extensions/{}/view-spec", gw, app_id);
+        let mut req = client.get(&url).header("Accept", "application/json");
+        if let Some(ref s) = clean_slot {
+            req = req.query(&[("slot", s.as_str())]);
+        }
+        if let Some(ref tag) = clean_etag {
+            req = req.header("If-None-Match", tag.as_str());
+        }
+        Ok(req)
+    })
+    .await
+    .map_err(|e| format!("Failed to fetch view-spec for {}: {}", app_id, e))?;
+
+    let status = resp.status();
+    let header_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(json!({
+            "not_modified": true,
+            "app_id": app_id,
+            "etag": header_etag.or(clean_etag).unwrap_or_default(),
+        }));
+    }
+
+    if !status.is_success() {
+        let raw_text = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&raw_text)
+            .ok()
+            .and_then(|v| {
+                v.get("detail")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("error"))
+                    .map(|x| {
+                        x.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| x.to_string())
+                    })
+            })
+            .filter(|s| !s.trim().is_empty());
+        return Err(match detail {
+            Some(msg) => format!("Gateway HTTP {} fetching view-spec for {}: {}", status, app_id, msg),
+            None => format!("Gateway HTTP {} fetching view-spec for {}", status, app_id),
+        });
+    }
+
+    let mut payload = resp.json::<Value>().await.map_err(|e| e.to_string())?;
+    if let Some(obj) = payload.as_object_mut() {
+        if !obj.contains_key("etag") || obj.get("etag").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            if let Some(tag) = header_etag {
+                obj.insert("etag".to_string(), Value::String(tag));
+            }
+        }
+        obj.insert("not_modified".to_string(), Value::Bool(false));
+    }
+    Ok(payload)
+}
+
+#[tauri::command(rename_all = "snake_case")]
 pub async fn call_extension_action(
     app_id: String,
     function: String,

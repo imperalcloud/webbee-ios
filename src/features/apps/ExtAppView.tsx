@@ -29,7 +29,7 @@ import {
   type ViewSpec,
 } from '@imperal/ui-kit/view-spec';
 import { MobileModularBillingSection } from './MobileModularBillingSection';
-import { api } from '../../lib/api';
+import { api, type ExtensionViewSpecFetchResult, type ExtensionViewSpecResponse } from '../../lib/api';
 import { DEFAULT_PANEL_URL } from '../../lib/imperalConfig';
 import { invokeCommand, isTauriRuntime, listenEvent, openExternalUrl } from '../../lib/bridge';
 import {
@@ -43,11 +43,15 @@ import {
   extractBatchCallResponses,
   extractViewSpec,
   getCachedExtPanel,
+  getCachedExtViewSpec,
   invalidateExtPanelCache,
   mergeDeclarativeActionParams,
   resolveSlotSkeletonHint,
+  resolveViewSpecSlots,
   setCachedExtPanel,
+  setCachedExtViewSpec,
   setExtPanelCacheOwner,
+  touchCachedExtViewSpec,
   unwrapBatchEntryPayload,
   uploadDeclarativeFiles,
 } from '../../lib/extPanelCache';
@@ -320,6 +324,78 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
     [appId, userId]
   );
 
+  const fetchExtensionViewSpecRaw = useCallback(
+    async (opts?: {
+      slot?: string;
+      ifNoneMatch?: string;
+      silent?: boolean;
+    }): Promise<ExtensionViewSpecFetchResult | null> => {
+      const endLoading = opts?.silent ? () => {} : beginGlobalLoading();
+      try {
+        if (isTauriRuntime()) {
+          const raw = await invokeCommand<Record<string, unknown>>('get_extension_view_spec', {
+            app_id: appId,
+            slot: opts?.slot ?? null,
+            if_none_match: opts?.ifNoneMatch ?? null,
+          });
+          if (!raw || typeof raw !== 'object') return null;
+          const etag = typeof raw.etag === 'string' ? raw.etag.trim() : '';
+          if (raw.not_modified === true) {
+            return {
+              not_modified: true,
+              app_id: typeof raw.app_id === 'string' && raw.app_id.trim() ? raw.app_id.trim() : appId,
+              etag: etag || opts?.ifNoneMatch?.trim() || '',
+              response: null,
+            };
+          }
+          const normalized: ExtensionViewSpecResponse = {
+            app_id: typeof raw.app_id === 'string' && raw.app_id.trim() ? raw.app_id.trim() : appId,
+            etag,
+            has_view_spec: Boolean(raw.has_view_spec),
+            ui_mode:
+              raw.ui_mode === 'view_spec' || raw.ui_mode === 'legacy_panel' || raw.ui_mode === 'none'
+                ? raw.ui_mode
+                : raw.has_view_spec
+                  ? 'view_spec'
+                  : 'none',
+            slots: Array.isArray(raw.slots) ? raw.slots.map(String) : [],
+            version:
+              typeof raw.version === 'string'
+                ? raw.version
+                : raw.version === null
+                  ? null
+                  : undefined,
+            view_spec:
+              raw.view_spec && typeof raw.view_spec === 'object'
+                ? (raw.view_spec as Record<string, unknown>)
+                : null,
+            views:
+              raw.views && typeof raw.views === 'object' && !Array.isArray(raw.views)
+                ? (raw.views as Record<string, Record<string, unknown>>)
+                : {},
+          };
+          return {
+            not_modified: false,
+            app_id: normalized.app_id,
+            etag,
+            response: normalized,
+          };
+        }
+        return await api.getExtensionViewSpec(appId, {
+          slot: opts?.slot,
+          ifNoneMatch: opts?.ifNoneMatch,
+          silent: opts?.silent,
+        });
+      } catch {
+        // Gracefully fall back to legacy panel calls when view-spec is unavailable
+        return null;
+      } finally {
+        endLoading();
+      }
+    },
+    [appId]
+  );
+
   const refreshBillingWallet = useCallback(async () => {
     if (appId !== 'billing' || isPreviewRuntime()) return;
     try {
@@ -456,7 +532,15 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
       return;
     }
 
-    // Fast SWR pre-check using already-known panel manifest so cached apps render in 0 ms
+    // Fast SWR pre-check using cached Zero-Worker ViewSpec or already-known panel manifest (0 ms paint)
+    const optimisticViewSpecHit = !bypassCache
+      ? getCachedExtViewSpec(appId, { ownerId: cacheOwnerId })
+      : null;
+    const optimisticViewSlots = resolveViewSpecSlots(optimisticViewSpecHit?.response);
+    const hasOptimisticViewSpec = Boolean(
+      optimisticViewSlots.left || optimisticViewSlots.center || optimisticViewSlots.right
+    );
+
     const optimisticPanels = resolveExtensionPanels(appId, appMetaRef.current?.ui);
     const optimisticPrimarySlot =
       optimisticPanels.center ||
@@ -467,11 +551,11 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
         ? { section: 'account' }
         : {};
     const optimisticLeftHit =
-      !bypassCache && optimisticPanels.left
+      !bypassCache && !hasOptimisticViewSpec && optimisticPanels.left
         ? getCachedExtPanel(appId, optimisticPanels.left.fnName, {}, { ownerId: cacheOwnerId })
         : null;
     const optimisticPrimaryHit =
-      !bypassCache && optimisticPrimarySlot
+      !bypassCache && !hasOptimisticViewSpec && optimisticPrimarySlot
         ? getCachedExtPanel(
             appId,
             optimisticPrimarySlot.fnName,
@@ -480,7 +564,17 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
           )
         : null;
 
-    if (optimisticLeftHit || optimisticPrimaryHit) {
+    if (hasOptimisticViewSpec) {
+      setLeftUi(null);
+      setCenterUi(null);
+      setLeftViewSpec(optimisticViewSlots.left);
+      setCenterViewSpec(optimisticViewSlots.center ?? (!optimisticViewSlots.center && !optimisticViewSlots.right ? optimisticViewSlots.left : null));
+      if (!optimisticViewSlots.center && !optimisticViewSlots.right && optimisticViewSlots.left) {
+        setLeftViewSpec(null);
+      }
+      setRightViewSpec(optimisticViewSlots.right);
+      setLoading(false);
+    } else if (optimisticLeftHit || optimisticPrimaryHit) {
       if (optimisticLeftHit) {
         if (optimisticPrimarySlot) {
           setLeftUi(optimisticLeftHit.node);
@@ -499,7 +593,20 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
     }
 
     try {
-      const meta = await resolveExtensionRuntimeMeta(appId, apps, bypassCache);
+      const [meta, viewSpecResult] = await Promise.all([
+        resolveExtensionRuntimeMeta(appId, apps, bypassCache),
+        optimisticViewSpecHit?.fresh && !bypassCache
+          ? Promise.resolve<ExtensionViewSpecFetchResult | null>({
+              not_modified: true,
+              app_id: appId,
+              etag: optimisticViewSpecHit.etag,
+              response: optimisticViewSpecHit.response,
+            })
+          : fetchExtensionViewSpecRaw({
+              ifNoneMatch: !bypassCache ? optimisticViewSpecHit?.etag : undefined,
+              silent: Boolean(hasOptimisticViewSpec || optimisticLeftHit || optimisticPrimaryHit),
+            }),
+      ]);
       if (loadSeqRef.current !== seq) return;
       setRuntimeMeta(meta);
       const resolved = resolveExtensionPanels(appId, meta?.ui || appMetaRef.current?.ui);
@@ -508,6 +615,42 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
 
       if (appId === 'billing') {
         void refreshBillingWallet();
+      }
+
+      // Zero-Worker fast path: render canonical ViewSpec from GET /v1/extensions/{ext_id}/view-spec
+      // with ETag/304 conditional caching without invoking Python workers.
+      let resolvedViewSpecResp: ExtensionViewSpecResponse | null = null;
+      if (viewSpecResult?.not_modified) {
+        resolvedViewSpecResp =
+          touchCachedExtViewSpec(appId, viewSpecResult.etag, { ownerId: cacheOwnerId }) ??
+          optimisticViewSpecHit?.response ??
+          null;
+      } else if (viewSpecResult?.response) {
+        resolvedViewSpecResp = viewSpecResult.response;
+        setCachedExtViewSpec(appId, viewSpecResult.etag, viewSpecResult.response, {
+          ownerId: cacheOwnerId,
+        });
+      }
+
+      const zeroWorkerSlots = resolveViewSpecSlots(resolvedViewSpecResp);
+      if (zeroWorkerSlots.left || zeroWorkerSlots.center || zeroWorkerSlots.right) {
+        setLeftUi(null);
+        setCenterUi(null);
+        setRightUi(null);
+        if (zeroWorkerSlots.center) {
+          setLeftViewSpec(zeroWorkerSlots.left);
+          setCenterViewSpec(zeroWorkerSlots.center);
+          setRightViewSpec(zeroWorkerSlots.right);
+        } else if (zeroWorkerSlots.left) {
+          setLeftViewSpec(null);
+          setCenterViewSpec(zeroWorkerSlots.left);
+          setRightViewSpec(zeroWorkerSlots.right);
+        } else {
+          setLeftViewSpec(null);
+          setCenterViewSpec(zeroWorkerSlots.right);
+          setRightViewSpec(null);
+        }
+        return;
       }
 
       const hasLeft = Boolean(resolved.left);
@@ -707,7 +850,12 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
         // Fallback overview card handles tool-only extensions cleanly
       }
     } catch (err) {
-      if (loadSeqRef.current === seq && !optimisticLeftHit && !optimisticPrimaryHit) {
+      if (
+        loadSeqRef.current === seq &&
+        !hasOptimisticViewSpec &&
+        !optimisticLeftHit &&
+        !optimisticPrimaryHit
+      ) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -717,7 +865,16 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- appMeta and title are read through refs; appUiKey says
     // when the app really changed
-  }, [appId, appUiKey, cacheOwnerId, callExtensionBatchRaw, callExtensionRaw, locale, refreshBillingWallet]);
+  }, [
+    appId,
+    appUiKey,
+    cacheOwnerId,
+    callExtensionBatchRaw,
+    callExtensionRaw,
+    fetchExtensionViewSpecRaw,
+    locale,
+    refreshBillingWallet,
+  ]);
 
   useEffect(() => {
     void loadInitialView();
@@ -1230,8 +1387,12 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
 
   const walletBalance = liveWallet?.balance ?? shell?.wallet?.balance ?? shell?.user.balance_tokens ?? shell?.user.balance;
   const walletPlan = liveWallet?.plan ?? shell?.wallet?.plan ?? shell?.user.plan;
-  const hasSplitSidebar = Boolean((leftUi || leftViewSpec) && (panels.center || panels.overlay));
-  const hasRightDrawer = Boolean(panels.right && (panels.left || panels.center || panels.overlay));
+  const hasSplitSidebar = Boolean(
+    (leftUi || leftViewSpec) && (centerUi || centerViewSpec || panels.center || panels.overlay)
+  );
+  const hasRightDrawer = Boolean(
+    rightViewSpec || (panels.right && (panels.left || panels.center || panels.overlay))
+  );
   const tools = runtimeMeta?.tools || appMeta?.tools || [];
   useGlobalLoadingWhile(Boolean(loading || actionBusy || rightLoading));
 
@@ -1316,7 +1477,7 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
               onClick={() => {
                 const next = !rightOpen;
                 setRightOpen(next);
-                if (next && !rightUi) {
+                if (next && !rightUi && !rightViewSpec) {
                   void loadRightPanel();
                 }
               }}

@@ -122,6 +122,7 @@ pub fn run() {
             rooms::list_marketplace_apps,
             rooms::install_marketplace_app,
             rooms::uninstall_marketplace_app,
+            rooms::get_extension_view_spec,
             rooms::call_extension_action,
             rooms::call_extension_batch,
             rooms::call_extension_batch_stream,

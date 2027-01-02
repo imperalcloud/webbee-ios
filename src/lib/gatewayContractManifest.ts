@@ -323,6 +323,7 @@ export const GATEWAY_CONTRACT_ROUTES: readonly GatewayRouteContract[] = [
   { path: '/v1/files/{param}', methods: ['GET', 'DELETE'], gatewayModule: 'app/files/router.py', queryParams: ['owner_id'] },
   { path: '/v1/files/{param}/content', methods: ['GET'], gatewayModule: 'app/files/router.py', queryParams: ['owner_id'] },
   { path: '/v1/files/{param}/signed-url', methods: ['POST'], gatewayModule: 'app/files/router.py', queryParams: ['owner_id'] },
+  { path: '/v1/extensions/{param}/view-spec', methods: ['GET'], gatewayModule: 'app/extension_call/router.py', queryParams: ['slot'] },
   { path: '/v1/extensions/{param}/call', methods: ['POST'], gatewayModule: 'app/extension_call/router.py', bodyRequired: ['function', 'user_id'] },
   { path: '/v1/extensions/{param}/batch', methods: ['POST'], gatewayModule: 'app/extension_call/router.py', bodyRequired: ['calls', 'user_id'] },
   { path: '/v1/extensions/{param}/batch/stream', methods: ['POST'], gatewayModule: 'app/extension_call/router.py', bodyRequired: ['calls', 'user_id'] },
