@@ -19,9 +19,8 @@ use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 
 pub use imperal_client_core::media_cache::{
-    file_abs_path_in, file_rel_path, is_data_plane_paused, read_blob_in, read_encrypted_blob_in,
-    remove_blobs_in, set_data_plane_paused, sha256_hex, user_dir_in, user_dir_name,
-    validate_file_id, wipe_user_media_in as wipe_user_in, write_encrypted_blob_atomic_in,
+    is_data_plane_paused, read_blob_in, remove_blobs_in, set_data_plane_paused, sha256_hex,
+    user_dir_in, user_dir_name, validate_file_id, wipe_user_media_in as wipe_user_in,
 };
 
 pub const DEFAULT_MOBILE_QUOTA_BYTES: u64 = 512 * 1024 * 1024; // 512 MB

@@ -963,7 +963,7 @@
   "extAppView.overview_plan": "Обзор и тариф",
   "extAppView.refresh": "Обновить",
   "extAppView.secrets": "Секреты",
-  "extAppView.secure_stripe_checkout_opened_in": "Страница безопасной оплаты Stripe открыта в браузере. После завершения нажмите «Обновить».",
+  "extAppView.secure_stripe_checkout_opened_in": "Страница безопасной оплаты открыта в браузере. После завершения нажмите «Обновить».",
   "extAppView.settings_secrets": "Настройки и секреты",
   "extAppView.sidebar": "Боковая панель",
   "extAppView.this_extension_operates_via_webbee": "Это расширение работает через инструменты Webbee в чате и фоновых задачах.",

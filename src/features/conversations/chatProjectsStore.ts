@@ -8,7 +8,7 @@
 //
 // Behaviour:
 // - Cloud (/v1/chat/projects + conversation.project_id) is source of truth when supported.
-// - localStorage (`webbee_chat_projects_v1`) acts as optimistic/offline cache.
+// - SQLite `kv_state` via `clientKv` (`webbee_chat_projects_v1`) acts as optimistic/offline cache.
 // - On first HTTP 200 from GET /v1/chat/projects, performs one-time migration (`migrated_v1`)
 //   of any locally created projects (deduped by lowercased name) & thread assignments.
 // - While gateway returns 404/405/501 (`unsupported: true`), works smoothly on cache without errors.
@@ -16,6 +16,7 @@
 import { api } from '../../lib/api';
 import { normalizeResourceAccess } from '../../lib/access';
 import { invokeCommand, isTauriEnvironment } from '../../lib/bridge';
+import { deleteClientKv, getClientKvString, setClientKvString } from '../../lib/clientKv';
 import type {
   ChatProject as CanonicalChatProject,
   ChatProjectDeleteApiResult,
@@ -155,33 +156,20 @@ export function createEmptyProjectsState(): ChatProjectsState {
 }
 
 function readMigratedFlag(): boolean {
-  if (typeof window === 'undefined' || !window.localStorage) return false;
-  try {
-    return window.localStorage.getItem(MIGRATED_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return getClientKvString(MIGRATED_KEY) === '1';
 }
 
 function writeMigratedFlag(value: boolean): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
-  try {
-    if (value) {
-      window.localStorage.setItem(MIGRATED_KEY, '1');
-    } else {
-      window.localStorage.removeItem(MIGRATED_KEY);
-    }
-  } catch {
-    // ignore storage errors
+  if (value) {
+    setClientKvString(MIGRATED_KEY, '1');
+  } else {
+    deleteClientKv(MIGRATED_KEY);
   }
 }
 
 export function loadChatProjectsState(): ChatProjectsState {
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return createEmptyProjectsState();
-  }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = getClientKvString(STORAGE_KEY);
     const migratedFlag = readMigratedFlag();
     if (!raw) {
       return { ...createEmptyProjectsState(), migrated_v1: migratedFlag };
@@ -223,14 +211,13 @@ export function loadChatProjectsState(): ChatProjectsState {
 }
 
 export function saveChatProjectsState(state: ChatProjectsState): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    setClientKvString(STORAGE_KEY, JSON.stringify(state));
     if (state.migrated_v1) {
       writeMigratedFlag(true);
     }
   } catch {
-    // ignore storage quota errors
+    // ignore serialization errors
   }
 }
 

@@ -560,3 +560,84 @@
     width: 340px;
   }
 }
+
+/* Canonical look classes for extracted ConversationsView components (styleGuard = 0) */
+.imp-legacy-actions-sep {
+  border-top: 1px solid var(--imp-color-border-hairline);
+}
+
+.imp-legacy-actions-list {
+  border-left: 1px solid var(--imp-color-border-hairline);
+}
+
+.imp-tg-card {
+  border-radius: 1rem;
+  border: 1px solid var(--imp-color-border-hairline);
+  background: var(--imp-color-surface-panel, var(--imp-color-surface-1));
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.35);
+}
+
+.imp-tg-icon {
+  border-radius: 0.75rem;
+  background: color-mix(in srgb, var(--imp-color-primary) 14%, transparent);
+}
+
+.imp-tg-subtitle {
+  font-size: 11px;
+}
+
+.imp-tg-close {
+  min-height: 36px;
+  min-width: 36px;
+  border-radius: 0.5rem;
+}
+
+.imp-tg-close:hover {
+  background: var(--imp-color-surface-card, var(--imp-color-surface-2));
+}
+
+.imp-tg-error {
+  border-radius: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--imp-color-danger) 30%, transparent);
+  background: color-mix(in srgb, var(--imp-color-danger) 10%, transparent);
+  color: var(--imp-color-danger);
+}
+
+.imp-tg-status {
+  border-radius: 0.75rem;
+  border: 1px solid var(--imp-color-border-hairline);
+  background: var(--imp-color-bg-app);
+}
+
+.imp-tg-dot-success {
+  border-radius: 9999px;
+  background: var(--imp-color-success);
+}
+
+.imp-tg-btn-primary {
+  min-height: 42px;
+  border-radius: 0.75rem;
+}
+
+.imp-tg-btn-danger {
+  min-height: 40px;
+  border-radius: 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--imp-color-danger) 35%, transparent);
+  background: color-mix(in srgb, var(--imp-color-danger) 8%, transparent);
+  color: var(--imp-color-danger);
+}
+
+.imp-tg-btn-danger:hover {
+  background: color-mix(in srgb, var(--imp-color-danger) 15%, transparent);
+}
+
+.imp-tg-btn-secondary {
+  min-height: 38px;
+  border-radius: 0.75rem;
+  border: 1px solid var(--imp-color-border-hairline);
+  background: var(--imp-color-bg-app);
+}
+
+.imp-tg-btn-secondary:hover {
+  background: var(--imp-color-surface-card, var(--imp-color-surface-2));
+}

@@ -25,6 +25,15 @@ import { ByollmTab } from './features/byollm/ByollmTab';
 import { api } from './lib/api';
 import { setCurrentAccessUserId } from './lib/access';
 import { localStore } from './lib/localStore';
+import {
+  getClientKvString,
+  hydrateClientKv,
+  resetClientKvMemory,
+} from './lib/clientKv';
+import {
+  requestIosPushRegistration,
+  wakeHubAndFlushOutbox,
+} from './lib/pushBackgroundSync';
 import { rememberLastAccount } from './lib/lastAccount';
 import type { NotificationClickTarget } from './lib/notifications';
 import {
@@ -246,7 +255,7 @@ export function App() {
         setIosLowPowerMode(ev.low_power_mode);
       } else if (ev.kind === 'network_path_change' && ev.network_satisfied && ev.switched_interface) {
         if (isTauriEnvironment()) {
-          void invokeCommand('hub_events_wake').catch(() => {});
+          void wakeHubAndFlushOutbox();
         }
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('webbee-foreground-resume', { detail: { source: 'reconnect' } }));
@@ -282,7 +291,7 @@ export function App() {
         }
       })
       .catch(() => {
-        const storedGw = localStorage.getItem('imp_gateway_url');
+        const storedGw = getClientKvString('imp_gateway_url');
         if (storedGw) api.setBaseUrl(storedGw);
       });
   }, [initialQuery.themeOverride]);
@@ -314,6 +323,7 @@ export function App() {
         if (cancelled) return;
         if (reval.revoked) {
           setCurrentAccessUserId(null);
+          resetClientKvMemory();
           void localStore.stopConversationEventsStream();
           void localStore.wipe();
           setActiveSessionId(null);
@@ -345,6 +355,7 @@ export function App() {
     void listenEvent<{ reason?: string }>(AUTH_TERMINAL_EVENT, () => {
       if (disposed) return;
       setCurrentAccessUserId(null);
+      resetClientKvMemory();
       void localStore.stopConversationEventsStream();
       void localStore.wipe();
       api.setToken(null);
@@ -368,12 +379,24 @@ export function App() {
     };
   }, []);
 
-  // Start live account hub SSE stream (/v1/events/stream) once authenticated in Tauri
+  // Hydrate per-user SQLite kv_state (and perform one-time safe migration from legacy browser storage)
+  useEffect(() => {
+    if (!user || isPreviewAuthenticated) return;
+    void hydrateClientKv().then(() => {
+      const storedGw = getClientKvString('imp_gateway_url');
+      if (storedGw && !settings.gateway_url) {
+        api.setBaseUrl(storedGw);
+      }
+    });
+  }, [user, isPreviewAuthenticated, settings.gateway_url]);
+
+  // Start live account hub SSE stream (/v1/events/stream) and APNs push registration once authenticated in Tauri
   useEffect(() => {
     if (!user || isPreviewAuthenticated || !isTauriEnvironment()) return;
     void invokeCommand('hub_events_start', {
       gateway_url: settings.gateway_url || undefined,
     }).catch(() => {});
+    void requestIosPushRegistration();
     return () => {
       void invokeCommand('hub_events_stop').catch(() => {});
     };
@@ -398,7 +421,7 @@ export function App() {
         window.dispatchEvent(new CustomEvent('webbee-foreground-resume', { detail: { source } }));
       }
       if (callRustWake && isTauriEnvironment()) {
-        void invokeCommand('hub_events_wake').catch(() => {});
+        void wakeHubAndFlushOutbox(settings.gateway_url || undefined);
       }
     };
     if (isTauriEnvironment()) {
@@ -586,6 +609,7 @@ export function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
+    resetClientKvMemory();
     await localStore.stopConversationEventsStream();
     await localStore.wipe();
     await api.logout();

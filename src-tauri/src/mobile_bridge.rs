@@ -57,6 +57,10 @@ mod ios_live_activity_hooks {
     pub type KeychainDeleteSecretFn = unsafe extern "C" fn(*const c_char, *const c_char) -> bool;
     pub type StorageProtectPathFn = unsafe extern "C" fn(*const c_char) -> bool;
     pub type RuntimeStatusGetFn = unsafe extern "C" fn() -> *mut c_char;
+    pub type BiometricsStatusFn = unsafe extern "C" fn() -> *mut c_char;
+    pub type BiometricsAuthenticateFn = unsafe extern "C" fn(*const c_char, bool) -> *mut c_char;
+    pub type KeychainBiometricSecretFn =
+        unsafe extern "C" fn(*const c_char, *const c_char, usize, *const c_char) -> *mut c_char;
     pub type FreeStringFn = unsafe extern "C" fn(*mut c_char);
 
     #[derive(Copy, Clone)]
@@ -94,6 +98,14 @@ mod ios_live_activity_hooks {
         pub free_str: FreeStringFn,
     }
 
+    #[derive(Copy, Clone)]
+    pub struct BiometricsHooks {
+        pub get_status: BiometricsStatusFn,
+        pub authenticate: BiometricsAuthenticateFn,
+        pub get_or_create_biometric_secret: KeychainBiometricSecretFn,
+        pub free_str: FreeStringFn,
+    }
+
     static HOOKS: OnceLock<Hooks> = OnceLock::new();
     static NOTIFY_HOOK: OnceLock<SendNotificationFn> = OnceLock::new();
     static PUSH_HOOK: OnceLock<RequestPushRegistrationFn> = OnceLock::new();
@@ -104,6 +116,7 @@ mod ios_live_activity_hooks {
     static KEYCHAIN_HOOKS: OnceLock<KeychainHooks> = OnceLock::new();
     static STORAGE_PROTECT_HOOK: OnceLock<StorageProtectPathFn> = OnceLock::new();
     static RUNTIME_STATUS_HOOKS: OnceLock<RuntimeStatusHooks> = OnceLock::new();
+    static BIOMETRICS_HOOKS: OnceLock<BiometricsHooks> = OnceLock::new();
 
     pub fn register(update: UpdateLiveActivityFn, end: EndLiveActivityFn) {
         let _ = HOOKS.set(Hooks { update, end });
@@ -145,6 +158,10 @@ mod ios_live_activity_hooks {
         let _ = RUNTIME_STATUS_HOOKS.set(hooks);
     }
 
+    pub fn register_biometrics(hooks: BiometricsHooks) {
+        let _ = BIOMETRICS_HOOKS.set(hooks);
+    }
+
     pub fn get() -> Option<Hooks> {
         HOOKS.get().copied()
     }
@@ -183,6 +200,10 @@ mod ios_live_activity_hooks {
 
     pub fn get_runtime_status() -> Option<RuntimeStatusHooks> {
         RUNTIME_STATUS_HOOKS.get().copied()
+    }
+
+    pub fn get_biometrics() -> Option<BiometricsHooks> {
+        BIOMETRICS_HOOKS.get().copied()
     }
 }
 
@@ -315,6 +336,71 @@ pub extern "C" fn webbee_register_ios_storage_protect_hook(
     protect_fn: ios_live_activity_hooks::StorageProtectPathFn,
 ) {
     ios_live_activity_hooks::register_storage_protect(protect_fn);
+}
+
+/// Called from `main.mm` on iOS to register native `LAContext` Biometrics & `.userPresence` Keychain FFI hooks.
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn webbee_register_ios_biometrics_hooks(
+    status_fn: ios_live_activity_hooks::BiometricsStatusFn,
+    authenticate_fn: ios_live_activity_hooks::BiometricsAuthenticateFn,
+    biometric_secret_fn: ios_live_activity_hooks::KeychainBiometricSecretFn,
+    free_str_fn: ios_live_activity_hooks::FreeStringFn,
+) {
+    ios_live_activity_hooks::register_biometrics(ios_live_activity_hooks::BiometricsHooks {
+        get_status: status_fn,
+        authenticate: authenticate_fn,
+        get_or_create_biometric_secret: biometric_secret_fn,
+        free_str: free_str_fn,
+    });
+}
+
+/// Fetches or generates a biometric-protected (`.userPresence`) secret from iOS Keychain.
+/// Returns `None` on non-iOS hosts or if the user cancels Face ID / Touch ID.
+#[cfg(target_os = "ios")]
+pub fn ios_keychain_get_or_create_biometric_secret(
+    service: &str,
+    account: &str,
+    byte_len: usize,
+    reason: &str,
+) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    let hooks = ios_live_activity_hooks::get_biometrics()?;
+    let c_service = CString::new(service.replace('\0', "")).ok()?;
+    let c_account = CString::new(account.replace('\0', "")).ok()?;
+    let c_reason = CString::new(reason.replace('\0', " ")).ok()?;
+    let ptr = unsafe {
+        (hooks.get_or_create_biometric_secret)(
+            c_service.as_ptr(),
+            c_account.as_ptr(),
+            byte_len,
+            c_reason.as_ptr(),
+        )
+    };
+    if ptr.is_null() {
+        return None;
+    }
+    let val = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+    unsafe {
+        (hooks.free_str)(ptr);
+    }
+    let clean = val.trim().to_string();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(dead_code)]
+pub fn ios_keychain_get_or_create_biometric_secret(
+    _service: &str,
+    _account: &str,
+    _byte_len: usize,
+    _reason: &str,
+) -> Option<String> {
+    None
 }
 
 /// Applies native iOS Data Protection and excludes the path from iCloud backups.
@@ -922,6 +1008,176 @@ pub async fn ios_sign_device_assertion(
     }
 }
 
+#[tauri::command(rename_all = "snake_case")]
+pub fn ios_get_biometrics_status() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::CStr;
+        let Some(hooks) = ios_live_activity_hooks::get_biometrics() else {
+            return Ok(serde_json::json!({
+                "supported": false,
+                "available": false,
+                "biometry_type": "none",
+                "hardware_biometry_type": "none",
+                "passcode_fallback_available": false,
+                "simulator": false
+            }));
+        };
+        let ptr = unsafe { (hooks.get_status)() };
+        if ptr.is_null() {
+            return Ok(serde_json::json!({
+                "supported": false,
+                "available": false,
+                "biometry_type": "none",
+                "hardware_biometry_type": "none",
+                "passcode_fallback_available": false,
+                "simulator": false
+            }));
+        }
+        let raw = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe {
+            (hooks.free_str)(ptr);
+        }
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|e| format!("Invalid native biometrics status JSON: {}", e))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Ok(serde_json::json!({
+            "supported": false,
+            "available": false,
+            "biometry_type": "none",
+            "hardware_biometry_type": "none",
+            "passcode_fallback_available": false,
+            "simulator": false
+        }))
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ios_authenticate_biometrics(
+    reason: Option<String>,
+    allow_device_passcode: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let clean_reason = reason
+        .unwrap_or_else(|| "Confirm sensitive Webbee action".to_string())
+        .trim()
+        .replace('\0', " ");
+    let allow_passcode = allow_device_passcode.unwrap_or(true);
+
+    #[cfg(target_os = "ios")]
+    {
+        tokio::task::spawn_blocking(move || {
+            use std::ffi::{CStr, CString};
+            let Some(hooks) = ios_live_activity_hooks::get_biometrics() else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "supported": false,
+                    "available": false,
+                    "auth_method": "unavailable",
+                    "fallback_allowed": true
+                }));
+            };
+            let c_reason =
+                CString::new(clean_reason).unwrap_or_else(|_| CString::new("").unwrap());
+            let ptr = unsafe { (hooks.authenticate)(c_reason.as_ptr(), allow_passcode) };
+            if ptr.is_null() {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "supported": false,
+                    "available": false,
+                    "auth_method": "unavailable",
+                    "fallback_allowed": true
+                }));
+            }
+            let raw = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+            unsafe {
+                (hooks.free_str)(ptr);
+            }
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| format!("Invalid native biometrics auth JSON: {}", e))
+        })
+        .await
+        .map_err(|e| format!("Biometric auth worker failed: {}", e))?
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (clean_reason, allow_passcode);
+        Ok(serde_json::json!({
+            "ok": false,
+            "supported": false,
+            "available": false,
+            "auth_method": "unavailable",
+            "fallback_allowed": true
+        }))
+    }
+}
+
+/// Ensures or unlocks the 32-byte biometric-protected local encryption key in iOS Keychain
+/// (`SecAccessControl .userPresence`), verifies HKDF subkey derivation via `imperal_client_core`,
+/// and returns non-secret metadata only (raw key bytes never cross into the WebView).
+#[tauri::command(rename_all = "snake_case")]
+pub async fn ios_protect_local_key_with_biometrics(
+    reason: Option<String>,
+) -> Result<serde_json::Value, String> {
+    const LOCAL_KEY_SERVICE: &str = "io.imperal.webbee.local_vault_key";
+    const LOCAL_KEY_ACCOUNT: &str = "biometric_local_master_v1";
+
+    let clean_reason = reason
+        .unwrap_or_else(|| "Unlock Webbee local encryption key".to_string())
+        .trim()
+        .replace('\0', " ");
+
+    #[cfg(target_os = "ios")]
+    {
+        tokio::task::spawn_blocking(move || {
+            use base64::Engine as _;
+            let Some(b64) = ios_keychain_get_or_create_biometric_secret(
+                LOCAL_KEY_SERVICE,
+                LOCAL_KEY_ACCOUNT,
+                32,
+                &clean_reason,
+            ) else {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "supported": true,
+                    "protected": false,
+                    "error": "Biometric local key unlock cancelled or unavailable"
+                }));
+            };
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| "Invalid base64 local biometric key".to_string())?;
+            if raw.len() != 32 {
+                return Err(format!("Unexpected biometric local key length: {}", raw.len()));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&raw);
+            let master = imperal_client_core::MasterKey::from_bytes(arr);
+            let subkey = imperal_client_core::derive_subkey(&master, b"webbee-ios-local-store-v1")?;
+            let fp = imperal_client_core::sha256_hex(subkey.as_bytes());
+            Ok(serde_json::json!({
+                "ok": true,
+                "supported": true,
+                "protected": true,
+                "key_fingerprint": &fp[..16]
+            }))
+        })
+        .await
+        .map_err(|e| format!("Biometric local key worker failed: {}", e))?
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (LOCAL_KEY_SERVICE, LOCAL_KEY_ACCOUNT, clean_reason);
+        Ok(serde_json::json!({
+            "ok": true,
+            "supported": false,
+            "protected": false,
+            "fallback": "non_ios_host"
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,5 +1217,24 @@ mod tests {
             .await
             .expect("returns unsupported cleanly on host");
         assert_eq!(val.get("supported").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[tokio::test]
+    async fn non_ios_biometrics_commands_degrade_cleanly_with_fallback_allowed() {
+        let status = ios_get_biometrics_status().expect("status ok");
+        assert_eq!(status.get("supported").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(status.get("available").and_then(|v| v.as_bool()), Some(false));
+
+        let auth = ios_authenticate_biometrics(Some("Approve action".to_string()), Some(true))
+            .await
+            .expect("auth returns structured fallback");
+        assert_eq!(auth.get("supported").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(auth.get("fallback_allowed").and_then(|v| v.as_bool()), Some(true));
+
+        let key = ios_protect_local_key_with_biometrics(None)
+            .await
+            .expect("local key fallback ok");
+        assert_eq!(key.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(key.get("supported").and_then(|v| v.as_bool()), Some(false));
     }
 }

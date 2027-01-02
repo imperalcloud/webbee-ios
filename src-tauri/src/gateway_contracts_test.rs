@@ -82,7 +82,10 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             collect_rs_files(&path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
             let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if fname == "gateway_contracts_test.rs" {
+            if fname == "gateway_contracts_test.rs"
+                || fname == "tests.rs"
+                || fname.ends_with("_test.rs")
+            {
                 continue;
             }
             out.push(path);

@@ -11,6 +11,7 @@
  */
 
 import { invokeCommand, isTauriEnvironment } from '../../lib/bridge';
+import { getClientKvString, setClientKvString } from '../../lib/clientKv';
 import { detectPlatform } from './platform';
 
 export interface AudioFormatChoice {
@@ -51,23 +52,13 @@ export function nextVoiceSpeed(current: number): VoicePlaybackSpeed {
 }
 
 export function loadSavedVoiceSpeed(): VoicePlaybackSpeed {
-  if (typeof window === 'undefined') return DEFAULT_VOICE_SPEED;
-  try {
-    const raw = window.localStorage.getItem(VOICE_SPEED_STORAGE_KEY);
-    if (!raw) return DEFAULT_VOICE_SPEED;
-    return normalizeVoiceSpeed(parseFloat(raw));
-  } catch {
-    return DEFAULT_VOICE_SPEED;
-  }
+  const raw = getClientKvString(VOICE_SPEED_STORAGE_KEY);
+  if (!raw) return DEFAULT_VOICE_SPEED;
+  return normalizeVoiceSpeed(parseFloat(raw));
 }
 
 export function saveVoiceSpeed(speed: VoicePlaybackSpeed): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(VOICE_SPEED_STORAGE_KEY, String(speed));
-  } catch {
-    // ignore storage quota errors
-  }
+  setClientKvString(VOICE_SPEED_STORAGE_KEY, String(speed));
 }
 
 /**

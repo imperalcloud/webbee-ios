@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invokeCommand, isTauriEnvironment } from '../lib/bridge';
+import {
+  CLIENT_KV_CHANGED_EVENT,
+  CLIENT_KV_HYDRATED_EVENT,
+  getClientKvString,
+  setClientKvString,
+} from '../lib/clientKv';
 import { api } from '../lib/api';
 import {
   MobileVoiceRecorder,
@@ -17,39 +23,19 @@ const SEND_SHORTCUT_KEY = 'webbee_composer_send_shortcut';
 const VOICE_AUTOSEND_KEY = 'webbee_voice_autosend';
 
 export function loadComposerSendShortcut(): ComposerSendShortcut {
-  if (typeof window === 'undefined') return 'enter';
-  try {
-    return window.localStorage.getItem(SEND_SHORTCUT_KEY) === 'mod_enter' ? 'mod_enter' : 'enter';
-  } catch {
-    return 'enter';
-  }
+  return getClientKvString(SEND_SHORTCUT_KEY) === 'mod_enter' ? 'mod_enter' : 'enter';
 }
 
 export function saveComposerSendShortcut(mode: ComposerSendShortcut): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(SEND_SHORTCUT_KEY, mode);
-  } catch {
-    // ignore storage errors
-  }
+  setClientKvString(SEND_SHORTCUT_KEY, mode);
 }
 
 export function loadVoiceAutoSendPref(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem(VOICE_AUTOSEND_KEY) === '1';
-  } catch {
-    return false;
-  }
+  return getClientKvString(VOICE_AUTOSEND_KEY) === '1';
 }
 
 export function saveVoiceAutoSendPref(next: boolean): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(VOICE_AUTOSEND_KEY, next ? '1' : '0');
-  } catch {
-    // ignore storage errors
-  }
+  setClientKvString(VOICE_AUTOSEND_KEY, next ? '1' : '0');
 }
 
 export interface UseVoiceDictationOptions {
@@ -119,16 +105,28 @@ export function useVoiceDictation({
       const detail = (e as CustomEvent<number>).detail;
       setTtsSpeedState(normalizeVoiceSpeed(detail ?? loadSavedVoiceSpeed()));
     };
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === VOICE_SPEED_STORAGE_KEY) {
+    const onKvHydrated = () => {
+      setTtsSpeedState(loadSavedVoiceSpeed());
+      setSendShortcutState(loadComposerSendShortcut());
+      setAutoSend(loadVoiceAutoSendPref());
+    };
+    const onKvChanged = (e: Event) => {
+      const key = (e as CustomEvent<{ key?: string }>).detail?.key;
+      if (key === VOICE_SPEED_STORAGE_KEY) {
         setTtsSpeedState(loadSavedVoiceSpeed());
+      } else if (key === SEND_SHORTCUT_KEY) {
+        setSendShortcutState(loadComposerSendShortcut());
+      } else if (key === VOICE_AUTOSEND_KEY) {
+        setAutoSend(loadVoiceAutoSendPref());
       }
     };
     window.addEventListener('webbee-voice-speed-changed', onSpeedChanged);
-    window.addEventListener('storage', onStorage);
+    window.addEventListener(CLIENT_KV_HYDRATED_EVENT, onKvHydrated);
+    window.addEventListener(CLIENT_KV_CHANGED_EVENT, onKvChanged);
     return () => {
       window.removeEventListener('webbee-voice-speed-changed', onSpeedChanged);
-      window.removeEventListener('storage', onStorage);
+      window.removeEventListener(CLIENT_KV_HYDRATED_EVENT, onKvHydrated);
+      window.removeEventListener(CLIENT_KV_CHANGED_EVENT, onKvChanged);
     };
   }, []);
 

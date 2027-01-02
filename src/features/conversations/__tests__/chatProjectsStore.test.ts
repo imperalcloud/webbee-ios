@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resetClientKvMemory } from '../../../lib/clientKv';
 import {
   assignCloudConversationProject,
   assignConversationToProject,
@@ -20,6 +21,7 @@ import {
 
 describe('chatProjectsStore', () => {
   beforeEach(() => {
+    resetClientKvMemory({ includeDeviceScoped: true });
     const store = new Map<string, string>();
     Object.defineProperty(globalThis, 'window', {
       value: {

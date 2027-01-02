@@ -1951,6 +1951,192 @@ public final class WebbeeIOSBridge: NSObject, WCSessionDelegate, UNUserNotificat
         ])
     }
 
+    // MARK: - Biometrics (Face ID / Touch ID / Optic ID via LAContext) & Biometric-Protected Local Key
+
+    private func biometryTypeName(_ type: LABiometryType) -> String {
+        switch type {
+        case .faceID:
+            return "face_id"
+        case .touchID:
+            return "touch_id"
+        case .opticID:
+            return "optic_id"
+        default:
+            return "none"
+        }
+    }
+
+    public func getBiometricsStatusJson() -> String {
+        let context = LAContext()
+        var bioError: NSError?
+        let bioAvailable = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &bioError)
+        let bioType = biometryTypeName(context.biometryType)
+
+        var passcodeError: NSError?
+        let passcodeAvailable = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &passcodeError)
+
+        #if targetEnvironment(simulator)
+        let isSimulator = true
+        #else
+        let isSimulator = false
+        #endif
+
+        var payload: [String: Any] = [
+            "supported": true,
+            "available": bioAvailable,
+            "biometry_type": bioAvailable ? bioType : (passcodeAvailable ? "passcode" : "none"),
+            "hardware_biometry_type": bioType,
+            "passcode_fallback_available": passcodeAvailable,
+            "simulator": isSimulator,
+        ]
+        if !bioAvailable, let err = bioError {
+            payload["error"] = err.localizedDescription
+        }
+        return jsonString(from: payload)
+    }
+
+    public func authenticateBiometricsJson(reason: String, allowDevicePasscode: Bool) -> String {
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = cleanReason.isEmpty ? "Confirm sensitive Webbee action" : cleanReason
+
+        let context = LAContext()
+        var policyError: NSError?
+        let policy: LAPolicy
+        var authMethod = "none"
+
+        if context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &policyError) {
+            policy = allowDevicePasscode ? .deviceOwnerAuthentication : .deviceOwnerAuthenticationWithBiometrics
+            authMethod = biometryTypeName(context.biometryType)
+            if authMethod == "none" {
+                authMethod = "biometric"
+            }
+        } else if allowDevicePasscode && context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) {
+            policy = .deviceOwnerAuthentication
+            authMethod = "passcode"
+        } else {
+            return jsonString(from: [
+                "ok": false,
+                "supported": false,
+                "available": false,
+                "auth_method": "unavailable",
+                "fallback_allowed": true,
+                "error": policyError?.localizedDescription ?? "Biometric authentication unavailable",
+            ])
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var verified = false
+        var evalErrorMsg: String? = nil
+        context.evaluatePolicy(policy, localizedReason: prompt) { ok, err in
+            verified = ok
+            evalErrorMsg = err?.localizedDescription
+            semaphore.signal()
+        }
+        let waitRes = semaphore.wait(timeout: .now() + 45.0)
+        guard waitRes == .success, verified else {
+            return jsonString(from: [
+                "ok": false,
+                "supported": true,
+                "available": true,
+                "auth_method": authMethod,
+                "fallback_allowed": false,
+                "error": evalErrorMsg ?? (waitRes == .timedOut ? "Biometric authentication timed out" : "Biometric authentication cancelled"),
+            ])
+        }
+
+        return jsonString(from: [
+            "ok": true,
+            "supported": true,
+            "available": true,
+            "auth_method": authMethod,
+            "authenticated_at": Int(Date().timeIntervalSince1970),
+        ])
+    }
+
+    /// Returns a standard-base64 encoded secret of `byteLen` bytes protected by iOS Biometrics /
+    /// device passcode (`SecAccessControlCreateWithFlags(.userPresence)` on physical devices,
+    /// with clean Keychain fallback on simulator where biometric ACLs may not be enrolled).
+    public func keychainGetOrCreateBiometricSecret(
+        service: String,
+        account: String,
+        byteLen: Int,
+        reason: String
+    ) -> String? {
+        let cleanService = service.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanService.isEmpty, !cleanAccount.isEmpty, byteLen > 0, byteLen <= 4096 else {
+            return nil
+        }
+
+        let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = cleanReason.isEmpty ? "Unlock Webbee local encryption key" : cleanReason
+
+        let authContext = LAContext()
+        authContext.localizedReason = prompt
+
+        let readQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationContext as String: authContext,
+        ]
+        var result: AnyObject?
+        if SecItemCopyMatching(readQuery as CFDictionary, &result) == errSecSuccess,
+           let data = result as? Data,
+           data.count == byteLen {
+            return data.base64EncodedString()
+        }
+
+        var randomBytes = [UInt8](repeating: 0, count: byteLen)
+        let rngStatus = SecRandomCopyBytes(kSecRandomDefault, byteLen, &randomBytes)
+        guard rngStatus == errSecSuccess else {
+            NSLog("[WebbeeIOSBridge] SecRandomCopyBytes failed for biometric secret: %d", rngStatus)
+            return nil
+        }
+        let secretData = Data(randomBytes)
+
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+
+        #if !targetEnvironment(simulator)
+        if let access = SecAccessControlCreateWithFlags(
+            nil,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            .userPresence,
+            nil
+        ) {
+            let bioAddQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: cleanService,
+                kSecAttrAccount as String: cleanAccount,
+                kSecValueData as String: secretData,
+                kSecAttrAccessControl as String: access,
+            ]
+            if SecItemAdd(bioAddQuery as CFDictionary, nil) == errSecSuccess {
+                return secretData.base64EncodedString()
+            }
+        }
+        #endif
+
+        let fallbackAddQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cleanService,
+            kSecAttrAccount as String: cleanAccount,
+            kSecValueData as String: secretData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        guard SecItemAdd(fallbackAddQuery as CFDictionary, nil) == errSecSuccess else {
+            return nil
+        }
+        return secretData.base64EncodedString()
+    }
+
     // MARK: - Zero-Trust Local SQLite Storage Protection (iOS FileProtection + Exclude from iCloud Backup)
 
     @objc public func protectLocalStoragePath(_ rawPath: String) -> Bool {
@@ -2201,4 +2387,44 @@ public func webbee_ios_register_rust_runtime_event_handler(
     _ handlerFn: WebbeeIOSBridge.RustRuntimeEventFn?
 ) {
     WebbeeIOSBridge.shared.registerRustRuntimeEventHandler(handlerFn)
+}
+
+@_cdecl("webbee_ios_biometrics_status")
+public func webbee_ios_biometrics_status() -> UnsafeMutablePointer<CChar>? {
+    let json = WebbeeIOSBridge.shared.getBiometricsStatusJson()
+    return strdup(json)
+}
+
+@_cdecl("webbee_ios_biometrics_authenticate")
+public func webbee_ios_biometrics_authenticate(
+    _ reason: UnsafePointer<CChar>?,
+    _ allowDevicePasscode: Bool
+) -> UnsafeMutablePointer<CChar>? {
+    let r = reason.map { String(cString: $0) } ?? ""
+    let json = WebbeeIOSBridge.shared.authenticateBiometricsJson(
+        reason: r,
+        allowDevicePasscode: allowDevicePasscode
+    )
+    return strdup(json)
+}
+
+@_cdecl("webbee_ios_keychain_get_or_create_biometric_secret")
+public func webbee_ios_keychain_get_or_create_biometric_secret(
+    _ service: UnsafePointer<CChar>?,
+    _ account: UnsafePointer<CChar>?,
+    _ byteLen: Int,
+    _ reason: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>? {
+    let svc = service.map { String(cString: $0) } ?? ""
+    let acc = account.map { String(cString: $0) } ?? ""
+    let r = reason.map { String(cString: $0) } ?? ""
+    guard let b64 = WebbeeIOSBridge.shared.keychainGetOrCreateBiometricSecret(
+        service: svc,
+        account: acc,
+        byteLen: byteLen,
+        reason: r
+    ) else {
+        return nil
+    }
+    return strdup(b64)
 }

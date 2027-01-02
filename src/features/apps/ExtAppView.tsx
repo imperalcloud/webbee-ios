@@ -769,10 +769,14 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
             typeof params.period === 'string' && params.period.trim()
               ? params.period.trim().toLowerCase()
               : 'monthly';
+          const provider =
+            typeof params.provider === 'string' && params.provider.trim()
+              ? params.provider.trim().toLowerCase()
+              : undefined;
           const panelBase = (shell?.settings?.panel_url || DEFAULT_PANEL_URL).replace(/\/+$/, '');
-          const panelCheckoutUrl = `${panelBase}/billing?checkout=1&plan=${encodeURIComponent(plan)}&period=${encodeURIComponent(period)}`;
+          const panelCheckoutUrl = `${panelBase}/billing?checkout=1&plan=${encodeURIComponent(plan)}&period=${encodeURIComponent(period)}${provider ? `&provider=${encodeURIComponent(provider)}` : ''}`;
           try {
-            const checkoutRes = await api.createBillingCheckoutSession(plan, period);
+            const checkoutRes = await api.createBillingCheckoutSession(plan, period, provider);
             const targetUrl =
               (typeof checkoutRes.checkout_url === 'string' && checkoutRes.checkout_url.trim()) ||
               (typeof checkoutRes.url === 'string' && checkoutRes.url.trim()) ||
@@ -782,7 +786,7 @@ export const ExtAppView: React.FC<ExtAppViewProps> = ({
               tx('extAppView.secure_stripe_checkout_opened_in')
             );
           } catch {
-            // If direct checkout endpoint requires browser Stripe Elements, route seamlessly to web panel billing checkout
+            // If direct checkout endpoint requires browser embedded elements, route seamlessly to web panel billing checkout
             await openExternalUrl(panelCheckoutUrl);
             setNotice(
               tx('extAppView.opened_imperal_web_panel_subscription')

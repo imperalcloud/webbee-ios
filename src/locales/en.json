@@ -963,7 +963,7 @@
   "extAppView.overview_plan": "Overview & Plan",
   "extAppView.refresh": "Refresh",
   "extAppView.secrets": "Secrets",
-  "extAppView.secure_stripe_checkout_opened_in": "Secure Stripe checkout opened in your browser. Click Refresh once completed.",
+  "extAppView.secure_stripe_checkout_opened_in": "Secure checkout opened in your browser. Click Refresh once completed.",
   "extAppView.settings_secrets": "Settings & Secrets",
   "extAppView.sidebar": "Sidebar",
   "extAppView.this_extension_operates_via_webbee": "This extension operates via Webbee tools in chat and background tasks.",

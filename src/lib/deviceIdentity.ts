@@ -3,6 +3,7 @@
 
 import { detectPlatform } from '../features/mobile/platform';
 import { invokeCommand, isTauriEnvironment } from './bridge';
+import { getClientKvString, setClientKvString } from './clientKv';
 import { IMPERAL_APP_VERSION } from './imperalConfig';
 
 export const WEBBEE_MOBILE_APP_VERSION = IMPERAL_APP_VERSION;
@@ -48,21 +49,14 @@ export interface DeviceAssertionPayload {
 const FALLBACK_DEVICE_ID_STORAGE_KEY = 'webbee_device_identity_id_v1';
 
 function getOrCreateFallbackDeviceId(): string {
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      const existing = window.localStorage.getItem(FALLBACK_DEVICE_ID_STORAGE_KEY)?.trim();
-      if (existing) return existing;
-      const generated =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-          ? `dev_${crypto.randomUUID()}`
-          : `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-      window.localStorage.setItem(FALLBACK_DEVICE_ID_STORAGE_KEY, generated);
-      return generated;
-    } catch {
-      // ignore storage errors
-    }
-  }
-  return 'dev_webbee_mobile_ephemeral';
+  const existing = getClientKvString(FALLBACK_DEVICE_ID_STORAGE_KEY)?.trim();
+  if (existing) return existing;
+  const generated =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `dev_${crypto.randomUUID()}`
+      : `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  setClientKvString(FALLBACK_DEVICE_ID_STORAGE_KEY, generated);
+  return generated;
 }
 
 function parseOsVersionFromUserAgent(ua: string, platform: string): string {

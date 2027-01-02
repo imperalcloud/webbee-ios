@@ -1,3 +1,5 @@
+#![allow(unused_imports)]
+
 //! Compatibility façade delegating Webbee Mobile SQLite Schema v2 operations to the
 //! shared Pure-Rust `imperal-client-core` crate (Master Spec v1.1 §8.2 & §11 Phase 4).
 //!

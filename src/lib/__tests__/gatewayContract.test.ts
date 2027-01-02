@@ -53,7 +53,7 @@ function collectFiles(dir: string, exts: Set<string>, out: string[] = []): strin
       const ext = path.extname(entry.name);
       if (!exts.has(ext)) continue;
       if (/\.(test|spec)\.[cm]?[jt]sx?$/.test(entry.name)) continue;
-      if (/_test\.rs$/.test(entry.name)) continue;
+      if (entry.name === 'tests.rs' || /_test\.rs$/.test(entry.name)) continue;
       if (entry.name === 'gatewayContractManifest.ts') continue;
       out.push(full);
     }
@@ -291,14 +291,26 @@ describe('Static Cross-Language Gateway Contract Guard (TS + Rust + Watch Swift)
   });
 
   it('guards fixed payload regressions in Rust voice_set_reply_pref and TS Telegram/Extensions/Settings/Billing/Marketplace', () => {
-    const roomsRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri', 'src', 'rooms.rs'), 'utf8');
+    const roomsFile = path.join(REPO_ROOT, 'src-tauri', 'src', 'rooms.rs');
+    const roomsDir = path.join(REPO_ROOT, 'src-tauri', 'src', 'rooms');
+    const roomsRs = fs.existsSync(roomsDir)
+      ? collectFiles(roomsDir, new Set(['.rs']))
+          .sort()
+          .map((f) => fs.readFileSync(f, 'utf8'))
+          .join('\n')
+      : fs.readFileSync(roomsFile, 'utf8');
     const fnStart = roomsRs.indexOf('pub async fn voice_set_reply_pref');
     expect(fnStart).toBeGreaterThan(-1);
     const fnSlice = roomsRs.slice(fnStart, fnStart + 900);
     expect(fnSlice).toContain('build_voice_reply_pref_body');
     expect(fnSlice).not.toContain('"reply_mode": reply_mode');
 
-    const apiTs = fs.readFileSync(path.join(REPO_ROOT, 'src', 'lib', 'api.ts'), 'utf8');
+    const apiDir = path.join(REPO_ROOT, 'src', 'lib', 'api');
+    const apiFiles = [
+      path.join(REPO_ROOT, 'src', 'lib', 'api.ts'),
+      ...(fs.existsSync(apiDir) ? collectFiles(apiDir, new Set(['.ts'])).sort() : []),
+    ];
+    const apiTs = apiFiles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
     expect(apiTs).not.toContain("'/v1/settings'");
     expect(apiTs).not.toContain("'/v1/auth/sessions/device-key'");
     expect(apiTs).not.toContain("'/v1/agent/sessions/active'");

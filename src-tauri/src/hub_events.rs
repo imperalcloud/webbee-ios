@@ -49,6 +49,85 @@ pub struct PushDeviceRegistration {
     pub bundle_id: Option<String>,
 }
 
+/// Zero-Trust status snapshot of APNs push device registration (never exposes raw token bytes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushDeviceStatus {
+    pub registered: bool,
+    pub device_id: String,
+    pub platform: String,
+    pub environment: String,
+    pub bundle_id: Option<String>,
+    pub token_fingerprint: Option<String>,
+}
+
+/// Summary of one native offline outbox flush cycle (BGAppRefreshTask / foreground wake).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct OutboxFlushSummary {
+    pub inspected: usize,
+    pub sent: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+const MAX_OUTBOX_FLUSH_BATCH: usize = 10;
+const MAX_OUTBOX_ATTEMPTS: i64 = 5;
+
+fn push_token_fingerprint(token: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let clean = token.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(clean.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in digest.iter().take(8) {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    Some(hex)
+}
+
+pub(crate) fn build_push_device_status(
+    device_id: &str,
+    cached: Option<&PushDeviceRegistration>,
+) -> PushDeviceStatus {
+    match cached {
+        Some(reg) => PushDeviceStatus {
+            registered: !reg.token.trim().is_empty(),
+            device_id: device_id.to_string(),
+            platform: reg.platform.clone(),
+            environment: reg.environment.clone(),
+            bundle_id: reg.bundle_id.clone(),
+            token_fingerprint: push_token_fingerprint(&reg.token),
+        },
+        None => PushDeviceStatus {
+            registered: false,
+            device_id: device_id.to_string(),
+            platform: "ios".to_string(),
+            environment: "production".to_string(),
+            bundle_id: None,
+            token_fingerprint: None,
+        },
+    }
+}
+
+pub(crate) fn is_flushable_outbox_row(row: &crate::local_store::LocalOutboxRow) -> bool {
+    let cmid = row.client_msg_id.trim();
+    let cid = row.conversation_id.trim();
+    if cmid.is_empty() || cid.is_empty() || row.text.trim().is_empty() {
+        return false;
+    }
+    if cid.starts_with("draft_") || cid.starts_with("local_") {
+        return false;
+    }
+    if matches!(row.status.trim(), "sent" | "sending") {
+        return false;
+    }
+    if row.attempts >= MAX_OUTBOX_ATTEMPTS {
+        return false;
+    }
+    true
+}
+
 fn cached_push_registration() -> &'static Mutex<Option<PushDeviceRegistration>> {
     static REG: OnceLock<Mutex<Option<PushDeviceRegistration>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(None))
@@ -715,19 +794,181 @@ pub async fn unregister_push_device(gateway_url: Option<&str>) -> Result<bool, S
     Ok(resp.status().is_success() || resp.status().as_u16() == 404)
 }
 
+/// Drains queued offline SQLite `outbox` messages via `POST /v1/chat/send` natively in Rust.
+/// Runs during iOS `BGAppRefreshTask`, foreground resume, and explicit `hub_flush_offline_outbox`
+/// calls so queued messages deliver reliably even when WKWebView is suspended.
+pub async fn flush_offline_outbox_once(gateway_url: Option<&str>) -> OutboxFlushSummary {
+    let mut summary = OutboxFlushSummary::default();
+    if crate::keychain::load_stored_credentials_sync().is_none() {
+        return summary;
+    }
+    let rows = match crate::local_store::with_active_user_db(|conn| {
+        crate::local_store::list_outbox_in(conn)
+    }) {
+        Ok(list) => list,
+        Err(_) => return summary,
+    };
+    if rows.is_empty() {
+        return summary;
+    }
+    let gw = resolve_gateway_url(gateway_url).await;
+    let url = format!("{}/v1/chat/send", gw);
+    if validate_gateway_url(&url).is_err() {
+        return summary;
+    }
+    let Ok(client) = http_client() else {
+        return summary;
+    };
+
+    for row in rows.into_iter().take(MAX_OUTBOX_FLUSH_BATCH) {
+        summary.inspected += 1;
+        if !is_flushable_outbox_row(&row) {
+            summary.skipped += 1;
+            continue;
+        }
+        let cmid = row.client_msg_id.trim().to_string();
+        let cid = row.conversation_id.trim().to_string();
+        let owner_opt = {
+            let trimmed = row.owner_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        };
+
+        let _ = crate::local_store::with_active_user_db(|conn| {
+            let _ = crate::local_store::update_outbox_status_in(conn, &cmid, "sending", None, true)?;
+            Ok(())
+        });
+
+        let mut body = crate::rooms::build_desktop_chat_send_payload(
+            &row.text,
+            Some(&cid),
+            row.ext_id.as_deref(),
+            row.attachments.clone(),
+        );
+        crate::rooms::attach_chat_send_owner_id(&mut body, owner_opt);
+        crate::rooms::attach_chat_send_client_msg_id(&mut body, Some(&cmid));
+        if let Some(vm) = row
+            .voice_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| matches!(*m, "live" | "off"))
+        {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("voice_mode".to_string(), Value::String(vm.to_string()));
+            }
+        }
+
+        let resp_res = send_authed_raw(&gw, || {
+            Ok(client
+                .post(&url)
+                .header("Accept", "application/json")
+                .json(&body))
+        })
+        .await;
+
+        match resp_res {
+            Ok(resp) if resp.status().is_success() => {
+                let payload: Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+                let returned_cid = payload
+                    .get("conversation_id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| cid.clone());
+                let returned_mid = payload
+                    .get("user_message_id")
+                    .or_else(|| payload.get("message_id"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| cmid.clone());
+                let user_seq = payload.get("user_seq").and_then(Value::as_i64).unwrap_or(0);
+                let ts = payload
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(crate::local_store::now_iso_rfc3339);
+
+                let msg_row = crate::local_store::LocalMessageRow {
+                    id: returned_mid,
+                    client_msg_id: Some(cmid.clone()),
+                    conversation_id: returned_cid,
+                    owner_id: row.owner_id.trim().to_string(),
+                    seq: user_seq,
+                    role: "user".to_string(),
+                    content: row.text.clone(),
+                    status: "done".to_string(),
+                    msg_type: "message".to_string(),
+                    surface: Some(canonical_surface().to_string()),
+                    actor_id: None,
+                    attachments: row.attachments.clone(),
+                    meta: None,
+                    ts,
+                    optimistic_state: "sent".to_string(),
+                };
+                let _ = crate::local_store::with_active_user_db(|conn| {
+                    let _ = crate::local_store::upsert_messages_in(conn, &[msg_row])?;
+                    let _ = crate::local_store::remove_outbox_in(conn, &cmid)?;
+                    Ok(())
+                });
+                summary.sent += 1;
+            }
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let err_msg = format!("HTTP {}", status);
+                let _ = crate::local_store::with_active_user_db(|conn| {
+                    let _ = crate::local_store::update_outbox_status_in(
+                        conn,
+                        &cmid,
+                        "failed",
+                        Some(&err_msg),
+                        false,
+                    )?;
+                    Ok(())
+                });
+                summary.failed += 1;
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                let _ = crate::local_store::with_active_user_db(|conn| {
+                    let _ = crate::local_store::update_outbox_status_in(
+                        conn,
+                        &cmid,
+                        "failed",
+                        Some(&err_msg),
+                        false,
+                    )?;
+                    Ok(())
+                });
+                summary.failed += 1;
+            }
+        }
+    }
+
+    if summary.sent > 0 {
+        if let Some(app) = crate::mobile_bridge::app_handle() {
+            let _ = app.emit("hub_outbox_flushed", &summary);
+        }
+    }
+    summary
+}
+
 /// Performs a single low-power authenticated check of open sign-in requests and pending
-/// confirmations (used by iOS `BGAppRefreshTask` and instant foreground wake).
+/// confirmations, plus flushes any queued offline outbox messages (used by iOS
+/// `BGAppRefreshTask` and instant foreground wake).
 /// Fires native local iOS notifications for any unseen alerts and returns `true` when sync succeeded.
 pub async fn sync_background_alerts_once() -> bool {
     if crate::keychain::load_stored_credentials_sync().is_none() {
         return false;
     }
+    let outbox_summary = flush_offline_outbox_once(None).await;
     let gw = resolve_gateway_url(None).await;
     let Ok(client) = http_client() else {
-        return false;
+        return outbox_summary.sent > 0;
     };
 
-    let mut any_ok = false;
+    let mut any_ok = outbox_summary.sent > 0;
     let mut fired_any = false;
 
     // 1. Open sign-in requests addressed to this account
@@ -1133,6 +1374,25 @@ pub async fn unregister_push_device_token(gateway_url: Option<String>) -> Result
     unregister_push_device(gateway_url.as_deref()).await
 }
 
+/// Returns Zero-Trust APNs push registration status (SHA-256 fingerprint only, never raw token).
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_push_device_status() -> PushDeviceStatus {
+    let device_id = crate::device_key::get_or_create_device_id();
+    let cached = cached_push_registration()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    build_push_device_status(&device_id, cached.as_ref())
+}
+
+/// Explicitly flushes queued offline SQLite outbox messages natively via Auth Gateway.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn hub_flush_offline_outbox(
+    gateway_url: Option<String>,
+) -> Result<OutboxFlushSummary, String> {
+    Ok(flush_offline_outbox_once(gateway_url.as_deref()).await)
+}
+
 /// Called from Swift `WebbeeIOSBridge` when the iOS app returns to foreground.
 #[cfg(target_os = "ios")]
 #[no_mangle]
@@ -1442,5 +1702,57 @@ mod tests {
         }
         assert!(stream_revoked_reason(Some("message"), Some(&json!({ "action": "updated" }))).is_none());
         assert!(stream_revoked_reason(None, None).is_none());
+    }
+
+    #[test]
+    fn push_device_status_masks_raw_token_with_fingerprint() {
+        let empty = super::build_push_device_status("ios_dev_1", None);
+        assert!(!empty.registered);
+        assert_eq!(empty.device_id, "ios_dev_1");
+        assert!(empty.token_fingerprint.is_none());
+
+        let reg = PushDeviceRegistration {
+            token: "aabbccddeeff00112233445566778899".to_string(),
+            platform: "ios".to_string(),
+            environment: "production".to_string(),
+            bundle_id: Some("io.imperal.webbee.mobile".to_string()),
+        };
+        let status = super::build_push_device_status("ios_dev_1", Some(&reg));
+        assert!(status.registered);
+        assert_eq!(status.bundle_id.as_deref(), Some("io.imperal.webbee.mobile"));
+        let fp = status.token_fingerprint.expect("sha256 fingerprint");
+        assert_eq!(fp.len(), 16);
+        assert_ne!(fp, reg.token);
+    }
+
+    #[test]
+    fn filters_outbox_rows_for_background_flush_safely() {
+        let base = crate::local_store::LocalOutboxRow {
+            client_msg_id: "cmid_1".to_string(),
+            conversation_id: "conv_123".to_string(),
+            owner_id: String::new(),
+            text: "Queued offline hello".to_string(),
+            ext_id: None,
+            attachments: None,
+            voice_mode: None,
+            status: "pending".to_string(),
+            attempts: 0,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(super::is_flushable_outbox_row(&base));
+
+        let mut draft = base.clone();
+        draft.conversation_id = "draft_abc".to_string();
+        assert!(!super::is_flushable_outbox_row(&draft));
+
+        let mut sending = base.clone();
+        sending.status = "sending".to_string();
+        assert!(!super::is_flushable_outbox_row(&sending));
+
+        let mut exhausted = base.clone();
+        exhausted.attempts = 5;
+        assert!(!super::is_flushable_outbox_row(&exhausted));
     }
 }

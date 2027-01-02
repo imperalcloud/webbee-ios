@@ -25,6 +25,9 @@ extern "C" {
 	char *webbee_ios_sign_device_assertion(const char *challenge, const char *reason);
 	char *webbee_ios_keychain_get_or_create_secret(const char *service, const char *account, size_t byte_len);
 	bool webbee_ios_keychain_delete_secret(const char *service, const char *account);
+	char *webbee_ios_biometrics_status(void);
+	char *webbee_ios_biometrics_authenticate(const char *reason, bool allow_device_passcode);
+	char *webbee_ios_keychain_get_or_create_biometric_secret(const char *service, const char *account, size_t byte_len, const char *reason);
 	bool webbee_ios_protect_path(const char *path);
 	char *webbee_ios_get_runtime_status(void);
 	void webbee_ios_register_rust_watch_approver(
@@ -83,6 +86,12 @@ extern "C" {
 		char *(*get_runtime_status_fn)(void),
 		void (*free_str_fn)(char *)
 	);
+	void webbee_register_ios_biometrics_hooks(
+		char *(*status_fn)(void),
+		char *(*authenticate_fn)(const char *, bool),
+		char *(*biometric_secret_fn)(const char *, const char *, size_t, const char *),
+		void (*free_str_fn)(char *)
+	);
 }
 
 int main(int argc, char * argv[]) {
@@ -115,6 +124,12 @@ int main(int argc, char * argv[]) {
 	webbee_register_ios_storage_protect_hook(&webbee_ios_protect_path);
 	webbee_register_ios_runtime_status_hook(
 		&webbee_ios_get_runtime_status,
+		&webbee_ios_free_string
+	);
+	webbee_register_ios_biometrics_hooks(
+		&webbee_ios_biometrics_status,
+		&webbee_ios_biometrics_authenticate,
+		&webbee_ios_keychain_get_or_create_biometric_secret,
 		&webbee_ios_free_string
 	);
 	webbee_ios_register_rust_watch_approver(

@@ -30,6 +30,11 @@ import type { ResolvedLocale } from '../../lib/ui-helpers';
 import { textGroup, tx } from '../../lib/i18n';
 import { api, ApiRequestError } from '../../lib/api';
 import { invokeCommand, isTauriEnvironment, listenEvent } from '../../lib/bridge';
+import {
+  CLIENT_KV_HYDRATED_EVENT,
+  getClientKvString,
+  setClientKvString,
+} from '../../lib/clientKv';
 import { mobileBellSource } from '../../lib/bellSource';
 import { lookupDeviceCode } from '../verification/deviceLookup';
 import { securitySettingsUrl } from '../../lib/panelLinks';
@@ -185,9 +190,8 @@ interface LedgerEntry {
 const LEDGER_STORAGE_KEY = 'webbee_mobile_2step_ledger_v1';
 
 function loadStoredLedger(): LedgerEntry[] {
-  if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(LEDGER_STORAGE_KEY);
+    const raw = getClientKvString(LEDGER_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -200,11 +204,10 @@ function loadStoredLedger(): LedgerEntry[] {
 }
 
 function saveStoredLedger(entries: LedgerEntry[]): void {
-  if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(LEDGER_STORAGE_KEY, JSON.stringify(entries.slice(0, 30)));
+    setClientKvString(LEDGER_STORAGE_KEY, JSON.stringify(entries.slice(0, 30)));
   } catch {
-    // ignore storage quota errors
+    // ignore serialization errors
   }
 }
 
@@ -349,6 +352,17 @@ export const MobileUltraShell: React.FC<MobileUltraShellProps> = ({
   const [twoStepBusy, setTwoStepBusy] = useState(false);
   const [twoStepError, setTwoStepError] = useState<string | null>(null);
   const [ledgerHistory, setLedgerHistory] = useState<LedgerEntry[]>(() => loadStoredLedger());
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onHydrated = () => {
+      const hydrated = loadStoredLedger();
+      if (hydrated.length > 0) {
+        setLedgerHistory(hydrated);
+      }
+    };
+    window.addEventListener(CLIENT_KV_HYDRATED_EVENT, onHydrated);
+    return () => window.removeEventListener(CLIENT_KV_HYDRATED_EVENT, onHydrated);
+  }, []);
   const [dismissedAlertDigest, setDismissedAlertDigest] = useState<string>(() => {
     try {
       return window.sessionStorage.getItem('webbee.mobile.dismissed_security_alert') || '';

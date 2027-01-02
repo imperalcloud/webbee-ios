@@ -27,6 +27,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { invokeCommand } from '../../lib/bridge';
+import { getClientKvString, setClientKvString } from '../../lib/clientKv';
 import { DEFAULT_GATEWAY_URL, DEFAULT_PANEL_URL, isValidGatewayUrl } from '../../lib/imperalConfig';
 import {
   api,
@@ -414,10 +415,7 @@ export function SettingsTab({
         if (rawMode === 'when_spoken' || rawMode === 'always') {
           resolvedMode = rawMode;
         } else if (rawMode === 'on') {
-          const savedLocal =
-            typeof window !== 'undefined'
-              ? window.localStorage.getItem('webbee_voice_reply_mode_pref')
-              : null;
+          const savedLocal = getClientKvString('webbee_voice_reply_mode_pref');
           resolvedMode = savedLocal === 'always' ? 'always' : 'when_spoken';
         }
         setVoicePref({
@@ -451,7 +449,7 @@ export function SettingsTab({
     try {
       await onSaveSettings(nextDraft);
       api.setBaseUrl(nextDraft.gateway_url.trim().replace(/\/+$/, ''));
-      localStorage.setItem('imp_gateway_url', nextDraft.gateway_url.trim().replace(/\/+$/, ''));
+      setClientKvString('imp_gateway_url', nextDraft.gateway_url.trim().replace(/\/+$/, ''));
       setSavedToast(t('settings.saved_toast'));
       setTimeout(() => setSavedToast(null), 2600);
     } catch (err) {
@@ -481,14 +479,14 @@ export function SettingsTab({
 
   const handleSaveVoicePref = async (nextPref: VoiceReplyPref) => {
     setVoicePref(nextPref);
+    setClientKvString('webbee_voice_reply_mode_pref', nextPref.reply_mode);
     if (typeof window !== 'undefined') {
       try {
-        window.localStorage.setItem('webbee_voice_reply_mode_pref', nextPref.reply_mode);
         window.dispatchEvent(
           new CustomEvent('webbee-voice-reply-pref-changed', { detail: nextPref })
         );
       } catch {
-        // ignore storage errors
+        // ignore event dispatch errors
       }
     }
     setSavingVoice(true);

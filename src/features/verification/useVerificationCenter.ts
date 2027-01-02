@@ -1,4 +1,5 @@
 import { isLiveConfirmation } from '@imperal/ui-kit/work';
+import { verifySensitiveConsentAction } from '../../lib/biometrics';
 import { canReleaseOnThisDevice, needsDeviceRelease, signDecision } from '../../lib/deviceRelease';
 import { isTauriEnvironment, listenEvent } from '../../lib/bridge';
 import { localStore } from '../../lib/localStore';
@@ -455,6 +456,12 @@ export function useVerificationCenter(
             client_name: 'Webbee CLI Preview',
           };
         }
+        const bio = await verifySensitiveConsentAction(
+          tx('useVerificationCenter.confirm_device_sign_in') || 'Confirm device sign-in'
+        );
+        if (!bio.allowed) {
+          throw new Error(bio.error || 'Biometric verification cancelled');
+        }
         const res = await client.approveDeviceCode(rawCode);
         void refresh();
         return res;
@@ -537,15 +544,27 @@ export function useVerificationCenter(
           opts = { ...(opts ?? {}), ownerId: sharedOwnerId };
         }
         const approving = decision === 'approve' || decision === 'confirm' || decision === 'accept';
+        let biometricsVerifiedByAssertion = false;
         if (approving && needsDeviceRelease(gate) && canReleaseOnThisDevice() && gate && !opts?.deviceAssertion) {
           try {
             opts = { ...(opts ?? {}), ...(await signDecision(gate, 'approve')) };
+            biometricsVerifiedByAssertion = true;
           } catch (err) {
             return {
               ok: false,
               error:
                 tx('useVerificationCenter.not_confirmed_on_this_computer') +
                 (err instanceof Error ? err.message : String(err)),
+            };
+          }
+        }
+        if (approving && !biometricsVerifiedByAssertion && !opts?.deviceAssertion) {
+          const reason = (gate?.summary || 'Confirm sensitive Webbee action').toString();
+          const bio = await verifySensitiveConsentAction(reason);
+          if (!bio.allowed) {
+            return {
+              ok: false,
+              error: bio.error || 'Biometric verification cancelled',
             };
           }
         }
@@ -917,6 +936,10 @@ export function useVerificationCenter(
 
   const approveSignInRequest = useCallback(
     async (requestId: string, userCode: string) => {
+      const bio = await verifySensitiveConsentAction('Approve sign-in request on new device');
+      if (!bio.allowed) {
+        throw new Error(bio.error || 'Biometric verification cancelled');
+      }
       try {
         await client.approveSignInRequest(requestId, userCode);
       } catch (err) {

@@ -2,25 +2,24 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   DFileUpload,
   DBadge,
-  type UIAction,
 } from '@imperal/ui-kit';
 import {
   Send as SendIcon,
   Volume2,
   VolumeX,
-  Check,
   X,
   Coins,
   PanelLeftOpen,
   AlertCircle,
   Paperclip,
-  Copy,
-  Share2,
-  Zap,
-  ChevronRight,
   Wrench,
 } from 'lucide-react';
-import { invokeCommand, listenEvent, isTauriEnvironment, openExternalUrl } from '../../lib/bridge';
+import { invokeCommand, listenEvent, isTauriEnvironment } from '../../lib/bridge';
+import {
+  CLIENT_KV_HYDRATED_EVENT,
+  getClientKvString,
+  setClientKvString,
+} from '../../lib/clientKv';
 import { api } from '../../lib/api';
 import {
   applyChannelAConversationDelta,
@@ -35,35 +34,18 @@ import {
   type HubConversationEventPayload,
 } from '../../lib/localStore';
 import { notifyWebbeeAttention, unlockWebbeeNotificationAudio } from '../../lib/notifications';
-import { useI18n, formatIsoShort, isPreviewRuntime, UiMarkdown } from '../../lib/ui-helpers';
+import { useI18n, isPreviewRuntime } from '../../lib/ui-helpers';
 import { classifyConversationChannel } from '../../lib/channelGroups';
-
-function getChannelLabel(
-  conv: Partial<ConversationSummary> & Record<string, unknown>,
-  isRu: boolean
-): string {
-  const ch = classifyConversationChannel(conv);
-  return isRu ? ch.nameRu : ch.nameEn;
-}
 import {
-  MobileVoiceRecorder,
   mobileAudioPlayer,
-  isValidRecordedClip,
   sanitizeSpeakText,
 } from '../mobile/mobileVoice';
 import {
-  AgentMessageCard,
-  ChatAttachmentChips,
   ChatBubble,
   ChatFeedItemWrapper,
   DEFAULT_VOICE_SPEED,
   HiveHome,
-  isAgentMessage,
   normalizeVoiceSpeed,
-  splitLocalFolderNote,
-  type ChatAttachmentChipItem,
-  type ChatMessageSurface,
-  type FileAttachmentStatus,
   type Resident,
   type UnifiedSendShortcut,
   type UnifiedTtsReplyMode,
@@ -71,11 +53,7 @@ import {
 } from '@imperal/ui-kit/work';
 import { VirtualizedChatFeed } from '@imperal/ui-kit/workspace';
 import {
-  MAX_UNIFIED_FILE_UPLOAD_BYTES,
-  createAttachmentPreviewUrl,
-  deleteFile,
   revokeAttachmentPreviewUrl,
-  uploadFile,
 } from '../../lib/files';
 import { canReleaseOnThisDevice } from '../../lib/deviceRelease';
 import { MobileComposerIsland, type MobileComposerMode, type MobileComposerModel } from '../../components/MobileComposerIsland';
@@ -105,7 +83,6 @@ import {
 import { coalesceConversationFeedMessages } from '../../lib/remoteAgentMessages';
 import { getClientSurface } from '../mobile/platform';
 import { GuideMessageBubble, TurnActivityBlock } from './TurnActivityBlock';
-import { chargedLineOf } from '../../lib/turnUsage';
 import {
   applyParsedTurnEvent,
   extractPersistedMessageActivity,
@@ -115,6 +92,21 @@ import {
   resolveChannelBEventName,
   type ActivityGroupEntry,
 } from '../../lib/turnActivity';
+import {
+  blobToBase64,
+  buildPreviewConversations,
+  getChannelLabel,
+  getMessageChips,
+  normalizeStructuredChips,
+  type NextStepChip,
+  type SseStreamEventPayload,
+  type TurnActionItem,
+} from './conversationHelpers';
+import { ConversationMessageItem } from './ConversationMessageItem';
+import { TelegramConnectModal } from './TelegramConnectModal';
+import { useChatAttachments } from './useChatAttachments';
+import { useTelegramConnect } from './useTelegramConnect';
+import { useVoiceDictationRecorder } from './useVoiceDictationRecorder';
 import {
   assignCloudConversationProject,
   assignConversationToProject,
@@ -142,7 +134,6 @@ import {
 import type {
   CentralShareGrant,
   ChatAttachmentRef,
-  ChatFileUploadResult,
   ChatProject,
   ChatSendResponse,
   PresenceParticipant,
@@ -214,222 +205,6 @@ export interface ConversationsViewProps {
   /** Deep-link target agent id to highlight and expand in the left sidebar. */
   focusAgentId?: string | null;
   onClearFocusAgent?: () => void;
-}
-
-interface TurnActionItem {
-  id: string;
-  tool: string;
-  ok?: boolean;
-  summary?: string;
-}
-
-interface SseStreamEventPayload {
-  assistant_message_id?: string;
-  id?: string;
-  event?: string;
-  data?: Record<string, unknown>;
-}
-
-interface PendingUploadFileParam {
-  client_id: string;
-  name: string;
-  size: number;
-  mime_type?: string;
-  data_base64: string;
-}
-
-interface UploadedAttachmentEntry extends ChatAttachmentRef {
-  client_id: string;
-  status: FileAttachmentStatus;
-  progress?: number;
-  previewUrl?: string;
-  error?: string;
-  file?: File;
-  dataBase64?: string;
-  localPath?: string;
-}
-
-type UploadStatusMap = Record<string, { status: 'uploading' | 'ready' | 'error'; error?: string }>;
-
-function getBubbleRadius(role: string, pos: 'first' | 'middle' | 'last' | 'single'): string {
-  if (pos === 'single') {
-    return role === 'user' ? 'rounded-2xl rounded-br-sm' : 'rounded-2xl rounded-bl-sm';
-  }
-  if (role === 'user') {
-    switch (pos) {
-      case 'first':
-        return 'rounded-2xl rounded-br-sm';
-      case 'middle':
-        return 'rounded-2xl rounded-r-sm';
-      case 'last':
-        return 'rounded-2xl rounded-tr-sm';
-    }
-  } else {
-    switch (pos) {
-      case 'first':
-        return 'rounded-2xl rounded-bl-sm';
-      case 'middle':
-        return 'rounded-2xl rounded-l-sm';
-      case 'last':
-        return 'rounded-2xl rounded-tl-sm';
-    }
-  }
-  return 'rounded-2xl';
-}
-
-function getGroupPosition(
-  list: ConversationMessage[],
-  index: number
-): 'first' | 'middle' | 'last' | 'single' {
-  const cur = list[index];
-  const prev = index > 0 ? list[index - 1] : null;
-  const next = index < list.length - 1 ? list[index + 1] : null;
-  const samePrev = prev && prev.role === cur.role;
-  const sameNext = next && next.role === cur.role;
-  if (!samePrev && !sameNext) return 'single';
-  if (!samePrev && sameNext) return 'first';
-  if (samePrev && sameNext) return 'middle';
-  return 'last';
-}
-
-interface NextStepChip {
-  n: number | null;
-  label: string;
-  send: string;
-}
-
-function normalizeStructuredChips(raw: unknown): NextStepChip[] {
-  if (!Array.isArray(raw)) return [];
-  const chips: NextStepChip[] = [];
-  for (const item of raw) {
-    if (chips.length >= 4) break;
-    if (typeof item === 'string') {
-      const label = item.trim();
-      if (label) {
-        chips.push({ n: null, label: label.slice(0, 64), send: label });
-      }
-      continue;
-    }
-    if (item && typeof item === 'object') {
-      const obj = item as Record<string, unknown>;
-      const rawLabel =
-        (typeof obj.label === 'string' && obj.label.trim()) ||
-        (typeof obj.title === 'string' && obj.title.trim()) ||
-        (typeof obj.text === 'string' && obj.text.trim()) ||
-        (typeof obj.send === 'string' && obj.send.trim()) ||
-        '';
-      if (!rawLabel) continue;
-      const rawSend =
-        (typeof obj.send === 'string' && obj.send.trim()) ||
-        (typeof obj.text === 'string' && obj.text.trim()) ||
-        rawLabel;
-      const nVal = typeof obj.n === 'number' && Number.isFinite(obj.n) ? obj.n : null;
-      chips.push({ n: nVal, label: rawLabel.slice(0, 64), send: rawSend });
-    }
-  }
-  return chips;
-}
-
-function getMessageChips(msg?: ConversationMessage | null, fallbackChips?: NextStepChip[]): NextStepChip[] {
-  if (!msg) return [];
-  const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : null;
-  const candidates: unknown[] = [
-    msg.next_steps,
-    msg.suggestions,
-    meta?.next_steps,
-    meta?.suggestions,
-    meta?.chips,
-  ];
-  for (const candidate of candidates) {
-    const parsed = normalizeStructuredChips(candidate);
-    if (parsed.length > 0) return parsed;
-  }
-  return fallbackChips && fallbackChips.length > 0 ? fallbackChips : [];
-}
-
-function resolveMessageAuthorLabel(msg: ConversationMessage): string | undefined {
-  const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : null;
-  if (!meta) return undefined;
-  for (const key of ['author_label', 'sender_label', 'user_label', 'author_name', 'sender_name', 'author']) {
-    const val = meta[key];
-    if (typeof val === 'string' && val.trim()) return val.trim();
-  }
-  return undefined;
-}
-
-function buildPreviewConversations(isRu: boolean): ConversationSummary[] {
-  const now = Date.now();
-  return [
-    {
-      id: 'preview_desktop_1',
-      title: isRu ? 'Архитектура Webbee Desktop' : 'Webbee Desktop Architecture',
-      room_id: '',
-      room_name: '',
-      surface: 'desktop',
-      updated_at: new Date(now - 2 * 60_000).toISOString(),
-      message_count: 14,
-      last_message_preview: isRu ? 'Обновили Conversations и START-меню' : 'Unified Conversations & START launcher',
-    },
-    {
-      id: 'preview_terminal_1',
-      title: 'imperal-gateway deploy',
-      room_id: '',
-      room_name: '',
-      surface: 'terminal',
-      updated_at: new Date(now - 18 * 60_000).toISOString(),
-      message_count: 8,
-    },
-    {
-      id: 'preview_panel_1',
-      title: isRu ? 'Аналитика биллинга' : 'Billing Analytics',
-      room_id: '',
-      room_name: '',
-      surface: 'web-panel',
-      updated_at: new Date(now - 45 * 60_000).toISOString(),
-      message_count: 6,
-    },
-    {
-      id: 'preview_tg_1',
-      title: isRu ? 'Быстрый статус из Telegram' : 'Quick Telegram Status',
-      room_id: '',
-      room_name: '',
-      surface: 'telegram',
-      updated_at: new Date(now - 90 * 60_000).toISOString(),
-      message_count: 4,
-    },
-    {
-      id: 'preview_ios_1',
-      title: isRu ? 'Голосовая заметка с iPhone' : 'iPhone Voice Note',
-      room_id: '',
-      room_name: '',
-      surface: 'ios',
-      updated_at: new Date(now - 140 * 60_000).toISOString(),
-      message_count: 3,
-    },
-    {
-      id: 'preview_auto_1',
-      title: isRu ? 'Ночной аудит серверов' : 'Nightly Server Audit',
-      room_id: '',
-      room_name: '',
-      surface: 'background',
-      updated_at: new Date(now - 300 * 60_000).toISOString(),
-      message_count: 2,
-      status: 'automation',
-    },
-  ];
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const idx = result.indexOf(',');
-      resolve(idx >= 0 ? result.slice(idx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Failed to read audio blob'));
-    reader.readAsDataURL(blob);
-  });
 }
 
 export const ConversationsView: React.FC<ConversationsViewProps> = ({
@@ -556,11 +331,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   const [sharedWithMeOpen, setSharedWithMeOpen] = useState(false);
   const [sharedWithMeCount, setSharedWithMeCount] = useState(0);
   const [projectFilesTarget, setProjectFilesTarget] = useState<ChatProject | null>(null);
-  const [liveDictationTranscript, setLiveDictationTranscript] = useState('');
-  const dictationTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const dictationBusyRef = useRef(false);
-  const dictationBaseDraftRef = useRef('');
-  const dictationLastChunkCountRef = useRef(0);
   const [shareSheetState, setShareSheetState] = useState<{
     open: boolean;
     title: string;
@@ -592,98 +362,115 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }, 2400);
   }, []);
 
-  // Voice state
-  const [recording, setRecording] = useState(false);
-  const [recordingElapsedSec, setRecordingElapsedSec] = useState(0);
-  const [transcribing, setTranscribing] = useState(false);
+  // Voice playback state
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [voicePref, setVoicePref] = useState<VoiceReplyPref>({ reply_mode: 'off' });
 
-  // Attachments state (Unified File Bus /v1/files + immediate optimistic cards)
-  const [attachOpen, setAttachOpen] = useState(false);
-  const [uploadRevision, setUploadRevision] = useState(0);
-  const [uploadStatuses, setUploadStatuses] = useState<UploadStatusMap>({});
-  const [uploadedAttachments, setUploadedAttachments] = useState<UploadedAttachmentEntry[]>([]);
-  const [uploadingFiles, setUploadingFiles] = useState(false);
-  const cancelledUploadsRef = useRef<Set<string>>(new Set());
-  const uploadedAttachmentsRef = useRef<UploadedAttachmentEntry[]>([]);
-  uploadedAttachmentsRef.current = uploadedAttachments;
-  const hasPendingUploads = useMemo(
-    () => uploadingFiles || uploadedAttachments.some((a) => a.status === 'uploading' || a.status === 'queued'),
-    [uploadingFiles, uploadedAttachments]
-  );
+  // Attachments hook (Unified File Bus /v1/files + immediate optimistic cards + Tauri drag-drop)
+  const {
+    attachOpen,
+    setAttachOpen,
+    uploadRevision,
+    setUploadRevision,
+    uploadStatuses,
+    setUploadStatuses,
+    uploadedAttachments,
+    setUploadedAttachments,
+    hasPendingUploads,
+    dragOver,
+    setDragOver,
+    handleFileUploadAction,
+    handleRemoveUploadedAttachment,
+    handleRetryUploadedAttachment,
+    handleUploadBrowserFiles,
+  } = useChatAttachments({
+    conversationId: selectedConv?.id,
+    isRu,
+    t,
+    setError,
+  });
 
   // Panel Hub Composer state & Connected Sessions
   const [draftText, setDraftText] = useState('');
-  const [dragOver, setDragOver] = useState(false);
   const clientSurface = useMemo(() => getClientSurface(), []);
   const isMobileSurface = clientSurface === 'ios' || clientSurface === 'android-phone';
-  const [voiceBands, setVoiceBands] = useState<number[]>(() => new Array(12).fill(0.08));
   const [sendShortcut, setSendShortcut] = useState<UnifiedSendShortcut>(() => {
-    try {
-      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('webbee.sendShortcut') : null;
-      return saved === 'mod_enter' ? 'mod_enter' : 'enter';
-    } catch {
-      return 'enter';
-    }
+    const saved = getClientKvString('webbee.sendShortcut');
+    return saved === 'mod_enter' ? 'mod_enter' : 'enter';
   });
   const handleChangeSendShortcut = useCallback((mode: UnifiedSendShortcut) => {
     setSendShortcut(mode);
-    try {
-      window.localStorage.setItem('webbee.sendShortcut', mode);
-    } catch {
-      // ignore storage restrictions
-    }
+    setClientKvString('webbee.sendShortcut', mode);
   }, []);
   const [ttsSpeed, setTtsSpeed] = useState<VoicePlaybackSpeed>(() => {
-    try {
-      const saved = typeof window !== 'undefined' ? window.localStorage.getItem('webbee.ttsSpeed') : null;
-      return saved ? normalizeVoiceSpeed(Number(saved)) : DEFAULT_VOICE_SPEED;
-    } catch {
-      return DEFAULT_VOICE_SPEED;
-    }
+    const saved = getClientKvString('webbee.ttsSpeed');
+    return saved ? normalizeVoiceSpeed(Number(saved)) : DEFAULT_VOICE_SPEED;
   });
   const handleChangeTtsSpeed = useCallback((speed: VoicePlaybackSpeed) => {
     const normalized = normalizeVoiceSpeed(speed);
     setTtsSpeed(normalized);
-    try {
-      window.localStorage.setItem('webbee.ttsSpeed', String(normalized));
-    } catch {
-      // ignore storage restrictions
-    }
+    setClientKvString('webbee.ttsSpeed', String(normalized));
   }, []);
   const [voiceAutoSend, setVoiceAutoSend] = useState<boolean>(() => {
-    try {
-      return typeof window !== 'undefined' && window.localStorage.getItem('webbee.voiceDictationAutoSend') === '1';
-    } catch {
-      return false;
-    }
+    return getClientKvString('webbee.voiceDictationAutoSend') === '1';
   });
   const toggleVoiceAutoSend = useCallback(() => {
     setVoiceAutoSend((prev) => {
       const next = !prev;
-      try {
-        window.localStorage.setItem('webbee.voiceDictationAutoSend', next ? '1' : '0');
-      } catch {
-        // ignore storage restrictions
-      }
+      setClientKvString('webbee.voiceDictationAutoSend', next ? '1' : '0');
       return next;
     });
   }, []);
-  const [telegramModalOpen, setTelegramModalOpen] = useState(false);
-  const [telegramLinked, setTelegramLinked] = useState<boolean | null>(null);
-  const [telegramDeepLink, setTelegramDeepLink] = useState<string | null>(null);
-  const [telegramBusy, setTelegramBusy] = useState(false);
-  const [telegramError, setTelegramError] = useState<string | null>(null);
-  const [telegramCopied, setTelegramCopied] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromKv = () => {
+      const savedShortcut = getClientKvString('webbee.sendShortcut');
+      if (savedShortcut === 'mod_enter' || savedShortcut === 'enter') {
+        setSendShortcut(savedShortcut);
+      }
+      const savedSpeed = getClientKvString('webbee.ttsSpeed');
+      if (savedSpeed) {
+        setTtsSpeed(normalizeVoiceSpeed(Number(savedSpeed)));
+      }
+      const savedAuto = getClientKvString('webbee.voiceDictationAutoSend');
+      if (savedAuto === '1' || savedAuto === '0') {
+        setVoiceAutoSend(savedAuto === '1');
+      }
+    };
+    window.addEventListener(CLIENT_KV_HYDRATED_EVENT, syncFromKv);
+    return () => window.removeEventListener(CLIENT_KV_HYDRATED_EVENT, syncFromKv);
+  }, []);
+
+  const {
+    telegramModalOpen,
+    setTelegramModalOpen,
+    telegramLinked,
+    telegramDeepLink,
+    telegramBusy,
+    telegramError,
+    telegramCopied,
+    handleOpenTelegramModal,
+    handleConnectTelegram,
+    handleUnlinkTelegram,
+    handleCopyTelegramLink,
+  } = useTelegramConnect(isRu);
   const [activityExpanded, setActivityExpanded] = useState(false);
 
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const voiceRecorderRef = useRef<MobileVoiceRecorder | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const feedScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const resizeComposer = useCallback(() => {
+    const el = composerTextareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const max = parseFloat(getComputedStyle(el).maxHeight);
+    const cap = Number.isFinite(max) ? max : 144;
+    el.style.height = `${Math.min(el.scrollHeight, cap)}px`;
+  }, []);
 
   useEffect(() => {
     onStatusChange?.({ running: sending, waiting: false });
@@ -1314,18 +1101,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
   }, [focusAgentId]);
 
   useEffect(() => {
-    if (!recording) {
-      setRecordingElapsedSec(0);
-      return;
-    }
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      setRecordingElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
-    }, 500);
-    return () => window.clearInterval(timer);
-  }, [recording]);
-
-  useEffect(() => {
     if (selectedConv?.id) {
       if (skipNextLoadForConvIdRef.current === selectedConv.id) {
         skipNextLoadForConvIdRef.current = null;
@@ -1407,11 +1182,6 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       if (pollTimerRef.current) clearTimeout(pollTimerRef.current);
       audioElRef.current?.pause();
       mobileAudioPlayer.stop();
-      voiceRecorderRef.current?.cancel();
-      voiceRecorderRef.current = null;
-      for (const att of uploadedAttachmentsRef.current) {
-        revokeAttachmentPreviewUrl(att.previewUrl);
-      }
     };
   }, []);
 
@@ -2910,830 +2680,29 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
     }
   };
 
-  const loadTelegramStatus = useCallback(async () => {
-    setTelegramError(null);
-    if (isPreviewRuntime()) {
-      setTelegramLinked(false);
-      return;
-    }
-    try {
-      const res = isTauriEnvironment()
-        ? await invokeCommand<{ linked?: boolean }>('telegram_connector_status')
-        : await api.getTelegramStatus();
-      setTelegramLinked(Boolean(res?.linked));
-    } catch (err) {
-      setTelegramError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  const handleOpenTelegramModal = useCallback(async () => {
-    setTelegramModalOpen(true);
-    setTelegramError(null);
-    setTelegramDeepLink(null);
-    setTelegramCopied(false);
-    await loadTelegramStatus();
-  }, [loadTelegramStatus]);
-
-  const handleConnectTelegram = useCallback(async () => {
-    setTelegramBusy(true);
-    setTelegramError(null);
-    try {
-      const res = isTauriEnvironment()
-        ? await invokeCommand<{ deep_link?: string; url?: string }>('telegram_connector_link')
-        : await api.linkTelegram();
-      const link = res?.deep_link || res?.url || '';
-      if (!link) {
-        throw new Error(isRu ? 'Шлюз не вернул ссылку Telegram' : 'Gateway did not return Telegram link');
-      }
-      setTelegramDeepLink(link);
-      await openExternalUrl(link);
-    } catch (err) {
-      setTelegramError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTelegramBusy(false);
-    }
-  }, [isRu]);
-
-  const handleUnlinkTelegram = useCallback(async () => {
-    setTelegramBusy(true);
-    setTelegramError(null);
-    try {
-      if (isTauriEnvironment()) {
-        await invokeCommand('telegram_connector_unlink');
-      } else {
-        await api.unlinkTelegram();
-      }
-      setTelegramLinked(false);
-      setTelegramDeepLink(null);
-    } catch (err) {
-      setTelegramError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTelegramBusy(false);
-    }
-  }, []);
-
-  const voiceAutoSendRef = useRef(voiceAutoSend);
-  voiceAutoSendRef.current = voiceAutoSend;
-
-  const stopLiveDictationPolling = useCallback(() => {
-    if (dictationTimerRef.current) {
-      window.clearInterval(dictationTimerRef.current);
-      dictationTimerRef.current = null;
-    }
-    dictationBusyRef.current = false;
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      stopLiveDictationPolling();
-    };
-  }, [stopLiveDictationPolling]);
-
-  const transcribeClipAudio = useCallback(
-    async (clip: { base64: string; mimeType: string; filename: string }): Promise<string> => {
-      let stt: { text?: string; transcript?: string };
-      if (isTauriEnvironment()) {
-        stt = await invokeCommand<{ text?: string; transcript?: string }>(
-          'voice_transcribe_audio',
-          {
-            audio_base64: clip.base64,
-            mime_type: clip.mimeType,
-            filename: clip.filename,
-          }
-        );
-      } else {
-        const bin = atob(clip.base64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        const blob = new Blob([bytes], { type: clip.mimeType });
-        stt = await api.transcribeAudio(blob, clip.filename);
-      }
-      return (stt?.text || stt?.transcript || '').trim();
-    },
-    []
-  );
-
-  const handleCancelVoiceRecord = useCallback(() => {
-    stopLiveDictationPolling();
-    const rec = voiceRecorderRef.current;
-    voiceRecorderRef.current = null;
-    if (rec) {
-      rec.cancel();
-    }
-    setRecording(false);
-    setLiveDictationTranscript('');
-    if (!voiceAutoSendRef.current) {
-      setDraftText(dictationBaseDraftRef.current);
-    }
-    setVoiceBands(new Array(12).fill(0.08));
-    if (isTauriEnvironment()) {
-      void invokeCommand('end_live_activity').catch(() => {});
-    }
-  }, [stopLiveDictationPolling]);
-
-  useEffect(() => {
-    if (!recording) {
-      setRecordingElapsedSec(0);
-      return;
-    }
-    setRecordingElapsedSec(0);
-    const id = window.setInterval(() => {
-      setRecordingElapsedSec((sec) => sec + 1);
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [recording]);
-
-  const handleToggleVoiceRecord = async (forceAutoSend = false) => {
-    // Unlock audio context synchronously on tap so auto-TTS replies play reliably on iOS
-    mobileAudioPlayer.unlock();
-    if (recording && voiceRecorderRef.current) {
-      stopLiveDictationPolling();
-      const rec = voiceRecorderRef.current;
-      voiceRecorderRef.current = null;
-      setRecording(false);
-      setVoiceBands(new Array(12).fill(0.08));
-      setTranscribing(true);
-      if (isTauriEnvironment()) {
-        void invokeCommand('update_live_activity', {
-          phase: 'transcribing',
-          mode: 'push',
-          subtitle: isRu ? 'Распознаю голос…' : 'Transcribing…',
-          transcript: liveDictationTranscript,
-          reply: '',
-        }).catch(() => {});
-      }
-      try {
-        const clip = await rec.stop();
-        if (!isValidRecordedClip(clip)) {
-          if (!voiceAutoSendRef.current) {
-            setDraftText(dictationBaseDraftRef.current);
-          }
-          setError(
-            isRu
-              ? 'Слишком короткая или пустая запись — удерживайте микрофон чуть дольше.'
-              : 'Recording too short or empty — please speak a bit longer.'
-          );
-          return;
-        }
-        const spoken = await transcribeClipAudio(clip);
-        const finalSpoken = spoken || liveDictationTranscript.trim();
-        if (finalSpoken) {
-          if (forceAutoSend || voiceAutoSend) {
-            setDraftText(dictationBaseDraftRef.current);
-            const activeAgent = observedAgentRef.current;
-            if (activeAgent && handlePokeSidebarAgentRef.current) {
-              setMessages((prev) => [
-                ...prev,
-                {
-                  id: `local_steer_${Date.now()}`,
-                  role: 'user',
-                  content: finalSpoken,
-                  created_at: new Date().toISOString(),
-                  surface: clientSurface,
-                },
-              ]);
-              await handlePokeSidebarAgentRef.current(
-                activeAgent.id,
-                finalSpoken,
-                resolveCrossAccountOwnerId(activeAgent, currentUserId)
-              );
-            } else {
-              await handleSendText(finalSpoken, undefined, true);
-            }
-          } else {
-            const base = dictationBaseDraftRef.current.trim();
-            setDraftText(base ? `${base} ${finalSpoken}` : finalSpoken);
-            window.requestAnimationFrame(() => {
-              resizeComposer();
-              composerTextareaRef.current?.focus();
-            });
-          }
-        } else {
-          if (!voiceAutoSendRef.current) {
-            setDraftText(dictationBaseDraftRef.current);
-          }
-          setError(
-            isRu
-              ? 'Не удалось распознать речь — попробуйте говорить чуть ближе к микрофону.'
-              : 'No speech detected — please try speaking a bit closer to the microphone.'
-          );
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLiveDictationTranscript('');
-        setTranscribing(false);
-        if (isTauriEnvironment()) {
-          void invokeCommand('end_live_activity').catch(() => {});
-        }
-      }
-      return;
-    }
-
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setError(
-        isRu
-          ? 'Запись с микрофона недоступна в этой среде.'
-          : 'Microphone recording is unavailable in this runtime.'
-      );
-      return;
-    }
-    try {
-      stopLiveDictationPolling();
-      dictationBaseDraftRef.current = draftText;
-      dictationLastChunkCountRef.current = 0;
-      setLiveDictationTranscript('');
-      const rec = new MobileVoiceRecorder();
-      voiceRecorderRef.current = rec;
-      setVoiceBands(new Array(12).fill(0.12));
-      await rec.start({
-        vadEnabled: false,
-        callbacks: {
-          onBands: (nextBands) => setVoiceBands(nextBands),
-        },
-      });
-      setRecording(true);
-      // Progressive live transcription every 2.2s while speaking into the prompt field
-      dictationTimerRef.current = setInterval(() => {
-        if (dictationBusyRef.current || voiceRecorderRef.current !== rec) return;
-        const count = rec.getCapturedChunkCount();
-        if (count <= dictationLastChunkCountRef.current) return;
-        const snap = rec.snapshotWav();
-        if (!snap || !isValidRecordedClip(snap)) return;
-        dictationBusyRef.current = true;
-        dictationLastChunkCountRef.current = count;
-        void transcribeClipAudio(snap)
-          .then((partial) => {
-            if (voiceRecorderRef.current !== rec || !partial) return;
-            setLiveDictationTranscript(partial);
-            if (!voiceAutoSendRef.current) {
-              const base = dictationBaseDraftRef.current.trim();
-              setDraftText(base ? `${base} ${partial}` : partial);
-              window.requestAnimationFrame(() => {
-                resizeComposer();
-              });
-            }
-            if (isTauriEnvironment()) {
-              void invokeCommand('update_live_activity', {
-                phase: 'listening',
-                mode: 'push',
-                subtitle: isRu ? 'Диктовка голосом…' : 'Voice dictation…',
-                transcript: partial,
-                reply: '',
-              }).catch(() => {});
-            }
-          })
-          .catch(() => {
-            // Keep recording smoothly if intermediate partial STT fails
-          })
-          .finally(() => {
-            dictationBusyRef.current = false;
-          });
-      }, 2200);
-      if (isTauriEnvironment()) {
-        void invokeCommand('update_live_activity', {
-          phase: 'listening',
-          mode: 'push',
-          subtitle: isRu ? 'Диктовка голосом…' : 'Voice dictation…',
-          transcript: '',
-          reply: '',
-        }).catch(() => {});
-      }
-    } catch (err) {
-      stopLiveDictationPolling();
-      voiceRecorderRef.current = null;
-      setRecording(false);
-      setLiveDictationTranscript('');
-      if (isTauriEnvironment()) {
-        void invokeCommand('end_live_activity').catch(() => {});
-      }
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-
-  useEffect(() => {
-    return () => {
-      for (const att of uploadedAttachmentsRef.current) {
-        revokeAttachmentPreviewUrl(att.previewUrl);
-      }
-    };
-  }, []);
-
-  const upsertAttachmentEntry = useCallback(
-    (clientId: string, patch: Partial<UploadedAttachmentEntry>) => {
-      setUploadedAttachments((prev) =>
-        prev.map((item) => (item.client_id === clientId ? { ...item, ...patch } : item))
-      );
-    },
-    []
-  );
-
-  const droppedAfterCancel = useCallback((clientId: string, uploadedFileId?: string | null): boolean => {
-    if (!cancelledUploadsRef.current.has(clientId)) return false;
-    cancelledUploadsRef.current.delete(clientId);
-    if (uploadedFileId) {
-      void deleteFile(uploadedFileId).catch(() => {});
-    }
-    return true;
-  }, []);
-
-  const uploadSingleBrowserFile = useCallback(
-    async (clientId: string, file: File) => {
-      setUploadStatuses((prev) => ({
-        ...prev,
-        [clientId]: { status: 'uploading' },
-      }));
-      upsertAttachmentEntry(clientId, {
-        status: 'uploading',
-        progress: 10,
-        error: undefined,
-      });
-      try {
-        const res = await uploadFile(
-          {
-            file,
-            name: file.name || 'attachment',
-            mime_type: file.type || 'application/octet-stream',
-            size: file.size,
-            purpose: 'chat',
-            conversation_id: selectedConv?.id,
-          },
-          {
-            onProgress: (pct) => {
-              upsertAttachmentEntry(clientId, { status: 'uploading', progress: pct });
-            },
-          }
-        );
-        if (droppedAfterCancel(clientId, res.file?.file_id)) return;
-        if (res.payment_required || res.status === 402) {
-          const msg = res.error || t('chat.attach_402');
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'error', error: t('chat.attach_402') },
-          }));
-          upsertAttachmentEntry(clientId, {
-            status: 'error',
-            progress: undefined,
-            error: t('chat.attach_402'),
-          });
-          setError(msg);
-          return;
-        }
-        if (res.ok && res.file) {
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'ready' },
-          }));
-          upsertAttachmentEntry(clientId, {
-            file_id: res.file.file_id,
-            name: res.file.filename || file.name || 'attachment',
-            mime_type: res.file.mime_type || file.type || 'application/octet-stream',
-            size: res.file.size_bytes ?? file.size,
-            status: 'ready',
-            progress: 100,
-            error: undefined,
-          });
-        } else {
-          const reason = res.error || t('chat.attach_failed');
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'error', error: reason },
-          }));
-          upsertAttachmentEntry(clientId, {
-            status: 'error',
-            progress: undefined,
-            error: reason,
-          });
-          setError(reason);
-        }
-      } catch (err) {
-        if (droppedAfterCancel(clientId, null)) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setUploadStatuses((prev) => ({
-          ...prev,
-          [clientId]: { status: 'error', error: msg },
-        }));
-        upsertAttachmentEntry(clientId, {
-          status: 'error',
-          progress: undefined,
-          error: msg,
-        });
-        setError(msg);
-      }
-    },
-    [droppedAfterCancel, selectedConv?.id, t, upsertAttachmentEntry]
-  );
-
-  const uploadSingleBase64Attachment = useCallback(
-    async (file: PendingUploadFileParam) => {
-      setUploadStatuses((prev) => ({
-        ...prev,
-        [file.client_id]: { status: 'uploading' },
-      }));
-      upsertAttachmentEntry(file.client_id, {
-        status: 'uploading',
-        progress: 10,
-        error: undefined,
-      });
-      try {
-        const res = await uploadFile(
-          {
-            name: file.name,
-            mime_type: file.mime_type,
-            size: file.size,
-            data_base64: file.data_base64,
-            purpose: 'chat',
-            conversation_id: selectedConv?.id,
-          },
-          {
-            onProgress: (pct) => {
-              upsertAttachmentEntry(file.client_id, { status: 'uploading', progress: pct });
-            },
-          }
-        );
-        if (droppedAfterCancel(file.client_id, res.file?.file_id)) return;
-        if (res.payment_required || res.status === 402) {
-          const msg = res.error || t('chat.attach_402');
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [file.client_id]: { status: 'error', error: t('chat.attach_402') },
-          }));
-          upsertAttachmentEntry(file.client_id, {
-            status: 'error',
-            progress: undefined,
-            error: t('chat.attach_402'),
-          });
-          setError(msg);
-          return;
-        }
-        if (res.ok && res.file) {
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [file.client_id]: { status: 'ready' },
-          }));
-          upsertAttachmentEntry(file.client_id, {
-            file_id: res.file.file_id,
-            name: res.file.filename || file.name,
-            mime_type: res.file.mime_type || file.mime_type,
-            size: res.file.size_bytes ?? file.size,
-            status: 'ready',
-            progress: 100,
-            error: undefined,
-          });
-        } else {
-          const reason = res.error || t('chat.attach_failed');
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [file.client_id]: { status: 'error', error: reason },
-          }));
-          upsertAttachmentEntry(file.client_id, {
-            status: 'error',
-            progress: undefined,
-            error: reason,
-          });
-          setError(reason);
-        }
-      } catch (err) {
-        if (droppedAfterCancel(file.client_id, null)) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setUploadStatuses((prev) => ({
-          ...prev,
-          [file.client_id]: { status: 'error', error: msg },
-        }));
-        upsertAttachmentEntry(file.client_id, {
-          status: 'error',
-          progress: undefined,
-          error: msg,
-        });
-        setError(msg);
-      }
-    },
-    [droppedAfterCancel, selectedConv?.id, t, upsertAttachmentEntry]
-  );
-
-  const uploadSingleLocalPath = useCallback(
-    async (clientId: string, filePath: string) => {
-      setUploadStatuses((prev) => ({
-        ...prev,
-        [clientId]: { status: 'uploading' },
-      }));
-      upsertAttachmentEntry(clientId, {
-        status: 'uploading',
-        progress: 20,
-        error: undefined,
-      });
-      try {
-        const res = await invokeCommand<ChatFileUploadResult>('chat_upload_local_file', {
-          path: filePath,
-        });
-        const uploaded = res.ok && Array.isArray(res.items) ? res.items[0] : undefined;
-        if (droppedAfterCancel(clientId, uploaded?.file_id)) return;
-        if (res.payment_required || res.status === 402) {
-          const msg = res.error || t('chat.attach_402');
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'error', error: t('chat.attach_402') },
-          }));
-          upsertAttachmentEntry(clientId, {
-            status: 'error',
-            progress: undefined,
-            error: t('chat.attach_402'),
-          });
-          setError(msg);
-          return;
-        }
-        if (uploaded) {
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'ready' },
-          }));
-          upsertAttachmentEntry(clientId, {
-            file_id: uploaded.file_id,
-            name: uploaded.name || filePath.split(/[/\\]/).pop() || 'file',
-            mime_type: uploaded.mime_type,
-            size: uploaded.size,
-            status: 'ready',
-            progress: 100,
-            error: undefined,
-          });
-        } else {
-          const reason =
-            res.error ||
-            res.rejected?.[0]?.reason ||
-            res.rejected?.[0]?.message ||
-            t('chat.attach_failed');
-          setUploadStatuses((prev) => ({
-            ...prev,
-            [clientId]: { status: 'error', error: reason },
-          }));
-          upsertAttachmentEntry(clientId, {
-            status: 'error',
-            progress: undefined,
-            error: reason,
-          });
-          setError(reason);
-        }
-      } catch (err) {
-        if (droppedAfterCancel(clientId, null)) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setUploadStatuses((prev) => ({
-          ...prev,
-          [clientId]: { status: 'error', error: msg },
-        }));
-        upsertAttachmentEntry(clientId, {
-          status: 'error',
-          progress: undefined,
-          error: msg,
-        });
-        setError(msg);
-      }
-    },
-    [droppedAfterCancel, t, upsertAttachmentEntry]
-  );
-
-  const handleFileUploadAction = useCallback(
-    async (action: UIAction) => {
-      const rawFiles = Array.isArray(action.params?.files)
-        ? (action.params.files as PendingUploadFileParam[])
-        : [];
-      if (rawFiles.length === 0) return;
-
-      if (rawFiles.length > 10) {
-        setError(t('chat.attach_limit_10'));
-      }
-      const batch = rawFiles.slice(0, 10);
-      const remainingSlots = Math.max(0, 20 - uploadedAttachmentsRef.current.length);
-      if (remainingSlots === 0) {
-        setError(t('chat.attach_limit_20'));
-        return;
-      }
-      const acceptedBatch = batch.slice(0, remainingSlots);
-      if (batch.length > remainingSlots) {
-        setError(t('chat.attach_limit_20'));
-      }
-
-      const optimistic: UploadedAttachmentEntry[] = acceptedBatch.map((file) => ({
-        client_id: file.client_id,
-        file_id: '',
-        name: file.name,
-        mime_type: file.mime_type,
-        size: file.size,
-        status: 'queued',
-        progress: 5,
-        dataBase64: file.data_base64,
-      }));
-      setUploadedAttachments((prev) => [...prev, ...optimistic].slice(0, 20));
-      setUploadingFiles(true);
-      try {
-        for (const file of acceptedBatch) {
-          if (cancelledUploadsRef.current.has(file.client_id)) {
-            cancelledUploadsRef.current.delete(file.client_id);
-            continue;
-          }
-          await uploadSingleBase64Attachment(file);
-        }
-      } finally {
-        setUploadingFiles(false);
-      }
-    },
-    [t, uploadSingleBase64Attachment]
-  );
-
-  const handleRemoveUploadedAttachment = useCallback((idOrFileId: string) => {
-    setUploadedAttachments((prev) => {
-      const next: UploadedAttachmentEntry[] = [];
-      for (const item of prev) {
-        if (item.client_id !== idOrFileId && item.file_id !== idOrFileId) {
-          next.push(item);
-          continue;
-        }
-        if (item.status === 'uploading' || item.status === 'queued') {
-          cancelledUploadsRef.current.add(item.client_id);
-        } else if (item.file_id) {
-          void deleteFile(item.file_id).catch(() => {});
-        }
-        revokeAttachmentPreviewUrl(item.previewUrl);
-      }
-      return next;
-    });
-  }, []);
-
-  const handleRetryUploadedAttachment = useCallback(
-    (idOrClientId: string) => {
-      const target = uploadedAttachmentsRef.current.find(
-        (item) => item.client_id === idOrClientId || item.file_id === idOrClientId
-      );
-      if (!target) return;
-      cancelledUploadsRef.current.delete(target.client_id);
-      setUploadingFiles(true);
-      const task = target.file
-        ? uploadSingleBrowserFile(target.client_id, target.file)
-        : target.dataBase64
-          ? uploadSingleBase64Attachment({
-              client_id: target.client_id,
-              name: target.name,
-              size: target.size ?? 0,
-              mime_type: target.mime_type,
-              data_base64: target.dataBase64,
-            })
-          : target.localPath
-            ? uploadSingleLocalPath(target.client_id, target.localPath)
-            : Promise.resolve();
-      void task.finally(() => setUploadingFiles(false));
-    },
-    [uploadSingleBase64Attachment, uploadSingleBrowserFile, uploadSingleLocalPath]
-  );
-
-  const handleUploadBrowserFiles = useCallback(
-    async (fileList: FileList | File[]) => {
-      const files = Array.from(fileList);
-      if (files.length === 0) return;
-      if (files.length > 10) {
-        setError(t('chat.attach_limit_10'));
-      }
-      const remainingSlots = Math.max(0, 20 - uploadedAttachmentsRef.current.length);
-      if (remainingSlots === 0) {
-        setError(t('chat.attach_limit_20'));
-        return;
-      }
-
-      const accepted: Array<{ clientId: string; file: File; previewUrl?: string }> = [];
-      const rejectedNames: string[] = [];
-      for (const f of files.slice(0, Math.min(10, remainingSlots))) {
-        if (f.size > MAX_UNIFIED_FILE_UPLOAD_BYTES) {
-          rejectedNames.push(f.name || 'file');
-          continue;
-        }
-        accepted.push({
-          clientId: `up_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          file: f,
-          previewUrl: createAttachmentPreviewUrl(f),
-        });
-      }
-      if (rejectedNames.length > 0) {
-        setError(
-          isRu
-            ? `Файл превышает лимит 100 МБ: ${rejectedNames.join(', ')}`
-            : `File exceeds 100 MB limit: ${rejectedNames.join(', ')}`
-        );
-      }
-      if (accepted.length === 0) return;
-
-      // Immediately render optimistic cards with thumbnails & progress bar before upload I/O starts
-      const optimisticEntries: UploadedAttachmentEntry[] = accepted.map(({ clientId, file, previewUrl }) => ({
-        client_id: clientId,
-        file_id: '',
-        name: file.name || 'attachment',
-        mime_type: file.type || 'application/octet-stream',
-        size: file.size,
-        status: 'queued',
-        progress: 5,
-        previewUrl,
-        file,
-      }));
-      setUploadedAttachments((prev) => [...prev, ...optimisticEntries].slice(0, 20));
-      setUploadingFiles(true);
-      try {
-        for (const item of accepted) {
-          if (cancelledUploadsRef.current.has(item.clientId)) {
-            cancelledUploadsRef.current.delete(item.clientId);
-            continue;
-          }
-          await uploadSingleBrowserFile(item.clientId, item.file);
-        }
-      } finally {
-        setUploadingFiles(false);
-      }
-    },
-    [isRu, t, uploadSingleBrowserFile]
-  );
-
-  const handleUploadLocalPaths = useCallback(
-    async (paths: string[]) => {
-      const cleanPaths = paths.map((p) => p.trim()).filter(Boolean);
-      if (cleanPaths.length === 0) return;
-      if (cleanPaths.length > 10) {
-        setError(t('chat.attach_limit_10'));
-      }
-      const remainingSlots = Math.max(0, 20 - uploadedAttachmentsRef.current.length);
-      if (remainingSlots === 0) {
-        setError(t('chat.attach_limit_20'));
-        return;
-      }
-      const batch = cleanPaths.slice(0, Math.min(10, remainingSlots)).map((filePath) => ({
-        clientId: `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        filePath,
-        name: filePath.split(/[/\\]/).pop() || 'file',
-      }));
-      const optimisticEntries: UploadedAttachmentEntry[] = batch.map(({ clientId, filePath, name }) => ({
-        client_id: clientId,
-        file_id: '',
-        name,
-        status: 'queued',
-        progress: 5,
-        localPath: filePath,
-      }));
-      setUploadedAttachments((prev) => [...prev, ...optimisticEntries].slice(0, 20));
-      setUploadingFiles(true);
-      try {
-        for (const item of batch) {
-          if (cancelledUploadsRef.current.has(item.clientId)) {
-            cancelledUploadsRef.current.delete(item.clientId);
-            continue;
-          }
-          await uploadSingleLocalPath(item.clientId, item.filePath);
-        }
-      } finally {
-        setUploadingFiles(false);
-      }
-    },
-    [t, uploadSingleLocalPath]
-  );
-
-  useEffect(() => {
-    if (!isTauriEnvironment()) return;
-    let disposed = false;
-    let unlistenDrop: (() => void) | null = null;
-    void import('@tauri-apps/api/webview')
-      .then(({ getCurrentWebview }) =>
-        getCurrentWebview().onDragDropEvent((event) => {
-          if (disposed) return;
-          const payload = event.payload;
-          if (payload.type === 'enter' || payload.type === 'over') {
-            setDragOver(true);
-          } else if (payload.type === 'leave') {
-            setDragOver(false);
-          } else if (payload.type === 'drop') {
-            setDragOver(false);
-            if (Array.isArray(payload.paths) && payload.paths.length > 0) {
-              void handleUploadLocalPaths(payload.paths);
-            }
-          }
-        })
-      )
-      .then((unlisten) => {
-        if (disposed) unlisten();
-        else unlistenDrop = unlisten;
-      })
-      .catch(() => {
-        // Fallback to HTML5 drop events when native drag-drop API is unavailable
-      });
-
-    return () => {
-      disposed = true;
-      unlistenDrop?.();
-    };
-  }, [handleUploadLocalPaths]);
-
-  const resizeComposer = useCallback(() => {
-    const el = composerTextareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const max = parseFloat(getComputedStyle(el).maxHeight);
-    const cap = Number.isFinite(max) ? max : 144;
-    el.style.height = `${Math.min(el.scrollHeight, cap)}px`;
-  }, []);
+  const {
+    recording,
+    recordingElapsedSec,
+    transcribing,
+    voiceBands,
+    liveDictationTranscript,
+    handleCancelVoiceRecord,
+    handleToggleVoiceRecord,
+  } = useVoiceDictationRecorder({
+    isRu,
+    clientSurface,
+    currentUserId,
+    voiceAutoSend,
+    draftText,
+    setDraftText,
+    setError,
+    setMessages,
+    observedAgentRef,
+    handlePokeSidebarAgentRef,
+    handleSendText,
+    resizeComposer,
+    composerTextareaRef,
+  });
 
   const submitDraft = useCallback(
     async (overrideText?: string) => {
@@ -4613,253 +3582,27 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
               overscan={6}
               emptyState={feedEmptyState}
               footer={liveFooterNode}
-              renderItem={(coalesced, idx) => {
-                const m = coalesced.message;
-                const isUser = m.role === 'user';
-                const isAssistant = !isUser;
-                const pos = getGroupPosition(coalescedMessages, idx);
-                const showAvatar = isAssistant && (pos === 'last' || pos === 'single');
-                const showTimestamp = pos === 'last' || pos === 'single';
-                const radius = getBubbleRadius(isUser ? 'user' : 'assistant', pos);
-                const gap = pos === 'first' || pos === 'single' ? 'mt-2' : 'mt-0.5';
-                const time = m.created_at ? formatIsoShort(m.created_at) : '';
-                const isLastMessage = m.id === lastUserOrAsstId && isAssistant && !sending;
-
-                if (isAgentMessage(m.content, m.surface)) {
-                  return (
-                    <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
-                      <AgentMessageCard content={m.content || ''} time={time} />
-                    </ChatFeedItemWrapper>
-                  );
-                }
-
-                const persistedEntries = isAssistant ? extractPersistedMessageActivity(m) : [];
-                const savedEntries = isAssistant
-                  ? mergeActivityEntries(
-                      m.id ? turnActivityByMsgId[m.id] : undefined,
-                      persistedEntries
-                    )
-                  : [];
-                const displayContent = isAssistant ? coalesced.cleanText : m.content || '';
-                const guideEntries = savedEntries.filter((e) => e.kind === 'guide' && e.text?.trim());
-                const baseSteps = savedEntries.filter((e) => e.kind !== 'guide');
-                const stepEntries =
-                  isAssistant && coalesced.steps.length > 0
-                    ? mergeActivityEntries(baseSteps, coalesced.steps)
-                    : baseSteps;
-                if (coalesced.technicalOnly && stepEntries.length === 0 && guideEntries.length === 0) {
-                  return null;
-                }
-                if (
-                  isAssistant &&
-                  !displayContent.trim() &&
-                  stepEntries.length === 0 &&
-                  guideEntries.length === 0 &&
-                  !(Array.isArray(m.attachments) && m.attachments.length > 0)
-                ) {
-                  return null;
-                }
-
-                const attachmentItems: ChatAttachmentChipItem[] = Array.isArray(m.attachments)
-                  ? m.attachments.map((att, aIdx) => ({
-                      id: `${att.file_id || att.name}_${aIdx}`,
-                      name: att.name,
-                      icon: <Paperclip className="h-3 w-3 shrink-0" />,
-                    }))
-                  : [];
-
-                const userSplit = isUser ? splitLocalFolderNote(m.content || '') : null;
-                const userCustomContent =
-                  isUser && userSplit?.folder ? (
-                    <div className="flex flex-col gap-1.5 min-w-0">
-                      <div className="imp-user-folder-chip">📁 {userSplit.folder}</div>
-                      {userSplit.text.trim().length > 0 && (
-                        <div className="imp-user-markdown">
-                          <UiMarkdown content={userSplit.text} />
-                        </div>
-                      )}
-                    </div>
-                  ) : undefined;
-
-                const hasMergedActivity =
-                  isAssistant &&
-                  ((m.id && (turnActivityByMsgId[m.id]?.length ?? 0) > 0) ||
-                    persistedEntries.length > 0);
-                const showLegacyActions =
-                  isAssistant && !hasMergedActivity && isLastMessage && lastTurnActions.length > 0;
-
-                const extraNode =
-                  attachmentItems.length > 0 || showLegacyActions ? (
-                    <>
-                      {attachmentItems.length > 0 && (
-                        <ChatAttachmentChips
-                          items={attachmentItems}
-                          align={isUser ? 'end' : 'start'}
-                        />
-                      )}
-                      {showLegacyActions && (
-                        <div className="mt-1.5 pt-1 border-t border-hair">
-                          <button
-                            type="button"
-                            onClick={() => setActivityExpanded((v) => !v)}
-                            className="inline-flex items-center gap-1 text-xs text-muted hover:text-body transition-colors"
-                          >
-                            <Zap className="h-3 w-3 text-warning" />
-                            <span>
-                              {lastTurnActions.length}{' '}
-                              {isRu
-                                ? lastTurnActions.length === 1
-                                  ? 'действие'
-                                  : 'действия'
-                                : lastTurnActions.length === 1
-                                  ? 'action'
-                                  : 'actions'}
-                            </span>
-                            <ChevronRight
-                              className={`h-3 w-3 transition-transform ${
-                                activityExpanded ? 'rotate-90' : ''
-                              }`}
-                            />
-                          </button>
-                          {activityExpanded && (
-                            <div className="mt-1.5 pl-2 border-l border-hair flex flex-wrap gap-1.5">
-                              {lastTurnActions.map((act) => (
-                                <span
-                                  key={act.id}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-2xs font-mono text-muted imp-cowork-pill"
-                                >
-                                  <Wrench className="h-2.5 w-2.5 text-primary" />
-                                  <span>{act.tool}</span>
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  ) : undefined;
-
-                const usageLine = isAssistant
-                  ? chargedLineOf(m as unknown as Parameters<typeof chargedLineOf>[0], isRu)
-                  : null;
-                const authorLabel = isSharedThread ? resolveMessageAuthorLabel(m) : undefined;
-                const surfaceBadge = m.surface
-                  ? (m.surface as ChatMessageSurface)
-                  : undefined;
-
-                const footerNode =
-                  showTimestamp || usageLine || isAssistant || (isLastMessage && latestChips.length > 0) ? (
-                    <div className="flex flex-col gap-1.5 min-w-0">
-                      {(showTimestamp || usageLine || isAssistant) && (
-                        <div
-                          className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-subtle ${
-                            isUser ? 'justify-end' : 'justify-start'
-                          }`}
-                        >
-                          {showTimestamp && m.surface && (
-                            <span>{getChannelLabel({ surface: m.surface }, isRu)}</span>
-                          )}
-                          {showTimestamp && m.surface && time && <span>·</span>}
-                          {showTimestamp && time && <span className="tabular-nums">{time}</span>}
-                          {usageLine && (
-                            <span
-                              data-testid="turn-charged-usage"
-                              className="tabular-nums text-subtle"
-                              title={isRu ? 'Ход по записям списания' : 'This turn as charged'}
-                            >
-                              · {usageLine}
-                            </span>
-                          )}
-                          {isAssistant && (
-                            <button
-                              type="button"
-                              onClick={() => void handleShareMessage(m)}
-                              className="inline-flex items-center gap-1 text-muted hover:text-body transition-colors"
-                              title={isRu ? 'Поделиться' : 'Share'}
-                              aria-label={isRu ? 'Поделиться' : 'Share'}
-                            >
-                              <Share2 className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      {isLastMessage && latestChips.length > 0 && (
-                        <div
-                          data-testid="hub-suggested-chips"
-                          className="flex flex-wrap gap-1.5"
-                          role="group"
-                          aria-label={isRu ? 'Быстрые ответы' : 'Suggested replies'}
-                        >
-                          {latestChips.map((chip, cIdx) => (
-                            <button
-                              key={`${chip.label}-${cIdx}`}
-                              type="button"
-                              onClick={() => void handleSendText(chip.send)}
-                              className="chip inline-flex items-center gap-1.5 px-3 py-1 text-xs text-body transition-all active:scale-95"
-                            >
-                              {chip.n !== null && (
-                                <span
-                                  data-step-badge
-                                  aria-hidden="true"
-                                  className="badge badge-primary inline-flex items-center justify-center w-4 h-4 p-0 text-2xs font-semibold"
-                                >
-                                  {chip.n}
-                                </span>
-                              )}
-                              <span>{chip.label}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ) : undefined;
-
-                return (
-                  <ChatFeedItemWrapper key={m.id || `msg_${idx}`}>
-                    {isAssistant && guideEntries.length > 0 && (
-                      <div className="flex flex-col gap-1.5 mb-1.5" data-testid="hub-guide-stream">
-                        {guideEntries.map((g) => (
-                          <GuideMessageBubble
-                            key={g.id}
-                            text={g.text || ''}
-                            isRu={isRu}
-                            phase={g.phase || g.guideKind}
-                          />
-                        ))}
-                      </div>
-                    )}
-                    <ChatBubble
-                      role={isUser ? 'user' : 'assistant'}
-                      content={isUser ? userSplit?.text || m.content || '' : displayContent}
-                      userContent={userCustomContent}
-                      radiusClass={radius}
-                      showAvatar={showAvatar}
-                      gapClass={isAssistant && guideEntries.length > 0 ? 'mt-1' : gap}
-                      speaking={isAssistant && speakingMsgId === m.id}
-                      onSpeak={
-                        isAssistant
-                          ? () => void handleSpeakMessage(m.id, displayContent || m.content || '')
-                          : undefined
-                      }
-                      speakLabel={t('chat.voice_speak')}
-                      authorLabel={authorLabel}
-                      surfaceBadge={isSharedThread ? surfaceBadge : undefined}
-                      above={
-                        isAssistant && stepEntries.length > 0 ? (
-                          <TurnActivityBlock
-                            entries={stepEntries}
-                            isRu={isRu}
-                            live={false}
-                          />
-                        ) : undefined
-                      }
-                      extra={extraNode}
-                      footer={footerNode}
-                      isLast={isLastMessage}
-                    />
-                  </ChatFeedItemWrapper>
-                );
-              }}
+              renderItem={(coalesced, idx) => (
+                <ConversationMessageItem
+                  coalesced={coalesced}
+                  idx={idx}
+                  coalescedMessages={coalescedMessages}
+                  lastUserOrAsstId={lastUserOrAsstId}
+                  sending={sending}
+                  isRu={isRu}
+                  isSharedThread={isSharedThread}
+                  speakingMsgId={speakingMsgId}
+                  turnActivityByMsgId={turnActivityByMsgId}
+                  lastTurnActions={lastTurnActions}
+                  activityExpanded={activityExpanded}
+                  onToggleActivityExpanded={() => setActivityExpanded((v) => !v)}
+                  latestChips={latestChips}
+                  speakLabel={t('chat.voice_speak')}
+                  onSpeakMessage={(msgId, content) => void handleSpeakMessage(msgId, content)}
+                  onShareMessage={(msg) => void handleShareMessage(msg)}
+                  onSendChip={(sendText) => void handleSendText(sendText)}
+                />
+              )}
             />
           );
         })()}
@@ -5229,106 +3972,19 @@ export const ConversationsView: React.FC<ConversationsViewProps> = ({
       )}
 
       {/* Telegram Quick Connect Modal (1-to-1 with Panel /v1/connectors/telegram/*) */}
-      {telegramModalOpen && (
-        <div
-          data-testid="telegram-connect-modal"
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center imp-modal-scrim p-3 sm:p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Telegram"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setTelegramModalOpen(false);
-          }}
-        >
-          <div className="w-full max-w-sm rounded-2xl border border-hair bg-panel p-4 shadow-2xl space-y-3.5 overflow-x-hidden">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--imp-color-primary)]/14 text-primary">
-                  <SendIcon className="h-4 w-4" />
-                </span>
-                <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-body truncate">Telegram</h3>
-                  <p className="text-[11px] text-muted truncate">
-                    {telegramLinked
-                      ? (isRu ? 'Бот Webbee привязан к аккаунту' : 'Webbee bot linked to your account')
-                      : (isRu ? 'Быстрый доступ к чату из Telegram' : 'Chat with Webbee from Telegram')}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setTelegramModalOpen(false)}
-                className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg text-muted hover:text-body hover:bg-card"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {telegramError && (
-              <div className="rounded-xl border border-[var(--imp-color-danger)]/30 bg-[var(--imp-color-danger)]/10 px-3 py-2 text-xs text-[var(--imp-color-danger)] break-words">
-                {telegramError}
-              </div>
-            )}
-
-            <div className="flex flex-col gap-2">
-              {telegramLinked ? (
-                <>
-                  <div className="flex items-center gap-2 rounded-xl border border-hair bg-app px-3 py-2.5 text-xs text-body">
-                    <span className="h-2 w-2 rounded-full bg-[var(--imp-color-success)] shrink-0" />
-                    <span>{isRu ? 'Telegram активно подключён' : 'Telegram is connected'}</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void openExternalUrl('https://t.me/webbee_tg_bot')}
-                    className="w-full min-h-[42px] rounded-xl fill-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-95 transition-opacity"
-                  >
-                    <SendIcon className="h-3.5 w-3.5" />
-                    <span>{isRu ? 'Открыть @webbee_tg_bot' : 'Open @webbee_tg_bot'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={telegramBusy}
-                    onClick={() => void handleUnlinkTelegram()}
-                    className="w-full min-h-[40px] rounded-xl border border-[var(--imp-color-danger)]/35 bg-[var(--imp-color-danger)]/8 text-[var(--imp-color-danger)] text-xs font-medium hover:bg-[var(--imp-color-danger)]/15 transition-colors disabled:opacity-50"
-                  >
-                    {isRu ? 'Отвязать Telegram' : 'Disconnect Telegram'}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    disabled={telegramBusy}
-                    onClick={() => void handleConnectTelegram()}
-                    className="w-full min-h-[42px] rounded-xl fill-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-2 hover:opacity-95 transition-opacity disabled:opacity-50"
-                  >
-                    <SendIcon className="h-3.5 w-3.5" />
-                    <span>
-                      {telegramBusy
-                        ? (isRu ? 'Создаём ссылку…' : 'Creating link…')
-                        : (isRu ? 'Открыть в Telegram' : 'Open in Telegram')}
-                    </span>
-                  </button>
-                  {telegramDeepLink && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(telegramDeepLink).catch(() => {});
-                        setTelegramCopied(true);
-                      }}
-                      className="w-full min-h-[38px] rounded-xl border border-hair bg-app text-xs text-body flex items-center justify-center gap-1.5 hover:bg-card transition-colors"
-                    >
-                      {telegramCopied ? <Check className="h-3.5 w-3.5 text-primary" /> : <Copy className="h-3.5 w-3.5 text-muted" />}
-                      <span>{telegramCopied ? (isRu ? 'Ссылка скопирована' : 'Link copied') : (isRu ? 'Скопировать ссылку привязки' : 'Copy link URL')}</span>
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <TelegramConnectModal
+        open={telegramModalOpen}
+        isRu={isRu}
+        linked={Boolean(telegramLinked)}
+        busy={telegramBusy}
+        error={telegramError}
+        deepLink={telegramDeepLink}
+        copied={telegramCopied}
+        onClose={() => setTelegramModalOpen(false)}
+        onConnect={() => void handleConnectTelegram()}
+        onUnlink={() => void handleUnlinkTelegram()}
+        onCopyDeepLink={handleCopyTelegramLink}
+      />
     </div>
   );
 };
